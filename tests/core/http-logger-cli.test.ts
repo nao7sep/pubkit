@@ -1,0 +1,180 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../../src/cli.ts";
+import {
+  CLI_EXIT_CODES,
+  HttpTransport,
+  PubKitError,
+  REDACTED,
+  createLogger,
+  isPubKitError,
+  parseRateLimitHeaders,
+  type DiagnosticLogEntry,
+} from "../../src/core/index.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-http-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("HttpTransport", () => {
+  it("parses X and Meta rate-limit headers and enforces Retry-After cooldown", async () => {
+    const headers = new Headers({
+      "x-rate-limit-limit": "100",
+      "x-rate-limit-remaining": "0",
+      "x-rate-limit-reset": "1800000000",
+      "retry-after": "30",
+      "x-app-usage": JSON.stringify({ call_count: 85, total_cputime: 10, total_time: 12 }),
+    });
+    const info = parseRateLimitHeaders(headers, 1_000_000);
+    expect(info?.remaining).toBe(0);
+    expect(info?.retryAfterMs).toBe(30_000);
+    expect(info?.usagePercent).toBe(85);
+
+    let nowMs = 1_000_000;
+    let calls = 0;
+    const http = new HttpTransport({
+      now: () => nowMs,
+      fetch: async () => {
+        calls += 1;
+        return new Response("{}", { status: 429, headers: { "retry-after": "10" } });
+      },
+    });
+
+    const first = await http.requestJson("https://api.example.com/test");
+    expect(first.status).toBe(429);
+    expect(calls).toBe(1);
+
+    // Calling again before Retry-After elapses must fail fast without hitting fetch.
+    nowMs += 3_000;
+    await expect(http.requestJson("https://api.example.com/test")).rejects.toSatisfy(
+      (err: unknown) =>
+        isPubKitError(err) && err.code === "api.rateLimited" && err.rateLimit?.retryAfterMs === 7_000,
+    );
+    expect(calls).toBe(1);
+  });
+
+  it("streams binary downloads atomically with SHA-256 and honors 304 Not Modified", async () => {
+    const dir = await makeTempDir();
+    const dest = path.join(dir, "media", "asset.png");
+    const payload = Buffer.from("fake-png-bytes-12345");
+
+    let seenIfNoneMatch: string | null = null;
+    const http = new HttpTransport({
+      fetch: async (_url, init) => {
+        const hdrs = new Headers(init?.headers);
+        seenIfNoneMatch = hdrs.get("if-none-match");
+        if (seenIfNoneMatch === '"etag-v1"') {
+          return new Response(null, { status: 304, headers: { etag: '"etag-v1"' } });
+        }
+        return new Response(payload, {
+          status: 200,
+          headers: { "content-type": "image/png", etag: '"etag-v1"' },
+        });
+      },
+    });
+
+    const r1 = await http.downloadBinaryAtomic("https://cdn.example.com/a.png", dest);
+    expect(r1.status).toBe(200);
+    expect(r1.written).toBe(true);
+    expect(r1.bytes).toBe(payload.byteLength);
+    expect(r1.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(r1.etag).toBe('"etag-v1"');
+    expect(await readFile(dest)).toEqual(payload);
+
+    const r2 = await http.downloadBinaryAtomic("https://cdn.example.com/a.png", dest, {
+      expectedEtag: '"etag-v1"',
+    });
+    expect(seenIfNoneMatch).toBe('"etag-v1"');
+    expect(r2.status).toBe(304);
+    expect(r2.written).toBe(false);
+    expect(r2.bytes).toBe(payload.byteLength);
+  });
+});
+
+describe("JsonlLogger and CLI runner", () => {
+  it("writes Universal JSON Lines with secret redaction and user-content exclusion", async () => {
+    const dir = await makeTempDir();
+    const logFile = path.join(dir, "run.jsonl");
+    const entries: DiagnosticLogEntry[] = [];
+    const logger = createLogger({
+      logFile,
+      secrets: ["tok-secret-9999"],
+      onLog: (e) => entries.push(e),
+      now: () => Date.parse("2026-12-08T05:00:00.123Z"),
+    });
+
+    logger.info("x.post.created", "Created post using tok-secret-9999", {
+      id: "999",
+      text: "Secret user post body",
+      token: "tok-secret-9999",
+    });
+    await logger.flush();
+
+    const disk = (await readFile(logFile, "utf8")).trim().split("\n");
+    expect(disk.length).toBe(1);
+    const parsed = JSON.parse(disk[0]!) as DiagnosticLogEntry;
+    expect(parsed.time).toBe("2026-12-08T05:00:00.123Z");
+    expect(parsed.message).toContain(REDACTED);
+    expect(parsed.message).not.toContain("tok-secret-9999");
+    expect(parsed.data?.["id"]).toBe("999");
+    expect(parsed.data?.["token"]).toBe(REDACTED);
+    expect("text" in (parsed.data ?? {})).toBe(false);
+    expect(entries.length).toBe(1);
+  });
+
+  it("maps PubKitError codes to deterministic CLI exit codes and emits JSON stdout", async () => {
+    let stdout = "";
+    let stderr = "";
+    const code = await runCli(
+      ["x", "ping", "--compact"],
+      {
+        x: async (ctx) => {
+          ctx.writeStdout({ ok: true, args: ctx.args });
+          return CLI_EXIT_CODES.SUCCESS;
+        },
+      },
+      {
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
+      },
+    );
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).toBe('{"ok":true,"args":["ping"]}\n');
+
+    let errStderr = "";
+    const authCode = await runCli(
+      ["x", "post"],
+      {
+        x: async () => {
+          throw new PubKitError("auth.failed", "Rejected Bearer topsecret12345");
+        },
+      },
+      {
+        stderr: (s) => {
+          errStderr += s;
+        },
+      },
+    );
+    expect(authCode).toBe(CLI_EXIT_CODES.AUTH_ERROR);
+    expect(errStderr).not.toContain("topsecret12345");
+    expect(errStderr).toContain(REDACTED);
+  });
+});

@@ -1,0 +1,71 @@
+{
+  "name": "pubkit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-platform official-API social publishing, thread composition, delta sync, and validation CLI and library for X, Bluesky, Threads, and Instagram.",
+  "license": "MIT",
+  "author": {
+    "name": "Yoshinao Inoguchi",
+    "email": "yoshinao@inoguchi.com",
+    "url": "https://inoguchi.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nao7sep/pubkit.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "bin": {
+    "pubkit": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./x": {
+      "types": "./dist/platforms/x/index.d.ts",
+      "default": "./dist/platforms/x/index.js"
+    },
+    "./bluesky": {
+      "types": "./dist/platforms/bluesky/index.d.ts",
+      "default": "./dist/platforms/bluesky/index.js"
+    },
+    "./threads": {
+      "types": "./dist/platforms/threads/index.d.ts",
+      "default": "./dist/platforms/threads/index.js"
+    },
+    "./instagram": {
+      "types": "./dist/platforms/instagram/index.d.ts",
+      "default": "./dist/platforms/instagram/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "LICENSE",
+    "README.md",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "npm run typecheck && npm run build && vitest run",
+    "test:live": "vitest run --config vitest.live.config.ts",
+    "test:full": "npm test && npm run test:live",
+    "test:coverage": "vitest run --coverage"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@vitest/coverage-v8": "^5.1.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": false
+  }
+}

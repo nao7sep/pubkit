@@ -1,0 +1,149 @@
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  SYNC_STATE_FORMAT,
+  canonicalJson,
+  isPubKitError,
+  orderOldestFirst,
+  readSyncState,
+  resolveMediaFilePath,
+  resolveMetadataFilePath,
+  resolvePostFilePath,
+  resolveStorageLayout,
+  updateUtcWatermark,
+  writeCanonicalJsonIfChanged,
+  writeSyncState,
+} from "../../src/core/index.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-storage-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("canonicalJson and atomic write-if-changed", () => {
+  it("recursively sorts keys, normalizes NFC, uses 2-space LF with trailing newline", () => {
+    const nfd = "か\u3099";
+    const json = canonicalJson({
+      z: 1,
+      a: { d: nfd, b: [3, 2, 1], c: undefined },
+    });
+    expect(json).toBe('{\n  "a": {\n    "b": [\n      3,\n      2,\n      1\n    ],\n    "d": "が"\n  },\n  "z": 1\n}\n');
+  });
+
+  it("skips rewriting when serialized bytes match, preserving mtime", async () => {
+    const dir = await makeTempDir();
+    const target = path.join(dir, "2026", "12", "post-1.json");
+    const first = await writeCanonicalJsonIfChanged(target, { b: 2, a: 1 });
+    expect(first.written).toBe(true);
+    const mtime1 = (await stat(target)).mtimeMs;
+
+    const second = await writeCanonicalJsonIfChanged(target, { a: 1, b: 2 });
+    expect(second.written).toBe(false);
+    const mtime2 = (await stat(target)).mtimeMs;
+    expect(mtime2).toBe(mtime1);
+
+    const third = await writeCanonicalJsonIfChanged(target, { a: 1, b: 3 });
+    expect(third.written).toBe(true);
+    expect(await readFile(target, "utf8")).toContain('"b": 3');
+  });
+});
+
+describe("configurable StorageLayout and sync-state helpers", () => {
+  it("routes posts, optional metadata, state, and per-kind media binaries with fallbacks", () => {
+    const layout = resolveStorageLayout({
+      postsDir: "/tmp/archive/posts",
+      metadataDir: "/tmp/archive/meta",
+      mediaDir: "/tmp/archive/media",
+      videosDir: "/tmp/external/videos",
+      grouping: "ym",
+    });
+
+    expect(layout.stateFile).toBe(path.join("/tmp/archive/posts", "sync-state.json"));
+    expect(resolvePostFilePath(layout, { id: "100", createdAt: "2027-01-01T00:30:00+09:00" })).toBe(
+      path.join("/tmp/archive/posts", "2026", "12", "100.json"),
+    );
+    expect(resolveMetadataFilePath(layout, { id: "100", createdAt: "2026-12-08T01:00:00Z" })).toBe(
+      path.join("/tmp/archive/meta", "2026", "12", "100.meta.json"),
+    );
+    expect(
+      resolveMediaFilePath(layout, {
+        postId: "100",
+        mediaId: "m1",
+        kind: "image",
+        ext: ".jpg",
+        createdAt: "2026-12-08T01:00:00Z",
+      }),
+    ).toBe(path.join("/tmp/archive/media", "2026", "12", "100", "m1.jpg"));
+    expect(
+      resolveMediaFilePath(layout, {
+        postId: "100",
+        mediaId: "v1",
+        kind: "video",
+        ext: "mp4",
+        createdAt: "2026-12-08T01:00:00Z",
+      }),
+    ).toBe(path.join("/tmp/external/videos", "2026", "12", "100", "v1.mp4"));
+  });
+
+  it("supports flat grouping, custom callbacks, and rejects path traversal segments", () => {
+    const flat = resolveStorageLayout({ postsDir: "/tmp/p", grouping: "flat" });
+    expect(resolvePostFilePath(flat, { id: "abc", createdAt: null })).toBe(path.join("/tmp/p", "abc.json"));
+    expect(resolveMetadataFilePath(flat, { id: "abc", createdAt: null })).toBeNull();
+    expect(
+      resolveMediaFilePath(flat, { postId: "abc", mediaId: "m1", kind: "image", ext: "png", createdAt: null }),
+    ).toBeNull();
+
+    expect(() => resolvePostFilePath(flat, { id: "../escape", createdAt: null })).toThrowError();
+    try {
+      resolvePostFilePath(flat, { id: "../escape", createdAt: null });
+    } catch (err) {
+      expect(isPubKitError(err) && err.code === "args.invalid").toBe(true);
+    }
+  });
+
+  it("persists sync-state.json deterministically and computes oldest-first & pin-safe watermarks", async () => {
+    const dir = await makeTempDir();
+    const stateFile = path.join(dir, "sync-state.json");
+    expect(await readSyncState(stateFile, "x")).toBeNull();
+
+    await writeSyncState(stateFile, {
+      format: SYNC_STATE_FORMAT,
+      platform: "x",
+      accountId: "123",
+      newestId: "30",
+      newestCreatedAt: "2026-12-08T03:00:00.000Z",
+      lastSyncAt: "2026-12-08T03:05:00.000Z",
+      knownIds: ["30", "10", "20", "10"],
+    });
+    const loaded = await readSyncState(stateFile, "x");
+    expect(loaded?.knownIds).toEqual(["10", "20", "30"]);
+
+    const ordered = orderOldestFirst([
+      { id: "pinned-old", createdAt: "2025-01-01T00:00:00Z" },
+      { id: "newest", createdAt: "2026-12-08T05:00:00Z" },
+      { id: "middle", createdAt: "2026-12-07T05:00:00Z" },
+    ]);
+    expect(ordered.map((x) => x.id)).toEqual(["pinned-old", "middle", "newest"]);
+
+    let wm: { newestId: string | null; newestCreatedAt: string | null } = {
+      newestId: null,
+      newestCreatedAt: null,
+    };
+    for (const item of ordered) {
+      wm = updateUtcWatermark(wm, item);
+    }
+    expect(wm.newestId).toBe("newest");
+  });
+});

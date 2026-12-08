@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+/**
+ * PubKit CLI — thin platform-namespaced runner (`pubkit <platform> <command> [options]`).
+ */
+
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  CLI_EXIT_CODES,
+  PubKitError,
+  createLogger,
+  exitCodeForError,
+  isPubKitError,
+  redactString,
+  type DiagnosticLogger,
+  type PlatformId,
+} from "./core/index.ts";
+
+export interface PlatformCliContext {
+  args: string[];
+  compact: boolean;
+  logFile?: string;
+  logger: DiagnosticLogger;
+  signal: AbortSignal;
+  writeStdout: (payload: unknown) => void;
+  writeStderr: (line: string) => void;
+}
+
+export type PlatformCliHandler = (ctx: PlatformCliContext) => Promise<number>;
+
+const HELP = `PubKit — multi-platform official-API social publishing, sync, and validation CLI
+
+Usage:
+  pubkit <platform> <command> [options]
+
+Platforms:
+  x          X API v2 (OAuth 1.0a / OAuth 2.0 PKCE / App Bearer)
+  bluesky    Bluesky AT Protocol (App Password + DID/PDS discovery)
+  threads    Meta Threads API (OAuth 2.0)
+  instagram  Meta Instagram Graph API (Instagram Login / Facebook Login)
+
+Global options:
+  --compact            Emit single-line JSON on stdout
+  --log-file <path>    Append Universal JSON Lines diagnostics to <path>
+  -h, --help           Show help
+`;
+
+const PLATFORMS = new Set<PlatformId>(["x", "bluesky", "threads", "instagram"]);
+
+function extractGlobalFlags(argv: readonly string[]): {
+  platform?: string;
+  rest: string[];
+  compact: boolean;
+  logFile?: string;
+  help: boolean;
+} {
+  const rest: string[] = [];
+  let compact = false;
+  let logFile: string | undefined;
+  let help = false;
+  let platform: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--compact") {
+      compact = true;
+      continue;
+    }
+    if (arg === "--log-file") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new PubKitError("args.invalid", "--log-file requires a file path.");
+      }
+      logFile = next;
+      i += 1;
+      continue;
+    }
+    if (!platform && (arg === "-h" || arg === "--help")) {
+      help = true;
+      continue;
+    }
+    if (!platform && !arg.startsWith("-")) {
+      platform = arg;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { platform, rest, compact, logFile, help };
+}
+
+export async function runCli(
+  argv: readonly string[],
+  handlers: Partial<Record<PlatformId, PlatformCliHandler>> = {},
+  io: {
+    stdout?: (text: string) => void;
+    stderr?: (text: string) => void;
+    signal?: AbortSignal;
+  } = {},
+): Promise<number> {
+  const writeRawStdout = io.stdout ?? ((s: string) => process.stdout.write(s));
+  const writeRawStderr = io.stderr ?? ((s: string) => process.stderr.write(s));
+
+  let parsed;
+  try {
+    parsed = extractGlobalFlags(argv);
+  } catch (err) {
+    const msg = isPubKitError(err) ? err.message : String(err);
+    writeRawStderr(`Error: ${msg}\n`);
+    return exitCodeForError(err);
+  }
+
+  if (parsed.help || !parsed.platform) {
+    writeRawStdout(HELP);
+    return CLI_EXIT_CODES.SUCCESS;
+  }
+
+  if (!PLATFORMS.has(parsed.platform as PlatformId)) {
+    writeRawStderr(
+      `Error: Unknown platform "${parsed.platform}". Expected one of: x, bluesky, threads, instagram.\n`,
+    );
+    return CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+  }
+
+  const platform = parsed.platform as PlatformId;
+  const handler = handlers[platform];
+  if (!handler) {
+    writeRawStderr(`Error: Platform "${platform}" CLI adapter is not registered yet.\n`);
+    return CLI_EXIT_CODES.RUNTIME_ERROR;
+  }
+
+  const logger = createLogger({
+    logFile: parsed.logFile,
+    stderr: (line) => writeRawStderr(`${line}\n`),
+  });
+  const writeStdout = (payload: unknown) => {
+    const json = parsed.compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+    writeRawStdout(`${json}\n`);
+  };
+  const writeStderr = (line: string) => writeRawStderr(`${line}\n`);
+
+  const ac = new AbortController();
+  const signal = io.signal ? AbortSignal.any([io.signal, ac.signal]) : ac.signal;
+  const onSignal = () => ac.abort(new Error("Interrupted"));
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  try {
+    return await handler({
+      args: parsed.rest,
+      compact: parsed.compact,
+      logFile: parsed.logFile,
+      logger,
+      signal,
+      writeStdout,
+      writeStderr,
+    });
+  } catch (err) {
+    const code = isPubKitError(err) ? err.code : "runtime.error";
+    const safeMsg = redactString(err instanceof Error ? err.message : String(err));
+    logger.error("cli.failed", `CLI command failed for ${platform}`, { platform, code }, err);
+    writeStderr(`Error [${code}]: ${safeMsg}`);
+    return exitCodeForError(err);
+  } finally {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    await logger.flush(2000);
+  }
+}
+
+function isDirectInvocation(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectInvocation()) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      process.stderr.write(`Fatal error: ${redactString(err instanceof Error ? err.message : String(err))}\n`);
+      process.exitCode = CLI_EXIT_CODES.RUNTIME_ERROR;
+    },
+  );
+}
