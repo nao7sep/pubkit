@@ -378,8 +378,11 @@ export class BlueskyClient {
           );
         }
 
-        // Prevent sending appPassword to an arbitrary custom PDS on handle-only credentials (#15).
-        const hasPinnedIdentity = Boolean(this.credentials.account.did || this.credentials.account.pdsEndpoint);
+        // Prevent sending appPassword to an arbitrary custom PDS on handle-only (or bsky.social entryway-only) credentials (#15).
+        const hasPinnedIdentity = Boolean(
+          this.credentials.account.did ||
+            (this.credentials.account.pdsEndpoint && !isBlueskyEntrywayHost(this.credentials.account.pdsEndpoint)),
+        );
         if (!hasPinnedIdentity && !isBlueskyHostedPds(identity.pdsEndpoint)) {
           throw new PubKitError(
             "auth.failed",

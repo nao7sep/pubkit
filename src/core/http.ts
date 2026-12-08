@@ -334,7 +334,7 @@ export class HttpTransport {
     let bytes = 0;
 
     let stage: "mkdir" | "stream" | "rename" = "mkdir";
-    let writeStreamErr: unknown = null;
+    let firstStreamErrorSource: "read" | "write" | null = null;
 
     try {
       await mkdir(dir, { recursive: true });
@@ -343,13 +343,16 @@ export class HttpTransport {
       }
       stage = "stream";
       const nodeStream = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
+      nodeStream.on("error", () => {
+        if (!firstStreamErrorSource) firstStreamErrorSource = "read";
+      });
       nodeStream.on("data", (chunk: Buffer) => {
         bytes += chunk.byteLength;
         hash.update(chunk);
       });
       const out = createWriteStream(tmpPath, { flush: true });
-      out.on("error", (err) => {
-        writeStreamErr = err;
+      out.on("error", () => {
+        if (!firstStreamErrorSource) firstStreamErrorSource = "write";
       });
       await pipeline(nodeStream, out);
 
@@ -374,7 +377,7 @@ export class HttpTransport {
       if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
         throw new PubKitError("api.timeout", `Media download timed out after ${timeoutMs}ms: ${safeUrl}`);
       }
-      if (stage === "stream" && writeStreamErr === null) {
+      if (stage === "stream" && firstStreamErrorSource !== "write") {
         throw new PubKitError("api.network", `Media download stream interrupted: ${safeUrl}`, {
           cause,
         });

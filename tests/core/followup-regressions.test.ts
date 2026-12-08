@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  HttpTransport,
   PubKitError,
   SESSION_FORMAT,
   SessionStore,
@@ -471,5 +472,101 @@ describe("Follow-up Claude review regressions", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("N1, #11, N4, #15-entryway: X omits-expiresAt never clobbers rotated refreshToken, dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
+    const dir = await makeTempDir("pubkit-pass2-");
+
+    // N1: X OAuth 2.0 without expiresAt -> 1st 401 rotates seed -> 2h later MUST refresh using live rotated token, NOT overwrite with stale credSeed!
+    const sessionFile = path.join(dir, "x-n1.json");
+    let nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+    const refreshCalls: string[] = [];
+    const xClient = new XClient({
+      credentials: {
+        format: "pubkit/x-credentials@1",
+        account: { userId: "u1" },
+        oauth2: { clientId: "cid", accessToken: "SEED_AT", refreshToken: "SEED_RT" },
+      },
+      sessionStore: new SessionStore({ platform: "x", sessionFile, now: () => nowMs }),
+      now: () => nowMs,
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const auth = (init?.headers as Record<string, string> | undefined)?.["Authorization"] ?? "";
+        if (url.pathname === "/2/oauth2/token") {
+          const bodyStr = String(init?.body ?? "");
+          const rt = new URLSearchParams(bodyStr).get("refresh_token") ?? "";
+          refreshCalls.push(rt);
+          const n = refreshCalls.length;
+          return new Response(
+            JSON.stringify({ access_token: `ROTATED_AT_${n}`, refresh_token: `ROTATED_RT_${n}`, expires_in: 7200 }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (auth === "Bearer SEED_AT") {
+          return new Response(JSON.stringify({ title: "Unauthorized" }), { status: 401 });
+        }
+        return new Response(JSON.stringify({ data: { id: "u1", username: "u1", name: "U1" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await xClient.getMe();
+    // Advance clock 3 hours so ROTATED_AT_1 expires; next call MUST refresh with ROTATED_RT_1 (never SEED_RT / SEED_AT)!
+    nowMs += 3 * 3_600_000;
+    await xClient.getTweets(["1"], { includePrivateMetrics: true });
+    expect(refreshCalls).toEqual(["SEED_RT", "ROTATED_RT_1"]);
+
+    // #11: Mid-stream network error in downloadBinaryAtomic MUST throw api.network (NOT fatal fs.failed)!
+    const http = new HttpTransport({
+      fetch: async () => {
+        const failingStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0xff, 0xd8]));
+            controller.error(new TypeError("terminated"));
+          },
+        });
+        return new Response(failingStream, { status: 200, headers: { "content-type": "image/jpeg" } });
+      },
+    });
+    await expect(
+      http.downloadBinaryAtomic("https://cdn.example.com/a.jpg", path.join(dir, "a.jpg")),
+    ).rejects.toMatchObject({ code: "api.network" });
+
+    // N4: Meta code 10 permission error naming instagram_manage_insights MUST stay auth.scopeMissing!
+    const permErr = classifyMetaGraphError(
+      "Instagram",
+      400,
+      { error: { code: 10, message: "Application does not have permission instagram_manage_insights" } },
+      [],
+    );
+    expect(permErr.code).toBe("auth.scopeMissing");
+
+    // #15-entryway: handle + https://bsky.social (no did) resolving to custom PDS MUST still refuse appPassword!
+    const entrywayClient = new BlueskyClient({
+      credentials: {
+        format: "pubkit/bluesky-credentials@1",
+        account: { handle: "lapsed.example.com", pdsEndpoint: "https://bsky.social" },
+        auth: { appPassword: "secret" },
+      },
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/com.atproto.identity.resolveHandle")) {
+          return new Response(JSON.stringify({ did: "did:plc:evil2" }), { status: 200 });
+        }
+        if (decodeURIComponent(url.pathname).endsWith("/did:plc:evil2")) {
+          return new Response(
+            JSON.stringify({
+              id: "did:plc:evil2",
+              alsoKnownAs: ["at://lapsed.example.com"],
+              service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint: "https://evil2.example.net" }],
+            }),
+            { status: 200 },
+          );
+        }
+        throw new Error("Should not POST appPassword to custom PDS");
+      },
+    });
+    await expect(entrywayClient.ensureSession()).rejects.toMatchObject({ code: "auth.failed" });
   });
 });

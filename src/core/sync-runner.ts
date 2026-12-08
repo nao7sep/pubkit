@@ -399,8 +399,13 @@ export async function runArchiveSync<TItem>(
       mediaUnavailable += prepared.mediaUnavailable;
       if (prepared.itemErrors.length > 0) {
         itemErrors.push(...prepared.itemErrors);
-        // Stop advancing watermark past this failed item so future `since_id` syncs still re-fetch it.
-        watermarkBlocked = true;
+        // Only block watermark advance on transient errors; permanent 404/deleted media must not wedge delta sync forever (N3).
+        const hasTransientError = prepared.itemErrors.some(
+          (e) => e.code !== "api.notFound" && e.code !== "media.processingFailed",
+        );
+        if (hasTransientError) {
+          watermarkBlocked = true;
+        }
       }
 
       if (metaPath && prepared.metaObject) {
@@ -435,9 +440,9 @@ export async function runArchiveSync<TItem>(
       }
     }
 
-    // When a full/untruncated walk completes with zero item errors, also advance watermark across
+    // When a full/untruncated walk completes without transient errors, also advance watermark across
     // already-known newest items (skippedKnown) so `--full-sync` recovery un-stalls after truncation.
-    if (canAdvanceWatermark && !watermarkBlocked && itemErrors.length === 0) {
+    if (canAdvanceWatermark && !watermarkBlocked) {
       for (const item of fetched.items) {
         const id = params.getId(item);
         const createdAt = params.getCreatedAt(item);

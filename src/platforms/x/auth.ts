@@ -89,16 +89,11 @@ export class XAuthProvider {
     this.http = options.http;
     this.sessionStore = options.sessionStore;
     this.now = options.now ?? (() => Date.now());
-    // Always bind a non-empty accountId so accounts omitting `account` cannot share a session file (#6).
+    // Bind to immutable account/client identity (never hash rotating tokens so re-auth succeeds cleanly, N2).
     this.sessionAccountId =
       this.credentials.account?.userId ??
       this.credentials.account?.username ??
-      `unbound:${hashCredentialSeed(
-        this.credentials.oauth2?.refreshToken ??
-          this.credentials.oauth2?.accessToken ??
-          this.credentials.oauth2?.clientId ??
-          "x",
-      )}`;
+      (this.credentials.oauth2?.clientId ? `client:${this.credentials.oauth2.clientId}` : "unbound");
     if (this.sessionStore) {
       this.sessionStore.setBinding({ accountId: this.sessionAccountId });
     }
@@ -227,17 +222,14 @@ export class XAuthProvider {
 
     const session = await this.sessionStore.ensureSession(
       (s) => {
-        const credSeed = seedFromCreds();
         const credsRotated = Boolean(
           credRefreshFingerprint &&
             s?.credentialFingerprint &&
             s.credentialFingerprint !== credRefreshFingerprint,
         );
         if (credsRotated) return false;
-        // If credentials have a fresher unexpired access token than the stored session, use it.
-        if (credSeed && this.isSessionFresh(credSeed) && (!s || !this.isSessionFresh(s))) {
-          return false;
-        }
+        // Never overwrite an already-rotated session with credSeed from the same (already-consumed) credentials file (N1).
+        if (!s) return false;
         return this.isSessionFresh(s);
       },
       async (current) => {
@@ -247,7 +239,8 @@ export class XAuthProvider {
             current?.credentialFingerprint &&
             current.credentialFingerprint !== credRefreshFingerprint,
         );
-        if (credSeed && this.isSessionFresh(credSeed) && (credsRotated || !current || !this.isSessionFresh(current))) {
+        // Only seed directly from credentials.json when no session exists yet OR when credentials.json was re-authenticated (N1).
+        if (credSeed && this.isSessionFresh(credSeed) && (!current || credsRotated)) {
           this.http.addSecrets([credSeed.accessToken, ...(credSeed.refreshToken ? [credSeed.refreshToken] : [])]);
           return credSeed;
         }

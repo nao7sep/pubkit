@@ -9,7 +9,6 @@ import {
   archiveMediaList,
   collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
-  hashCredentialSeed,
   isFatalSyncError,
   isPubKitError,
   mergeExistingMediaList,
@@ -207,12 +206,14 @@ export class ThreadsClient {
       now: this.now,
     });
     this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "threads", now: this.now });
-    // Anchor session binding to immutable credential identity so getMe() never mutates it mid-session (fixes #6 & #7).
+    // Anchor session binding to immutable identity (never hash rotating access tokens so re-auth succeeds, N2).
     this.sessionAccountId = this.credentials.account?.userId
       ? this.credentials.account.userId
       : this.credentials.account?.username
         ? `user:${this.credentials.account.username}`
-        : `unbound:${hashCredentialSeed(this.credentials.auth.accessToken)}`;
+        : this.credentials.app?.appId
+          ? `app:${this.credentials.app.appId}`
+          : "unbound";
     this.sessionStore.setBinding({ accountId: this.sessionAccountId });
   }
 

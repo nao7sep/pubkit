@@ -80,11 +80,14 @@ export function classifyMetaGraphError(
       { httpStatus: status, rateLimit, details: { code, subcode } },
     );
   }
-  if (code === 10 && (subcode === 2108006 || /not enough viewers|insights/i.test(msg))) {
+  if (
+    code === 10 &&
+    (subcode === 2108006 || /not enough viewers|posted before the account was converted/i.test(msg))
+  ) {
     return new PubKitError(
       "api.http",
       `${platformLabel} insights unavailable (${status}, code 10): ${msg}`,
-      { httpStatus: status, rateLimit, details: { code, subcode } },
+      { httpStatus: status, rateLimit, details: { code, subcode, insightsUnavailable: true } },
     );
   }
   if (status === 403 || code === 10 || code === 200) {

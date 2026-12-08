@@ -888,8 +888,13 @@ export class InstagramClient {
           signal: options.signal,
         });
       } catch (err) {
-        // Only swallow notFound into failedIds; propagate auth/rate-limit/cancel/disk errors (P6).
-        if (isPubKitError(err) && err.code === "api.notFound") {
+        // Record per-item notFound and unavailable Insights (low-view Story / pre-business post) in failedIds;
+        // propagate auth/rate-limit/cancel/disk/5xx errors.
+        const isInsightsUnavailable =
+          isPubKitError(err) &&
+          err.code === "api.http" &&
+          Boolean((err.details as Record<string, unknown> | undefined)?.["insightsUnavailable"]);
+        if (isPubKitError(err) && (err.code === "api.notFound" || isInsightsUnavailable)) {
           failedIds.push(id);
           continue;
         }
