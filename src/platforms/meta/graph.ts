@@ -81,12 +81,12 @@ export function classifyMetaGraphError(
     );
   }
   if (
-    code === 10 &&
-    (subcode === 2108006 || /not enough viewers|posted before the account was converted/i.test(msg))
+    subcode === 2108006 ||
+    (code === 10 && /not enough viewers|posted before the account was converted/i.test(msg))
   ) {
     return new PubKitError(
       "api.http",
-      `${platformLabel} insights unavailable (${status}, code 10): ${msg}`,
+      `${platformLabel} insights unavailable (${status}, code ${code ?? "?"}): ${msg}`,
       { httpStatus: status, rateLimit, details: { code, subcode, insightsUnavailable: true } },
     );
   }

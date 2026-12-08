@@ -227,7 +227,10 @@ export class XAuthProvider {
             s?.credentialFingerprint &&
             s.credentialFingerprint !== credRefreshFingerprint,
         );
-        if (credsRotated) return false;
+        const accessOnlyCredsUpdated = Boolean(
+          !o2.refreshToken && !s?.refreshToken && o2.accessToken && s?.accessToken !== o2.accessToken,
+        );
+        if (credsRotated || accessOnlyCredsUpdated) return false;
         // Never overwrite an already-rotated session with credSeed from the same (already-consumed) credentials file (N1).
         if (!s) return false;
         return this.isSessionFresh(s);
@@ -239,8 +242,11 @@ export class XAuthProvider {
             current?.credentialFingerprint &&
             current.credentialFingerprint !== credRefreshFingerprint,
         );
+        const accessOnlyCredsUpdated = Boolean(
+          !o2.refreshToken && !current?.refreshToken && o2.accessToken && current?.accessToken !== o2.accessToken,
+        );
         // Only seed directly from credentials.json when no session exists yet OR when credentials.json was re-authenticated (N1).
-        if (credSeed && this.isSessionFresh(credSeed) && (!current || credsRotated)) {
+        if (credSeed && this.isSessionFresh(credSeed) && (!current || credsRotated || accessOnlyCredsUpdated)) {
           this.http.addSecrets([credSeed.accessToken, ...(credSeed.refreshToken ? [credSeed.refreshToken] : [])]);
           return credSeed;
         }
