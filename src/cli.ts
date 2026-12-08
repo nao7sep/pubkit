@@ -15,6 +15,7 @@ import {
   type DiagnosticLogger,
   type PlatformId,
 } from "./core/index.ts";
+import { runXCli } from "./platforms/x/cli.ts";
 
 export interface PlatformCliContext {
   args: string[];
@@ -88,9 +89,13 @@ function extractGlobalFlags(argv: readonly string[]): {
   return { platform, rest, compact, logFile, help };
 }
 
+const DEFAULT_HANDLERS: Partial<Record<PlatformId, PlatformCliHandler>> = {
+  x: runXCli,
+};
+
 export async function runCli(
   argv: readonly string[],
-  handlers: Partial<Record<PlatformId, PlatformCliHandler>> = {},
+  handlers: Partial<Record<PlatformId, PlatformCliHandler>> = DEFAULT_HANDLERS,
   io: {
     stdout?: (text: string) => void;
     stderr?: (text: string) => void;
