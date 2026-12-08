@@ -37,13 +37,11 @@ Commands:
   identity               Resolve account DID and custom #atproto_pds endpoint
   post                   Publish a single post (--dry-run validates without sending)
   thread                 Publish a pre-validated self-reply thread from JSON file
-  repost <at-uri> <cid>  Repost an existing post by AT-URI and CID
-  delete <uri|rkey>      Delete a record by AT-URI or rkey
+  delete <uri|rkey>      Delete a post by AT-URI or rkey
   get <at-uri...>        Fetch 1–25 hydrated posts + engagement metrics
-  activity               List authoritative raw repo records via listRecords
   sync                   Idempotent Canonical JSON sync + lossless getBlob media archival
   refresh-metrics        Refresh engagement metrics in batches of 25 AT-URIs
-  search <query>         Search Bluesky posts
+  search <query>         Search Bluesky posts (author, lang, domain, tag, date, sort)
   feed <url|at-uri>      Fetch posts from a custom feed generator
   list-feed <at-uri>     Fetch posts from a Bluesky list
 
@@ -61,11 +59,9 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   identity: new Set(COMMON_FLAGS),
   post: new Set([...COMMON_FLAGS, "text", "text-file", "lang", "tag", "image", "alt", "dry-run", "no-file-check"]),
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
-  repost: new Set(COMMON_FLAGS),
-  delete: new Set([...COMMON_FLAGS, "collection"]),
+  delete: new Set(COMMON_FLAGS),
   get: new Set(COMMON_FLAGS),
-  activity: new Set([...COMMON_FLAGS, "collection", "cursor", "max-items", "max-pages"]),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "collection", "full-sync", "refresh-existing", "download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "hydrate-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
   search: new Set([...COMMON_FLAGS, "sort", "since", "until", "author", "lang", "domain", "tag", "cursor", "max-items", "max-pages"]),
   feed: new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages"]),
@@ -248,18 +244,10 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       ctx.writeStdout(receipt);
       return exitCodeForThreadReceipt(receipt);
     }
-    case "repost": {
-      rejectExtraPositionals(pos, 2, "bluesky repost");
-      if (!pos[0] || !pos[1]) {
-        throw new PubKitError("args.invalid", "repost requires <at-uri> <cid>.");
-      }
-      ctx.writeStdout(await client.repost({ uri: pos[0], cid: pos[1] }, ctx.signal));
-      return CLI_EXIT_CODES.SUCCESS;
-    }
     case "delete": {
       rejectExtraPositionals(pos, 1, "bluesky delete");
       if (!pos[0]) throw new PubKitError("args.invalid", "delete requires <at-uri|rkey>.");
-      ctx.writeStdout(await client.delete(pos[0], v.collection, ctx.signal));
+      ctx.writeStdout(await client.delete(pos[0], undefined, ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
     }
     case "get": {
@@ -267,23 +255,10 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       ctx.writeStdout(await client.getPosts(pos, ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
     }
-    case "activity": {
-      rejectExtraPositionals(pos, 0, "bluesky activity");
-      ctx.writeStdout(
-        await client.listRepoRecords(v.collection, {
-          cursor: v.cursor,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
-    }
     case "sync": {
       rejectExtraPositionals(pos, 0, "bluesky sync");
       const storage = parseStorage(v as Record<string, unknown>);
       const result = await client.sync(storage, {
-        collection: v.collection,
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
         downloadMedia: v["download-media"],

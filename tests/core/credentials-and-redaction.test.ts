@@ -73,7 +73,6 @@ describe("1-file-per-account credential loaders", () => {
     expect(warnings).toEqual([]);
     expect(creds.account?.username).toBe("alice");
     expect(creds.oauth1?.consumerKey).toBe("ck-1234");
-    expect(creds.oauth2).toBeUndefined();
     expect(collectCredentialSecrets(creds)).toEqual(["ck-1234", "cs-5678", "at-9012", "as-3456"]);
   });
 
@@ -111,7 +110,7 @@ describe("1-file-per-account credential loaders", () => {
     );
   });
 
-  it("loads Threads and Instagram credentials and validates Instagram authMode", async () => {
+  it("loads Threads and Instagram (Facebook Login) credentials", async () => {
     const dir = await makeTempDir();
     const thFile = path.join(dir, "threads.json");
     await writeFile(
@@ -130,23 +129,21 @@ describe("1-file-per-account credential loaders", () => {
       igFile,
       JSON.stringify({
         format: "pubkit/instagram-credentials@1",
-        authMode: "facebook-login",
         account: { igUserId: "1784140000", facebookPageId: "9999" },
         auth: { accessToken: "ig-plain-token-1234" },
       }),
       { mode: 0o600 },
     );
     const ig = await loadInstagramCredentials(igFile);
-    expect(ig.authMode).toBe("facebook-login");
     expect(ig.account.igUserId).toBe("1784140000");
+    expect(ig.account.facebookPageId).toBe("9999");
 
     const badIgFile = path.join(dir, "ig-bad.json");
     await writeFile(
       badIgFile,
       JSON.stringify({
         format: "pubkit/instagram-credentials@1",
-        authMode: "unknown-mode",
-        account: { igUserId: "1" },
+        account: {},
         auth: { accessToken: "tok" },
       }),
       { mode: 0o600 },

@@ -171,14 +171,6 @@ export interface XCredentials {
     accessToken: string;
     accessTokenSecret: string;
   };
-  oauth2?: {
-    clientId?: string;
-    clientSecret?: string;
-    accessToken?: string;
-    refreshToken?: string;
-    expiresAt?: string;
-    scopes?: string[];
-  };
 }
 
 export async function loadXCredentials(
@@ -189,7 +181,6 @@ export async function loadXCredentials(
   const accRaw = asOptionalObject(raw["account"], filePath, "account");
   const appRaw = asOptionalObject(raw["app"], filePath, "app");
   const o1Raw = asOptionalObject(raw["oauth1"], filePath, "oauth1");
-  const o2Raw = asOptionalObject(raw["oauth2"], filePath, "oauth2");
 
   const account = accRaw
     ? {
@@ -222,27 +213,16 @@ export async function loadXCredentials(
     }
   }
 
-  const oauth2 = o2Raw
-    ? {
-        clientId: optionalSecret(o2Raw, "clientId", filePath, "oauth2.clientId"),
-        clientSecret: optionalSecret(o2Raw, "clientSecret", filePath, "oauth2.clientSecret"),
-        accessToken: optionalSecret(o2Raw, "accessToken", filePath, "oauth2.accessToken"),
-        refreshToken: optionalSecret(o2Raw, "refreshToken", filePath, "oauth2.refreshToken"),
-        expiresAt: optionalPlainString(o2Raw, "expiresAt"),
-        scopes: optionalStringArray(o2Raw, "scopes"),
-      }
-    : undefined;
-
-  const hasAnyAuth = Boolean(app?.bearerToken || oauth1 || oauth2?.accessToken || oauth2?.clientId);
+  const hasAnyAuth = Boolean(app?.bearerToken || oauth1);
   if (!hasAnyAuth) {
     throw new PubKitError(
       "auth.missing",
-      `X credentials file ${filePath} contains no usable authentication block (app.bearerToken, oauth1, or oauth2).`,
+      `X credentials file ${filePath} contains no usable authentication block (app.bearerToken or oauth1).`,
       { details: { path: filePath } },
     );
   }
 
-  return { format: "pubkit/x-credentials@1", account, app, oauth1, oauth2 };
+  return { format: "pubkit/x-credentials@1", account, app, oauth1 };
 }
 
 export interface BlueskyCredentials {
@@ -343,11 +323,8 @@ export async function loadThreadsCredentials(
   };
 }
 
-export type InstagramAuthMode = "instagram-login" | "facebook-login";
-
 export interface InstagramCredentials {
   format: "pubkit/instagram-credentials@1";
-  authMode: InstagramAuthMode;
   account: {
     username?: string;
     igUserId: string;
@@ -370,14 +347,6 @@ export async function loadInstagramCredentials(
   onWarn?: (message: string) => void,
 ): Promise<InstagramCredentials> {
   const raw = await readCredentialJson(filePath, "instagram", onWarn);
-  const authMode = raw["authMode"];
-  if (authMode !== "instagram-login" && authMode !== "facebook-login") {
-    throw new PubKitError(
-      "store.invalid",
-      `Instagram credentials file ${filePath} requires "authMode" to be "instagram-login" or "facebook-login".`,
-      { details: { path: filePath } },
-    );
-  }
   const accRaw = asObject(raw["account"], filePath, 'Field "account"');
   const igUserId = optionalPlainString(accRaw, "igUserId");
   if (!igUserId) {
@@ -400,7 +369,6 @@ export async function loadInstagramCredentials(
 
   return {
     format: "pubkit/instagram-credentials@1",
-    authMode,
     account: {
       username: optionalPlainString(accRaw, "username"),
       igUserId,
@@ -442,9 +410,6 @@ export function collectCredentialSecrets(creds: AnyPlatformCredentials): string[
       push(creds.oauth1?.consumerSecret);
       push(creds.oauth1?.accessToken);
       push(creds.oauth1?.accessTokenSecret);
-      push(creds.oauth2?.clientSecret);
-      push(creds.oauth2?.accessToken);
-      push(creds.oauth2?.refreshToken);
       break;
     case "pubkit/bluesky-credentials@1":
       push(creds.auth?.appPassword);

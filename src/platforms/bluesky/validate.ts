@@ -244,42 +244,6 @@ export function validateBlueskyPost(
     }
   }
 
-  if (input.threadgate) {
-    if (input.reply) {
-      issues.push({
-        severity: "error",
-        code: "bluesky.threadgate.rootOnly",
-        field: "threadgate",
-        message: "Threadgate applies only to root posts and cannot be attached to a reply.",
-      });
-    }
-    if (input.threadgate.allow && input.threadgate.allow.length > 5) {
-      issues.push({
-        severity: "error",
-        code: "bluesky.threadgate.maxAllow",
-        field: "threadgate.allow",
-        message: "Threadgate allows at most 5 allow rules.",
-      });
-    }
-    if (input.threadgate.hiddenReplies && input.threadgate.hiddenReplies.length > 300) {
-      issues.push({
-        severity: "error",
-        code: "bluesky.threadgate.maxHiddenReplies",
-        field: "threadgate.hiddenReplies",
-        message: "Threadgate allows at most 300 hiddenReplies.",
-      });
-    }
-  }
-
-  if (input.postgate?.detachedEmbeddingUris && input.postgate.detachedEmbeddingUris.length > 50) {
-    issues.push({
-      severity: "error",
-      code: "bluesky.postgate.maxDetached",
-      field: "postgate.detachedEmbeddingUris",
-      message: "Postgate allows at most 50 detachedEmbeddingUris.",
-    });
-  }
-
   return {
     valid: !issues.some((i) => i.severity === "error"),
     normalizedText,

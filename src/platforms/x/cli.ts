@@ -5,7 +5,6 @@
 import {
   CLI_EXIT_CODES,
   PubKitError,
-  SessionStore,
   collectCredentialSecrets,
   loadXCredentials,
 } from "../../core/index.ts";
@@ -37,23 +36,19 @@ Commands:
   post                Publish a single post (--dry-run validates without sending)
   thread              Publish a pre-validated self-reply thread from JSON file
   delete <id>         Delete a post by ID
-  get <id...>         Fetch 1–100 posts by ID
-  activity            Fetch own timeline without exclude (delta cursor + budget caps)
-  metrics <id...>     Fetch public/private metrics for 1–100 post IDs
+  get <id...>         Fetch 1–100 posts by ID (with optional metrics/media)
   sync                Idempotent Canonical JSON local sync with StorageLayout
   refresh-metrics     Refresh volatile metrics on locally synced posts
   search <query>      Search recent (7d) or --archive posts
   list-tweets <id>    Fetch posts from an X List
-  bookmarks           Fetch authenticated user bookmarks (OAuth 2.0 PKCE only)
   resolve-user <u...> Resolve 1–100 usernames to IDs
 
 Common options:
   --credentials <path>   Path to pubkit/x-credentials@1 JSON (or PUBKIT_X_CREDENTIALS_FILE)
-  --session-file <path>  Lock-protected OAuth 2.0 session file (required for OAuth 2.0 refresh)
   --timeout-ms <ms>      Per-request timeout in milliseconds
 `;
 
-const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
+const COMMON_FLAGS = ["credentials", "timeout-ms"];
 const STORAGE_FLAGS = ["posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
@@ -63,13 +58,10 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set([...COMMON_FLAGS, "include-media", "include-private-metrics"]),
-  metrics: new Set([...COMMON_FLAGS, "include-private-metrics"]),
-  activity: new Set([...COMMON_FLAGS, "user-id", "since-id", "since-time", "until-time", "cursor", "max-items", "max-pages", "include-media", "include-private-metrics"]),
   sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "user-id", "since-id", "since-time", "until-time", "cursor", "full-sync", "refresh-existing", "download-media", "include-private-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days", "include-private-metrics"]),
   search: new Set([...COMMON_FLAGS, "archive", "sort-order", "since-id", "since-time", "until-time", "cursor", "max-items", "max-pages", "include-media"]),
   "list-tweets": new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages", "include-media"]),
-  bookmarks: new Set([...COMMON_FLAGS, "user-id", "cursor", "max-items", "max-pages"]),
   "resolve-user": new Set(COMMON_FLAGS),
 };
 
@@ -85,20 +77,12 @@ async function buildClient(values: Record<string, unknown>, ctx: PlatformCliCont
   }
   const credentials = await loadXCredentials(credPath, (w) => ctx.writeStderr(`Warning: ${w}`));
   ctx.logger.addSecrets(collectCredentialSecrets(credentials));
-  const sessionFile = typeof values["session-file"] === "string" ? values["session-file"] : undefined;
-  const sessionStore = sessionFile
-    ? new SessionStore({
-        platform: "x",
-        sessionFile,
-        onWarn: (w) => ctx.writeStderr(`Warning: ${w}`),
-      })
-    : undefined;
   const timeoutMs = intOpt(
     typeof values["timeout-ms"] === "string" ? values["timeout-ms"] : undefined,
     "timeout-ms",
     { min: 1 },
   );
-  return new XClient({ credentials, sessionStore, timeoutMs, logger: ctx.logger });
+  return new XClient({ credentials, timeoutMs, logger: ctx.logger });
 }
 
 function parseMediaFlags(images: string[] | undefined, alts: string[] | undefined): XMediaInput[] | undefined {
@@ -131,7 +115,6 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
-    "session-file": { type: "string" },
     "timeout-ms": { type: "string" },
     text: { type: "string" },
     "text-file": { type: "string" },
@@ -278,34 +261,6 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
       );
       return CLI_EXIT_CODES.SUCCESS;
     }
-    case "metrics": {
-      if (pos.length === 0) throw new PubKitError("args.invalid", "metrics requires at least one <tweet-id>.");
-      ctx.writeStdout(
-        await client.getTweets(pos, {
-          includePrivateMetrics: includePrivateMetrics ?? true,
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "activity": {
-      rejectExtraPositionals(pos, 0, "x activity");
-      ctx.writeStdout(
-        await client.getActivity({
-          userId: v["user-id"],
-          sinceId: v["since-id"],
-          sinceTime: v["since-time"],
-          untilTime: v["until-time"],
-          cursor: v.cursor,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          includeMedia: v["include-media"],
-          includePrivateMetrics,
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
-    }
     case "sync": {
       rejectExtraPositionals(pos, 0, "x sync");
       const storage = parseStorage(v as Record<string, unknown>);
@@ -365,19 +320,6 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
           maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
           maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
           includeMedia: v["include-media"],
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "bookmarks": {
-      rejectExtraPositionals(pos, 0, "x bookmarks");
-      ctx.writeStdout(
-        await client.getBookmarks({
-          userId: v["user-id"],
-          cursor: v.cursor,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
           signal: ctx.signal,
         }),
       );

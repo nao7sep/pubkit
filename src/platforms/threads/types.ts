@@ -19,37 +19,11 @@ export type ThreadsReplyControl =
   | "parent_post_author_only"
   | "followers_only";
 
-export interface ThreadsStylingRange {
-  offset: number;
-  length: number;
-  stylingInfo: Array<"bold" | "italic" | "highlight" | "underline" | "strikethrough">;
-}
-
-export interface ThreadsTextAttachment {
-  plaintext: string;
-  linkAttachmentUrl?: string;
-  textWithStylingInfo?: ThreadsStylingRange[];
-}
-
-export interface ThreadsPollAttachment {
-  optionA: string;
-  optionB: string;
-  optionC?: string;
-  optionD?: string;
-}
-
-export interface ThreadsTextEntity {
-  entityType: "SPOILER";
-  offset: number;
-  length: number;
-}
-
 export interface ThreadsCarouselItemInput {
   mediaType: "IMAGE" | "VIDEO";
   imageUrl?: string;
   videoUrl?: string;
   altText?: string;
-  isSpoilerMedia?: boolean;
 }
 
 export interface ThreadsPostInput {
@@ -58,18 +32,12 @@ export interface ThreadsPostInput {
   imageUrl?: string;
   videoUrl?: string;
   altText?: string;
-  isSpoilerMedia?: boolean;
   linkAttachment?: string;
   topicTag?: string;
   replyToId?: string;
   quotePostId?: string;
   replyControl?: ThreadsReplyControl;
-  textAttachment?: ThreadsTextAttachment;
-  pollAttachment?: ThreadsPollAttachment;
-  textEntities?: ThreadsTextEntity[];
   carouselItems?: ThreadsCarouselItemInput[];
-  isGhostPost?: boolean;
-  isMadeWithAi?: boolean;
   /** Use Meta's 1-step `auto_publish_text=true` shortcut for plain TEXT posts (default: true). */
   autoPublishText?: boolean;
 }
@@ -109,7 +77,6 @@ export interface ThreadsPostRecord {
   isQuotePost?: boolean;
   isReply?: boolean;
   isReplyOwnedByMe?: boolean;
-  isGhostPost?: boolean;
   topicTag?: string;
   altText?: string;
   rootPostId?: string;
@@ -133,16 +100,6 @@ export interface ThreadsProfile {
   isVerified?: boolean;
 }
 
-export interface ThreadsQuotaSnapshot {
-  quotaUsage?: number;
-  quotaTotal?: number;
-  quotaDuration?: number;
-  replyQuotaUsage?: number;
-  replyQuotaTotal?: number;
-  deleteQuotaUsage?: number;
-  deleteQuotaTotal?: number;
-}
-
 export interface ThreadsFeedResult {
   items: ThreadsPostRecord[];
   nextCursor: string | null;
@@ -153,7 +110,6 @@ export interface ThreadsFeedResult {
 
 export interface ThreadsActivityOptions {
   includeReplies?: boolean;
-  includeGhostPosts?: boolean;
   since?: string;
   until?: string;
   maxPages?: number;

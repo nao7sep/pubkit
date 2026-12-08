@@ -19,14 +19,13 @@ afterEach(() => {
   }
 });
 
-function makeCreds(authMode: "instagram-login" | "facebook-login"): InstagramCredentials {
+function makeCreds(): InstagramCredentials {
   return {
     format: "pubkit/instagram-credentials@1",
-    authMode,
     account: {
       igUserId: "1784140000123",
       username: "nao7sep",
-      ...(authMode === "facebook-login" ? { facebookPageId: "100200300" } : {}),
+      facebookPageId: "100200300",
     },
     auth: {
       accessToken: "ig-secret-token",
@@ -35,7 +34,7 @@ function makeCreds(authMode: "instagram-login" | "facebook-login"): InstagramCre
 }
 
 describe("Instagram validator", () => {
-  it("enforces caption, configurable 5-vs-30 hashtag policy, JPEG+sRGB+aspect ratio guard, alt_text image-only, and authMode offline gating", () => {
+  it("enforces caption, configurable 5-vs-30 hashtag policy, JPEG+sRGB+aspect ratio guard, and alt_text image-only", () => {
     // 6 hashtags: warning under warn-5, error under strict-5
     const sixTags = "#a #b #c #d #e #f";
     const warnRes = validateInstagramPost(
@@ -71,16 +70,6 @@ describe("Instagram validator", () => {
     expect(boundaryRes.valid).toBe(true);
     expect(boundaryRes.issues.some((i) => i.code === "instagram.image.aspectRatioBoundary")).toBe(true);
 
-    // Resumable local binary upload rejected offline under instagram-login
-    const resumableOnIgLogin = validateInstagramPost(
-      { kind: "reel", videoPath: "/tmp/clip.mp4" },
-      { authMode: "instagram-login", checkFiles: false },
-    );
-    expect(resumableOnIgLogin.valid).toBe(false);
-    expect(resumableOnIgLogin.issues.some((i) => i.code === "instagram.authMode.resumableRequiresFacebookLogin")).toBe(
-      true,
-    );
-
     // Trial reel requires graduation strategy
     const badTrial = validateInstagramPost({
       kind: "trial-reel",
@@ -91,22 +80,7 @@ describe("Instagram validator", () => {
   });
 });
 
-describe("InstagramClient authMode split, Trial Reels, resumable upload, sync, and unified views Insights", () => {
-  it("fails fast offline when calling facebook-login-only delete or hashtagSearch under instagram-login", async () => {
-    let fetchCalled = false;
-    const client = createInstagramClient({
-      credentials: makeCreds("instagram-login"),
-      fetch: async () => {
-        fetchCalled = true;
-        return new Response("{}", { status: 200 });
-      },
-    });
-
-    await expect(client.delete("12345")).rejects.toMatchObject({ code: "auth.scopeMissing" });
-    await expect(client.hashtagSearch("typescript")).rejects.toMatchObject({ code: "auth.scopeMissing" });
-    expect(fetchCalled).toBe(false);
-  });
-
+describe("InstagramClient Trial Reels, resumable upload, sync, and unified views Insights", () => {
   it("streams local video via rupload.facebook.com with lowercase upload_type=resumable, sends Trial Reels trial_params, posts firstComment, and classifies subcode 2207085", async () => {
     const dir = makeTmp();
     const mp4 = path.join(dir, "trial.mp4");
@@ -115,7 +89,7 @@ describe("InstagramClient authMode split, Trial Reels, resumable upload, sync, a
     const calls: Array<{ url: string; method: string; body?: unknown; headers?: Record<string, string> }> = [];
 
     const client = createInstagramClient({
-      credentials: makeCreds("facebook-login"),
+      credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       sleep: async () => {},
       fetch: async (input, init) => {
@@ -201,11 +175,11 @@ describe("InstagramClient authMode split, Trial Reels, resumable upload, sync, a
     const insightUrls: string[] = [];
 
     const client = createInstagramClient({
-      credentials: makeCreds("instagram-login"),
+      credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
         const url = String(input);
-        if (url.includes("graph.instagram.com/v25.0/1784140000123/media?")) {
+        if (url.includes("graph.facebook.com/v25.0/1784140000123/media?")) {
           return new Response(
             JSON.stringify({
               data: [

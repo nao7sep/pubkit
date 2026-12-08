@@ -1,7 +1,5 @@
 /**
- * Meta Instagram Graph API client supporting explicit `authMode` split:
- * - `instagram-login` -> `https://graph.instagram.com/<version>`
- * - `facebook-login`  -> `https://graph.facebook.com/<version>` + `https://rupload.facebook.com/ig-api-upload/<version>`
+ * Meta Instagram Graph API client (Facebook Login on `graph.facebook.com` + `rupload.facebook.com`).
  * Uses shared Meta Graph helpers, SoC archive sync, and post-April 2025 unified `views` Insights.
  */
 
@@ -11,7 +9,6 @@ import { Readable } from "node:stream";
 import {
   HttpTransport,
   PubKitError,
-  SessionStore,
   archiveMediaList,
   collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
@@ -27,7 +24,6 @@ import {
   stripVolatileUrlQuery,
   throwIfAborted,
   type StorageLayout,
-  type StoredSessionRecord,
   type SyncItemError,
   type ValidationResult,
 } from "../../core/index.ts";
@@ -35,20 +31,16 @@ import {
   classifyMetaGraphError,
   extFromMediaUrl,
   parseMetaInsightsMap,
-  refreshMetaLongLivedToken,
   requestMetaGraph,
-  resolveMetaAccessToken,
 } from "../meta/graph.ts";
 import type {
   InstagramActivityOptions,
   InstagramClientOptions,
-  InstagramCommentRecord,
   InstagramFeedResult,
   InstagramMediaRecord,
   InstagramMetrics,
   InstagramPostInput,
   InstagramPostRecord,
-  InstagramQuotaSnapshot,
   InstagramRefreshMetricsOptions,
   InstagramRefreshMetricsResult,
   InstagramSyncOptions,
@@ -115,7 +107,7 @@ function normalizeIgMedia(raw: Record<string, unknown>, mediaUrlRequested: boole
 
 function normalizeIgPost(
   raw: Record<string, unknown>,
-  options: { isStory?: boolean; mediaUrlRequested?: boolean } = {},
+  options: { mediaUrlRequested?: boolean } = {},
 ): InstagramPostRecord {
   const media = normalizeIgMedia(raw, options.mediaUrlRequested ?? true);
   return {
@@ -128,7 +120,6 @@ function normalizeIgPost(
     timestamp: normalizeUtcTimestamp(raw["timestamp"]),
     ...(typeof raw["like_count"] === "number" ? { likeCount: raw["like_count"] } : {}),
     ...(typeof raw["comments_count"] === "number" ? { commentsCount: raw["comments_count"] } : {}),
-    ...(options.isStory ? { isStory: true } : {}),
     ...(media.length > 0 ? { media } : {}),
   };
 }
@@ -140,7 +131,6 @@ export class InstagramClient {
   private readonly ruploadBaseUrl: string;
   private readonly hashtagPolicy: NonNullable<InstagramClientOptions["hashtagPolicy"]>;
   private readonly http: HttpTransport;
-  private readonly sessionStore: SessionStore;
   private readonly uploadTimeoutMs: number;
   private readonly logger?: InstagramClientOptions["logger"];
   private readonly now: () => number;
@@ -149,11 +139,7 @@ export class InstagramClient {
   constructor(options: InstagramClientOptions) {
     this.credentials = options.credentials;
     this.apiVersion = options.apiVersion ?? DEFAULT_API_VERSION;
-    const defaultHost =
-      options.credentials.authMode === "instagram-login"
-        ? `https://graph.instagram.com/${this.apiVersion}`
-        : `https://graph.facebook.com/${this.apiVersion}`;
-    this.graphBaseUrl = (options.graphBaseUrl ?? defaultHost).replace(/\/+$/, "");
+    this.graphBaseUrl = (options.graphBaseUrl ?? `https://graph.facebook.com/${this.apiVersion}`).replace(/\/+$/, "");
     this.ruploadBaseUrl = (
       options.ruploadBaseUrl ?? `https://rupload.facebook.com/ig-api-upload/${this.apiVersion}`
     ).replace(/\/+$/, "");
@@ -171,85 +157,17 @@ export class InstagramClient {
       secrets,
       now: this.now,
     });
-    this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "instagram", now: this.now });
-    this.sessionStore.setBinding({
-      accountId: this.credentials.account.igUserId,
-      authMode: this.credentials.authMode,
-    });
-  }
-
-  get authMode() {
-    return this.credentials.authMode;
   }
 
   get igUserId(): string {
     return this.credentials.account.igUserId;
   }
 
-  private assertFacebookLogin(capability: string): void {
-    if (this.credentials.authMode !== "facebook-login") {
-      throw new PubKitError(
-        "auth.scopeMissing",
-        `Instagram ${capability} requires authMode "facebook-login" (current authMode is "${this.credentials.authMode}").`,
-      );
-    }
-  }
-
   validatePost(input: InstagramPostInput, options?: { checkFiles?: boolean }): ValidationResult {
     return validateInstagramPost(input, {
-      authMode: this.credentials.authMode,
       hashtagPolicy: this.hashtagPolicy,
       checkFiles: options?.checkFiles,
     });
-  }
-
-  private async getAccessToken(signal?: AbortSignal): Promise<string> {
-    return resolveMetaAccessToken({
-      platform: "instagram",
-      platformLabel: "Instagram",
-      grantType: "ig_refresh_token",
-      allowRefresh: this.credentials.authMode === "instagram-login",
-      accountId: this.igUserId,
-      authMode: this.credentials.authMode,
-      credentialsAuth: this.credentials.auth,
-      graphBaseUrl: this.graphBaseUrl,
-      http: this.http,
-      sessionStore: this.sessionStore,
-      now: this.now,
-      onProactiveRefreshFailure: (err) => {
-        this.logger?.warn("instagram.token.refresh_fallback", "Proactive Instagram token refresh failed; continuing with unexpired token", {}, err);
-      },
-      signal,
-    });
-  }
-
-  async refreshInstagramLoginToken(signal?: AbortSignal): Promise<StoredSessionRecord> {
-    if (this.credentials.authMode !== "instagram-login") {
-      throw new PubKitError(
-        "args.invalid",
-        "ig_refresh_token only applies to instagram-login tokens (facebook-login uses Page/System User tokens).",
-      );
-    }
-    return this.sessionStore.ensureSession(
-      () => false,
-      async (current) => {
-        const next = await refreshMetaLongLivedToken({
-          platform: "instagram",
-          platformLabel: "Instagram",
-          grantType: "ig_refresh_token",
-          accountId: this.igUserId,
-          authMode: this.credentials.authMode,
-          graphBaseUrl: this.graphBaseUrl,
-          currentToken: current?.accessToken ?? this.credentials.auth.accessToken,
-          http: this.http,
-          now: this.now,
-          signal,
-        });
-        this.http.addSecrets([next.accessToken]);
-        return next;
-      },
-      signal,
-    );
   }
 
   private async requestGraph<T>(
@@ -258,7 +176,7 @@ export class InstagramClient {
     params?: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<{ data: T; rateLimit?: InstagramFeedResult["rateLimit"] }> {
-    const token = await this.getAccessToken(signal);
+    const token = this.credentials.auth.accessToken;
     return requestMetaGraph<T>({
       platformLabel: "Instagram",
       graphBaseUrl: this.graphBaseUrl,
@@ -276,8 +194,7 @@ export class InstagramClient {
     filePath: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.assertFacebookLogin("direct resumable video upload");
-    const token = await this.getAccessToken(signal);
+    const token = this.credentials.auth.accessToken;
     const info = await stat(filePath);
     const bodyStream = Readable.toWeb(createReadStream(filePath)) as ReadableStream;
 
@@ -400,7 +317,7 @@ export class InstagramClient {
       containerId = parent.id;
     } else {
       const params: Record<string, string> = {};
-      if (caption.length > 0 && input.kind !== "story") params["caption"] = caption;
+      if (caption.length > 0) params["caption"] = caption;
       if (input.locationId) params["location_id"] = input.locationId;
       if (input.collaborators?.length) params["collaborators"] = JSON.stringify(input.collaborators);
       if (input.userTags?.length) params["user_tags"] = JSON.stringify(input.userTags);
@@ -422,15 +339,6 @@ export class InstagramClient {
           params["trial_params"] = JSON.stringify({
             graduation_strategy: input.trialGraduationStrategy!,
           });
-        }
-      } else if (input.kind === "story") {
-        params["media_type"] = "STORIES";
-        if (input.imageUrl) {
-          params["image_url"] = input.imageUrl;
-        } else if (input.videoPath) {
-          params["upload_type"] = "resumable";
-        } else {
-          params["video_url"] = input.videoUrl!;
         }
       }
 
@@ -484,7 +392,7 @@ export class InstagramClient {
       try {
         const delay = input.firstCommentDelayMs ?? 2_000;
         if (delay > 0) await this.sleep(delay, signal);
-        const comment = await this.comment(pub.id, input.firstComment.trim(), signal);
+        const comment = await this.postFirstComment(pub.id, input.firstComment.trim(), signal);
         firstCommentId = comment.id;
       } catch (err) {
         const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
@@ -501,16 +409,14 @@ export class InstagramClient {
     return {
       id: pub.id,
       mediaType: input.kind.toUpperCase(),
-      ...(input.kind !== "story" && caption.length > 0 ? { caption } : {}),
+      ...(caption.length > 0 ? { caption } : {}),
       timestamp: new Date(this.now()).toISOString(),
-      ...(input.kind === "story" ? { isStory: true } : {}),
       ...(firstCommentId ? { firstCommentId } : {}),
       ...(firstCommentError ? { firstCommentError } : {}),
     };
   }
 
   async delete(mediaId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
-    this.assertFacebookLogin("media deletion (DELETE /{ig-media-id})");
     const { data } = await this.requestGraph<{ success?: boolean }>(
       "DELETE",
       `/${encodeURIComponent(mediaId)}`,
@@ -520,83 +426,25 @@ export class InstagramClient {
     return { id: mediaId, deleted: data?.success ?? true };
   }
 
-  async comment(mediaId: string, message: string, signal?: AbortSignal): Promise<{ id: string }> {
-    const clean = message.trim();
-    if (!clean) throw new PubKitError("args.invalid", "Comment message cannot be empty.");
+  private async postFirstComment(mediaId: string, message: string, signal?: AbortSignal): Promise<{ id: string }> {
     const { data } = await this.requestGraph<{ id?: string }>(
       "POST",
       `/${encodeURIComponent(mediaId)}/comments`,
-      { message: clean },
+      { message },
       signal,
     );
     if (!data?.id) throw new PubKitError("api.http", "Instagram comment creation response missing id.");
     return { id: data.id };
   }
 
-  async getComments(
-    mediaId: string,
-    options: { limit?: number; signal?: AbortSignal } = {},
-  ): Promise<InstagramCommentRecord[]> {
-    const { data } = await this.requestGraph<{ data?: Array<Record<string, unknown>> }>(
-      "GET",
-      `/${encodeURIComponent(mediaId)}/comments`,
-      {
-        fields: "id,text,username,timestamp,hidden,like_count",
-        limit: String(options.limit ?? 50),
-      },
-      options.signal,
-    );
-    return (data?.data ?? []).map((c) => ({
-      id: String(c["id"] ?? ""),
-      text: String(c["text"] ?? ""),
-      ...(typeof c["username"] === "string" ? { username: c["username"] } : {}),
-      timestamp: normalizeUtcTimestamp(c["timestamp"]),
-      ...(typeof c["hidden"] === "boolean" ? { hidden: c["hidden"] } : {}),
-      ...(typeof c["like_count"] === "number" ? { likeCount: c["like_count"] } : {}),
-    }));
-  }
-
-  async hideComment(commentId: string, hide: boolean, signal?: AbortSignal): Promise<{ id: string; hidden: boolean }> {
-    await this.requestGraph("POST", `/${encodeURIComponent(commentId)}`, { hide: String(hide) }, signal);
-    return { id: commentId, hidden: hide };
-  }
-
-  async deleteComment(commentId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
-    const { data } = await this.requestGraph<{ success?: boolean }>(
-      "DELETE",
-      `/${encodeURIComponent(commentId)}`,
-      undefined,
-      signal,
-    );
-    return { id: commentId, deleted: data?.success ?? true };
-  }
-
-  async getQuota(signal?: AbortSignal): Promise<InstagramQuotaSnapshot> {
-    const { data, rateLimit } = await this.requestGraph<{ data?: Array<Record<string, unknown>> }>(
-      "GET",
-      `/${encodeURIComponent(this.igUserId)}/content_publishing_limit`,
-      { fields: "config,quota_usage" },
-      signal,
-    );
-    const row = data?.data?.[0] ?? {};
-    const cfg = row["config"] as Record<string, unknown> | undefined;
-    return {
-      quotaUsage: typeof row["quota_usage"] === "number" ? row["quota_usage"] : undefined,
-      quotaTotal: typeof cfg?.["quota_total"] === "number" ? cfg["quota_total"] : undefined,
-      quotaDuration: typeof cfg?.["quota_duration"] === "number" ? cfg["quota_duration"] : undefined,
-      rateLimit,
-    };
-  }
-
   /**
    * Fetches post-April 21, 2025 unified `views` Insights schema (never requests retired `impressions`/`plays`).
-   * Uses Story-compatible metrics when `mediaProductType === "STORY"` (P5).
    */
   async getInsights(
     mediaId: string,
-    options: { mediaProductType?: string; isStory?: boolean; signal?: AbortSignal } = {},
+    options: { mediaProductType?: string; signal?: AbortSignal } = {},
   ): Promise<InstagramMetrics> {
-    const isStory = options.isStory || options.mediaProductType?.toUpperCase() === "STORY";
+    const isStory = options.mediaProductType?.toUpperCase() === "STORY";
     const metric = isStory
       ? "views,reach,shares,total_interactions"
       : "views,reach,likes,comments,shares,saved,total_interactions";
@@ -663,7 +511,7 @@ export class InstagramClient {
 
       const rows = data?.data ?? [];
       for (const row of rows) {
-        const rec = normalizeIgPost(row, { isStory: false, mediaUrlRequested: true });
+        const rec = normalizeIgPost(row, { mediaUrlRequested: true });
         if (!rec.id || seen.has(rec.id)) continue;
         seen.add(rec.id);
         items.push(rec);
@@ -678,23 +526,6 @@ export class InstagramClient {
       }
       after = nextAfter;
       hasMore = true;
-    }
-
-    if (options.includeStories) {
-      const { data, rateLimit } = await this.requestGraph<{ data?: Array<Record<string, unknown>> }>(
-        "GET",
-        `/${encodeURIComponent(this.igUserId)}/stories`,
-        { fields: IG_MEDIA_FIELDS },
-        options.signal,
-      );
-      pagesFetched += 1;
-      lastRateLimit = rateLimit ?? lastRateLimit;
-      for (const row of data?.data ?? []) {
-        const rec = normalizeIgPost(row, { isStory: true, mediaUrlRequested: true });
-        if (!rec.id || seen.has(rec.id)) continue;
-        seen.add(rec.id);
-        items.push(rec);
-      }
     }
 
     return { items, nextCursor: after ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
@@ -715,7 +546,6 @@ export class InstagramClient {
       signal: options.signal,
       fetchItems: async () => {
         const activity = await this.getActivity({
-          includeStories: options.includeStories ?? false,
           maxPages: options.maxPages ?? (fullSync ? 50 : 5),
           maxItems: options.maxItems ?? (fullSync ? 2_500 : 250),
           signal: options.signal,
@@ -788,16 +618,10 @@ export class InstagramClient {
           try {
             metrics = await this.getInsights(item.id, {
               mediaProductType: item.mediaProductType,
-              isStory: item.isStory,
               signal: options.signal,
             });
           } catch (err) {
-            // Instagram returns code 10 on Stories with <5 viewers; treat Story code 10 as non-fatal per-item.
-            const isStoryLowViews =
-              item.isStory &&
-              isPubKitError(err) &&
-              (err.details as Record<string, unknown> | undefined)?.["code"] === 10;
-            if (!isStoryLowViews && isFatalSyncError(err)) throw err;
+            if (isFatalSyncError(err)) throw err;
             const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
             itemErrors.push({ id: item.id, stage: "metrics", code: pk.code, message: pk.message });
           }
@@ -923,7 +747,6 @@ export class InstagramClient {
   }
 
   async discoverProfile(username: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    this.assertFacebookLogin("business_discovery profile lookup");
     const clean = username.replace(/^@/, "").trim();
     const { data } = await this.requestGraph<Record<string, unknown>>(
       "GET",
@@ -941,7 +764,6 @@ export class InstagramClient {
     mode: "top" | "recent" = "top",
     signal?: AbortSignal,
   ): Promise<{ hashtagId: string; items: InstagramPostRecord[] }> {
-    this.assertFacebookLogin("hashtag search (ig_hashtag_search, 30 unique/7d)");
     const clean = tag.replace(/^#/, "").trim();
     if (!clean) throw new PubKitError("args.invalid", "Hashtag cannot be empty.");
 
@@ -969,7 +791,7 @@ export class InstagramClient {
 
     return {
       hashtagId,
-      items: (mediaData?.data ?? []).map((row) => normalizeIgPost(row, { isStory: false, mediaUrlRequested: false })),
+      items: (mediaData?.data ?? []).map((row) => normalizeIgPost(row, { mediaUrlRequested: false })),
     };
   }
 }

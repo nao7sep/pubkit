@@ -1,19 +1,17 @@
 /**
  * Public TypeScript types for the PubKit Meta Instagram Graph API adapter
- * (`instagram-login` on `graph.instagram.com` vs `facebook-login` on `graph.facebook.com`).
+ * (Facebook Login on `graph.facebook.com` + `rupload.facebook.com`).
  */
 
 import type {
   DiagnosticLogger,
   FetchLike,
   GenericArchiveSyncResult,
-  InstagramAuthMode,
   InstagramCredentials,
   RateLimitInfo,
-  SessionStore,
 } from "../../core/index.ts";
 
-export type InstagramPostKind = "photo" | "carousel" | "reel" | "trial-reel" | "story";
+export type InstagramPostKind = "photo" | "carousel" | "reel" | "trial-reel";
 export type InstagramTrialGraduationStrategy = "MANUAL" | "SS_PERFORMANCE";
 export type InstagramHashtagPolicy = "warn-5" | "strict-5" | "legacy-30";
 
@@ -95,7 +93,6 @@ export interface InstagramPostRecord {
   timestamp: string | null;
   likeCount?: number;
   commentsCount?: number;
-  isStory?: boolean;
   media?: InstagramMediaRecord[];
   metrics?: InstagramMetrics;
   firstCommentId?: string;
@@ -104,22 +101,6 @@ export interface InstagramPostRecord {
     code: string;
     message: string;
   };
-}
-
-export interface InstagramCommentRecord {
-  id: string;
-  text: string;
-  username?: string;
-  timestamp: string | null;
-  hidden?: boolean;
-  likeCount?: number;
-}
-
-export interface InstagramQuotaSnapshot {
-  quotaUsage?: number;
-  quotaTotal?: number;
-  quotaDuration?: number;
-  rateLimit?: RateLimitInfo;
 }
 
 export interface InstagramFeedResult {
@@ -131,7 +112,6 @@ export interface InstagramFeedResult {
 }
 
 export interface InstagramActivityOptions {
-  includeStories?: boolean;
   maxPages?: number;
   maxItems?: number;
   signal?: AbortSignal;
@@ -160,7 +140,6 @@ export interface InstagramRefreshMetricsResult {
 }
 
 export interface InstagramValidateOptions {
-  authMode?: InstagramAuthMode;
   hashtagPolicy?: InstagramHashtagPolicy;
   checkFiles?: boolean;
 }
@@ -173,7 +152,6 @@ export interface InstagramClientOptions {
   hashtagPolicy?: InstagramHashtagPolicy;
   fetch?: FetchLike;
   timeoutMs?: number;
-  sessionStore?: SessionStore;
   logger?: DiagnosticLogger;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;

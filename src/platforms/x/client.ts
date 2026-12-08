@@ -107,9 +107,6 @@ export class XClient {
     });
     this.auth = new XAuthProvider({
       credentials: options.credentials,
-      baseUrl: this.baseUrl,
-      http: this.http,
-      sessionStore: options.sessionStore,
       now: this.now,
     });
   }
@@ -143,7 +140,7 @@ export class XClient {
     capability: XAuthCapability,
     options: { body?: Record<string, unknown>; signal?: AbortSignal } = {},
   ): Promise<{ data: T; rateLimit?: XBatchTweetsResult["rateLimit"] }> {
-    const authHeader = await this.auth.resolveAuthHeader(method, url, capability, options.signal);
+    const authHeader = await this.auth.resolveAuthHeader(method, url, capability);
     const headers: Record<string, string> = { Authorization: authHeader };
     let serializedBody: string | undefined;
     if (options.body !== undefined) {
@@ -151,25 +148,12 @@ export class XClient {
       serializedBody = JSON.stringify(options.body);
     }
 
-    let res = await this.http.requestJson<T>(url, {
+    const res = await this.http.requestJson<T>(url, {
       method,
       headers,
       body: serializedBody,
       signal: options.signal,
     });
-    if (res.status === 401 && authHeader.startsWith("Bearer ") && this.auth.canRefreshOAuth2(capability)) {
-      const refreshed = await this.auth.forceRefreshOAuth2OnUnauthorized(
-        authHeader.slice("Bearer ".length),
-        options.signal,
-      );
-      headers["Authorization"] = `Bearer ${refreshed}`;
-      res = await this.http.requestJson<T>(url, {
-        method,
-        headers,
-        body: serializedBody,
-        signal: options.signal,
-      });
-    }
     if (res.status < 200 || res.status >= 300) {
       throw classifyXHttpError(res.status, res.data, this.http.getSecrets(), res.rateLimit);
     }
@@ -623,23 +607,6 @@ export class XClient {
       cursor: options.cursor,
       baseQuery: { "tweet.fields": BASE_TWEET_FIELDS.join(",") },
       includeMedia: options.includeMedia,
-      signal: options.signal,
-    });
-  }
-
-  async getBookmarks(
-    options: { userId?: string; maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal } = {},
-  ): Promise<XActivityResult> {
-    const userId = await this.resolveTargetUserId(options.userId, options.signal);
-    return this.paginateTweets({
-      endpoint: `${this.baseUrl}/2/users/${encodeURIComponent(userId)}/bookmarks`,
-      capability: "oauth2-only",
-      tokenParam: "pagination_token",
-      minPageSize: 1,
-      maxPages: options.maxPages ?? 3,
-      maxItems: options.maxItems ?? 100,
-      cursor: options.cursor,
-      baseQuery: { "tweet.fields": BASE_TWEET_FIELDS.join(",") },
       signal: options.signal,
     });
   }

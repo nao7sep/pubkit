@@ -9,7 +9,6 @@ import type {
   FetchLike,
   GenericArchiveSyncResult,
   RateLimitInfo,
-  SessionStore,
   XCredentials,
 } from "../../core/index.ts";
 
@@ -213,7 +212,6 @@ export interface XClientOptions {
   baseUrl?: string;
   fetch?: FetchLike;
   timeoutMs?: number;
-  sessionStore?: SessionStore;
   logger?: DiagnosticLogger;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;

@@ -62,22 +62,6 @@ export interface BlueskyVideoInput {
   captions?: BlueskyVideoCaptionInput[];
 }
 
-export type BlueskyThreadgateAllowRule =
-  | { $type: "app.bsky.feed.threadgate#mentionRule" }
-  | { $type: "app.bsky.feed.threadgate#followerRule" }
-  | { $type: "app.bsky.feed.threadgate#followingRule" }
-  | { $type: "app.bsky.feed.threadgate#listRule"; list: string };
-
-export interface BlueskyThreadgateInput {
-  allow?: BlueskyThreadgateAllowRule[];
-  hiddenReplies?: string[];
-}
-
-export interface BlueskyPostgateInput {
-  disableQuotes?: boolean;
-  detachedEmbeddingUris?: string[];
-}
-
 export interface BlueskyPostInput {
   text: string;
   langs?: string[];
@@ -93,9 +77,7 @@ export interface BlueskyPostInput {
   images?: BlueskyImageInput[];
   video?: BlueskyVideoInput;
   external?: BlueskyExternalCardInput;
-  threadgate?: BlueskyThreadgateInput;
-  postgate?: BlueskyPostgateInput;
-  /** Optional caller-supplied ATProto record key (TID) for idempotent post retries (#18). */
+  /** Optional caller-supplied ATProto record key (TID) for idempotent post retries. */
   rkey?: string;
   createdAt?: string;
 }
@@ -165,7 +147,6 @@ export interface BlueskyFeedResult {
 }
 
 export interface BlueskySyncOptions extends BudgetCap {
-  collection?: string;
   fullSync?: boolean;
   refreshExisting?: boolean;
   downloadMedia?: boolean;

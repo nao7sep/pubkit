@@ -36,10 +36,10 @@ Usage:
   pubkit <platform> <command> [options]
 
 Platforms:
-  x          X API v2 (OAuth 1.0a / OAuth 2.0 PKCE / App Bearer)
+  x          X API v2 (OAuth 1.0a + optional App Bearer)
   bluesky    Bluesky AT Protocol (App Password + DID/PDS discovery)
   threads    Meta Threads API (OAuth 2.0)
-  instagram  Meta Instagram Graph API (Instagram Login / Facebook Login)
+  instagram  Meta Instagram Graph API (Facebook Login)
 
 Global options:
   --compact            Emit single-line JSON on stdout

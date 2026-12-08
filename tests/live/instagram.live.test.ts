@@ -20,9 +20,6 @@ describe("Meta Instagram Graph API live smoke test", () => {
     const credentials = await loadInstagramCredentials(credPath);
     const client = createInstagramClient({ credentials });
 
-    const quota = await client.getQuota();
-    expect(quota).toBeDefined();
-
     const activity = await client.getActivity({ maxPages: 1, maxItems: 5 });
     expect(Array.isArray(activity.items)).toBe(true);
   });

@@ -124,66 +124,16 @@ describe("XAuthProvider", () => {
     expect(hdr).toContain('oauth_consumer_key="ck"');
     expect(hdr).toContain('oauth_signature_method="HMAC-SHA1"');
 
-    const creds: XCredentials = {
+    const bearerOnly: XCredentials = {
       format: "pubkit/x-credentials@1",
-      oauth1: {
-        consumerKey: "ck",
-        consumerSecret: "cs",
-        accessToken: "at",
-        accessTokenSecret: "as",
-      },
+      app: { bearerToken: "app-bearer-tok" },
     };
-    const auth = new XAuthProvider({
-      credentials: creds,
-      baseUrl: "https://api.x.com",
-      http: new HttpTransport({ fetch: async () => new Response("{}") }),
-    });
-
+    const auth = new XAuthProvider({ credentials: bearerOnly });
+    expect(await auth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "app-or-read-any")).toBe(
+      "Bearer app-bearer-tok",
+    );
     await expect(
-      auth.resolveAuthHeader("GET", "https://api.x.com/2/users/1/bookmarks", "oauth2-only"),
-    ).rejects.toSatisfy((err: unknown) => isPubKitError(err) && err.code === "auth.scopeMissing");
-  });
-
-  it("rotates expired OAuth 2.0 refresh tokens via SessionStore lockfile", async () => {
-    const dir = await makeTempDir();
-    const sessionFile = path.join(dir, "x-oauth2-session.json");
-    let refreshCalls = 0;
-
-    const http = new HttpTransport({
-      fetch: async () => {
-        refreshCalls += 1;
-        return new Response(
-          JSON.stringify({
-            access_token: "new-o2-access",
-            refresh_token: "new-o2-refresh",
-            expires_in: 7200,
-          }),
-          { status: 200 },
-        );
-      },
-    });
-    const creds: XCredentials = {
-      format: "pubkit/x-credentials@1",
-      oauth2: {
-        clientId: "cid",
-        clientSecret: "csec",
-        accessToken: "expired-token",
-        refreshToken: "old-refresh",
-        expiresAt: "2020-01-01T00:00:00Z",
-      },
-    };
-    const auth = new XAuthProvider({
-      credentials: creds,
-      baseUrl: "https://api.x.com",
-      http,
-      sessionStore: new SessionStore({ platform: "x", sessionFile }),
-      now: () => Date.parse("2026-12-08T10:00:00Z"),
-    });
-
-    const header1 = await auth.resolveAuthHeader("GET", "https://api.x.com/2/users/1/bookmarks", "oauth2-only");
-    const header2 = await auth.resolveAuthHeader("GET", "https://api.x.com/2/users/1/bookmarks", "oauth2-only");
-    expect(header1).toBe("Bearer new-o2-access");
-    expect(header2).toBe("Bearer new-o2-access");
-    expect(refreshCalls).toBe(1);
+      auth.resolveAuthHeader("POST", "https://api.x.com/2/tweets", "user-any"),
+    ).rejects.toSatisfy((err: unknown) => isPubKitError(err) && err.code === "auth.missing");
   });
 });

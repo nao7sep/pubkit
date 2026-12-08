@@ -1,14 +1,12 @@
 /**
  * Pure offline pre-flight validator for Meta Instagram Graph API posts:
  * caption/hashtag/mention limits, JPEG + sRGB + 0.8–1.91 aspect-ratio checks (with float-rounding guard),
- * carousel 2–10 count + item-0 ratio lock, Reels vs Story/Carousel video bounds, Trial Reels params,
- * and offline `authMode` capability gating (`instagram-login` vs `facebook-login`).
+ * carousel 2–10 count + item-0 ratio lock, Reels vs Carousel video bounds, and Trial Reels params.
  */
 
 import { statSync } from "node:fs";
 import {
   normalizeText,
-  type InstagramAuthMode,
   type ValidationIssue,
   type ValidationResult,
 } from "../../core/index.ts";
@@ -36,7 +34,7 @@ export const IG_MAX_STORY_CAROUSEL_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
 export const IG_MAX_STORY_CAROUSEL_VIDEO_DURATION_SEC = 60;
 export const IG_MIN_VIDEO_DURATION_SEC = 3;
 
-const VALID_KINDS = new Set(["photo", "carousel", "reel", "trial-reel", "story"]);
+const VALID_KINDS = new Set(["photo", "carousel", "reel", "trial-reel"]);
 const HASHTAG_RE = /#([^\s\u3000#]+)/gu;
 const MENTION_RE = /(?<![A-Za-z0-9._])@([a-zA-Z0-9._]{1,30})/gu;
 
@@ -108,7 +106,6 @@ function validateVideoConstraints(
     videoPath?: string;
     dim?: InstagramMediaDimensions;
     isReel: boolean;
-    authMode?: InstagramAuthMode;
     checkFiles: boolean;
     fieldPrefix: string;
   },
@@ -122,7 +119,7 @@ function validateVideoConstraints(
       severity: "error",
       code: "instagram.video.missingSource",
       field: opts.fieldPrefix,
-      message: "Video post requires either a public https:// videoUrl or a local videoPath (facebook-login only).",
+      message: "Video post requires either a public https:// videoUrl or a local videoPath.",
     });
     return;
   }
@@ -143,15 +140,6 @@ function validateVideoConstraints(
     });
   }
   if (opts.videoPath) {
-    if (opts.authMode === "instagram-login") {
-      issues.push({
-        severity: "error",
-        code: "instagram.authMode.resumableRequiresFacebookLogin",
-        field: `${opts.fieldPrefix}.videoPath`,
-        message:
-          'Direct binary video upload (`videoPath` via rupload.facebook.com) requires authMode "facebook-login"; use a public https:// videoUrl under "instagram-login".',
-      });
-    }
     if (opts.checkFiles) {
       try {
         const info = statSync(opts.videoPath);
@@ -218,7 +206,7 @@ export function validateInstagramPost(
       severity: "error",
       code: "instagram.kind.invalid",
       field: "kind",
-      message: `Invalid Instagram post kind "${String(input.kind)}" (expected photo, carousel, reel, trial-reel, or story).`,
+      message: `Invalid Instagram post kind "${String(input.kind)}" (expected photo, carousel, reel, or trial-reel).`,
     });
   }
 
@@ -265,22 +253,13 @@ export function validateInstagramPost(
     });
   }
 
-  if (input.firstComment !== undefined) {
-    if (input.kind === "story") {
-      issues.push({
-        severity: "error",
-        code: "instagram.firstComment.notSupportedOnStory",
-        field: "firstComment",
-        message: "firstComment is not supported on Stories.",
-      });
-    } else if (input.firstComment.trim().length === 0) {
-      issues.push({
-        severity: "error",
-        code: "instagram.firstComment.empty",
-        field: "firstComment",
-        message: "firstComment cannot be empty when specified.",
-      });
-    }
+  if (input.firstComment !== undefined && input.firstComment.trim().length === 0) {
+    issues.push({
+      severity: "error",
+      code: "instagram.firstComment.empty",
+      field: "firstComment",
+      message: "firstComment cannot be empty when specified.",
+    });
   }
 
   if (input.trialGraduationStrategy !== undefined && input.kind !== "trial-reel") {
@@ -350,7 +329,6 @@ export function validateInstagramPost(
         videoPath: input.videoPath,
         dim: input.dimensions,
         isReel: true,
-        authMode: options.authMode,
         checkFiles,
         fieldPrefix: "video",
       },
@@ -368,55 +346,6 @@ export function validateInstagramPost(
           message: 'Trial Reel requires trialGraduationStrategy to be "MANUAL" or "SS_PERFORMANCE".',
         });
       }
-    }
-  } else if (input.kind === "story") {
-    if (normalizedCaption.trim().length > 0) {
-      issues.push({
-        severity: "warning",
-        code: "instagram.story.captionIgnored",
-        field: "caption",
-        message: "Instagram Stories API ignores captions.",
-      });
-    }
-    const hasImage = Boolean(input.imageUrl);
-    const hasVideo = Boolean(input.videoUrl || input.videoPath);
-    if (hasImage === hasVideo) {
-      issues.push({
-        severity: "error",
-        code: "instagram.story.exactlyOneMedia",
-        field: "story",
-        message: "Story requires either an imageUrl or a videoUrl/videoPath (not both).",
-      });
-    } else if (hasImage) {
-      if (!isValidHttpsUrl(input.imageUrl!)) {
-        issues.push({
-          severity: "error",
-          code: "instagram.story.invalidImageUrl",
-          field: "imageUrl",
-          message: "Story imageUrl must be a valid https:// URL.",
-        });
-      } else if (isLikelyNonJpegUrl(input.imageUrl!)) {
-        issues.push({
-          severity: "error",
-          code: "instagram.image.jpegOnly",
-          field: "imageUrl",
-          message: "Instagram Story image API accepts JPEG images only.",
-        });
-      }
-      validateImageMetrics(input.dimensions, "dimensions", issues, false);
-    } else {
-      validateVideoConstraints(
-        {
-          videoUrl: input.videoUrl,
-          videoPath: input.videoPath,
-          dim: input.dimensions,
-          isReel: false,
-          authMode: options.authMode,
-          checkFiles,
-          fieldPrefix: "video",
-        },
-        issues,
-      );
     }
   } else if (input.kind === "carousel") {
     if (input.userTags && input.userTags.length > 0) {
@@ -488,7 +417,6 @@ export function validateInstagramPost(
             videoPath: item.videoPath,
             dim: item.dimensions,
             isReel: false,
-            authMode: options.authMode,
             checkFiles,
             fieldPrefix: `carouselItems[${i}]`,
           },

@@ -51,30 +51,16 @@ async function xMediaRequest(
   deps: XMediaUploadDeps,
   options: { contentType?: string; body?: RequestInit["body"]; timeoutMs?: number } = {},
 ): Promise<Record<string, unknown>> {
-  const authHeader = await deps.auth.resolveAuthHeader(method, url, "user-any", deps.signal);
+  const authHeader = await deps.auth.resolveAuthHeader(method, url, "user-any");
   const headers: Record<string, string> = { Authorization: authHeader };
   if (options.contentType) headers["Content-Type"] = options.contentType;
-  let res = await deps.http.requestJson<Record<string, unknown>>(url, {
+  const res = await deps.http.requestJson<Record<string, unknown>>(url, {
     method,
     headers,
     body: options.body,
     timeoutMs: options.timeoutMs,
     signal: deps.signal,
   });
-  if (res.status === 401 && authHeader.startsWith("Bearer ") && deps.auth.canRefreshOAuth2("user-any")) {
-    const refreshed = await deps.auth.forceRefreshOAuth2OnUnauthorized(
-      authHeader.slice("Bearer ".length),
-      deps.signal,
-    );
-    headers["Authorization"] = `Bearer ${refreshed}`;
-    res = await deps.http.requestJson<Record<string, unknown>>(url, {
-      method,
-      headers,
-      body: options.body,
-      timeoutMs: options.timeoutMs,
-      signal: deps.signal,
-    });
-  }
   if (res.status < 200 || res.status >= 300) {
     throw deps.classifyError(res.status, res.data, res.rateLimit);
   }

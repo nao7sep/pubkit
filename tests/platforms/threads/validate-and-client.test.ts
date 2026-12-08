@@ -65,20 +65,11 @@ describe("Threads validator", () => {
     const badTag = validateThreadsPost({ text: "Hello", topicTag: "Node.js & TS" });
     expect(badTag.valid).toBe(false);
     expect(badTag.issues.some((i) => i.code === "threads.topicTag.forbiddenChar")).toBe(true);
-
-    // Poll + media mutual exclusivity
-    const badPoll = validateThreadsPost({
-      text: "Vote",
-      imageUrl: "https://cdn.example.com/a.jpg",
-      pollAttachment: { optionA: "Yes", optionB: "No" },
-    });
-    expect(badPoll.valid).toBe(false);
-    expect(badPoll.issues.some((i) => i.code === "threads.poll.mutuallyExclusive")).toBe(true);
   });
 });
 
 describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync", () => {
-  it("uses auto_publish_text=true for TEXT, keeps is_made_with_ai parent-only on carousels, and maps literal INVALID_ASPEC_RATIO", async () => {
+  it("uses auto_publish_text=true for TEXT, creates carousels, and maps literal INVALID_ASPEC_RATIO", async () => {
     const requests: Array<{ method: string; url: string; body: string }> = [];
     let containerSeq = 0;
 
@@ -126,10 +117,9 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(txt.id).toBe("c-1");
     expect(requests[0]!.body).toContain("auto_publish_text=true");
 
-    // 2. Carousel with isMadeWithAi: children MUST NOT receive is_made_with_ai; parent MUST receive it
+    // 2. Carousel creates children first then parent
     const car = await client.post({
       text: "Carousel post",
-      isMadeWithAi: true,
       carouselItems: [
         { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/1.jpg", altText: "One" },
         { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/2.jpg", altText: "Two" },
@@ -138,11 +128,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(car.id).toBe("pub-999");
     const childPosts = requests.filter((r) => r.body.includes("is_carousel_item=true"));
     expect(childPosts).toHaveLength(2);
-    for (const c of childPosts) {
-      expect(c.body).not.toContain("is_made_with_ai");
-    }
     const parentPost = requests.find((r) => r.body.includes("media_type=CAROUSEL"));
-    expect(parentPost?.body).toContain("is_made_with_ai=true");
     expect(parentPost?.body).toContain("children=c-2%2Cc-3");
 
     // 3. Container ERROR with Meta's literal typo `INVALID_ASPEC_RATIO` -> media.processingFailed with errorMessage details
@@ -246,10 +232,10 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     });
 
     const layout = { postsDir, metadataDir, imagesDir };
-    const s1 = await client.sync(layout, { includeGhostPosts: true, hydrateMetrics: true });
+    const s1 = await client.sync(layout, { hydrateMetrics: true });
     expect(refreshedCalls).toBe(1);
-    expect(s1.discovered).toBe(3); // threads + replies + ghost_posts merged!
-    expect(s1.written).toBe(3);
+    expect(s1.discovered).toBe(2); // threads + replies merged!
+    expect(s1.written).toBe(2);
     expect(s1.mediaDownloaded).toBe(1);
     expect(mediaDownloads).toBe(1);
 
@@ -262,7 +248,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(meta1.metrics.saves).toBeNull(); // Explicitly null!
 
     // 2nd sync with refreshExisting=true: media already on disk -> ZERO media HTTP downloads
-    const s2 = await client.sync(layout, { includeGhostPosts: true, refreshExisting: true });
+    const s2 = await client.sync(layout, { refreshExisting: true });
     expect(s2.mediaDownloaded).toBe(0);
     expect(s2.mediaSkipped).toBe(1);
     expect(mediaDownloads).toBe(1);

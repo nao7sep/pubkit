@@ -90,18 +90,7 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
     expect(BSKY_MAX_EXTERNAL_THUMB_BYTES).toBe(1_000_000);
   });
 
-  it("rejects threadgate on reply posts and enforces mutual exclusivity of media embeds", () => {
-    const replyGate = validateBlueskyPost({
-      text: "reply",
-      reply: {
-        root: { uri: "at://did:plc:abc/app.bsky.feed.post/1", cid: "bafy1" },
-        parent: { uri: "at://did:plc:abc/app.bsky.feed.post/1", cid: "bafy1" },
-      },
-      threadgate: { allow: [] },
-    });
-    expect(replyGate.valid).toBe(false);
-    expect(replyGate.issues.some((i) => i.code === "bluesky.threadgate.rootOnly")).toBe(true);
-
+  it("enforces mutual exclusivity of media embeds", () => {
     const dualEmbed = validateBlueskyPost(
       {
         text: "both",

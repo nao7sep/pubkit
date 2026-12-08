@@ -246,7 +246,7 @@ describe("Follow-up Claude review regressions", () => {
     await expect(otherClient.getMe()).rejects.toMatchObject({ code: "store.invalid" });
   });
 
-  it("#9 & #12: Meta code 100/subcode 33 maps to api.notFound, and low-view IG Story code 10 archives media without aborting sync", async () => {
+  it("#9 & #12: Meta code 100/subcode 33 maps to api.notFound, and subcode 2108006 archives media without aborting sync", async () => {
     const err = classifyMetaGraphError(
       "Threads",
       400,
@@ -255,29 +255,25 @@ describe("Follow-up Claude review regressions", () => {
     );
     expect(err.code).toBe("api.notFound");
 
-    const dir = await makeTempDir("pubkit-ig-story-");
+    const dir = await makeTempDir("pubkit-ig-insights-");
     const postsDir = path.join(dir, "posts");
     const imagesDir = path.join(dir, "images");
     const ig = new InstagramClient({
       credentials: {
         format: "pubkit/instagram-credentials@1",
-        authMode: "instagram-login",
         account: { igUserId: "ig1" },
         auth: { accessToken: "tok" },
       },
       fetch: async (input) => {
         const url = new URL(String(input));
         if (url.pathname.endsWith("/ig1/media")) {
-          return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
-        }
-        if (url.pathname.endsWith("/ig1/stories")) {
           return new Response(
             JSON.stringify({
               data: [
                 {
-                  id: "story1",
+                  id: "media1",
                   media_type: "IMAGE",
-                  media_url: "https://cdn.example.com/story1.jpg",
+                  media_url: "https://cdn.example.com/media1.jpg",
                   timestamp: "2026-12-08T01:00:00+0000",
                 },
               ],
@@ -291,10 +287,10 @@ describe("Follow-up Claude review regressions", () => {
             headers: { "content-type": "image/jpeg" },
           });
         }
-        if (url.pathname.endsWith("/story1/insights")) {
+        if (url.pathname.endsWith("/media1/insights")) {
           return new Response(
             JSON.stringify({
-              error: { code: 10, error_subcode: 2108006, message: "Not enough viewers for the media to show insights" },
+              error: { code: 100, error_subcode: 2108006, message: "Invalid parameter" },
             }),
             { status: 400, headers: { "content-type": "application/json" } },
           );
@@ -303,48 +299,25 @@ describe("Follow-up Claude review regressions", () => {
       },
     });
 
-    const syncRes = await ig.sync(
-      { postsDir, imagesDir },
-      { includeStories: true, hydrateMetrics: true },
-    );
+    const syncRes = await ig.sync({ postsDir, imagesDir }, { hydrateMetrics: true });
     expect(syncRes.mediaDownloaded).toBe(1);
     expect(syncRes.itemErrors).toHaveLength(1);
     expect(syncRes.itemErrors[0]?.stage).toBe("metrics");
   });
 
-  it("#10 & #14: X partitions <30d vs >=30d tweets for private metrics, handles reactive 401 refresh without expiresAt, and respects rotated credentials refreshToken", async () => {
-    const dir = await makeTempDir("pubkit-x-auth14-");
-    const sessionFile = path.join(dir, "x-session.json");
+  it("#10: X partitions <30d vs >=30d tweets for private metrics before chunking", async () => {
     const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
-
     const batchFields: string[] = [];
-    let firstCall = true;
     const client = new XClient({
       credentials: {
         format: "pubkit/x-credentials@1",
         account: { userId: "u1" },
-        oauth2: {
-          clientId: "cid",
-          accessToken: "STALE_NO_EXPIRY_TOKEN",
-          refreshToken: "REFRESH_SEED_1",
-        },
+        oauth1: { consumerKey: "ck", consumerSecret: "cs", accessToken: "at", accessTokenSecret: "ats" },
       },
-      sessionStore: new SessionStore({ platform: "x", sessionFile, now: () => nowMs }),
       now: () => nowMs,
-      fetch: async (input, init) => {
+      fetch: async (input) => {
         const url = new URL(String(input));
-        const auth = (init?.headers as Record<string, string> | undefined)?.["Authorization"] ?? "";
-        if (url.pathname === "/2/oauth2/token") {
-          return new Response(
-            JSON.stringify({ access_token: "FRESH_TOKEN_2", refresh_token: "REFRESH_ROTATED_2", expires_in: 7200 }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
         if (url.pathname === "/2/tweets") {
-          if (firstCall && auth === "Bearer STALE_NO_EXPIRY_TOKEN") {
-            firstCall = false;
-            return new Response(JSON.stringify({ title: "Unauthorized" }), { status: 401 });
-          }
           batchFields.push(`${url.searchParams.get("ids")}:${url.searchParams.get("tweet.fields")}`);
           const reqIds = (url.searchParams.get("ids") ?? "").split(",");
           return new Response(
@@ -474,48 +447,8 @@ describe("Follow-up Claude review regressions", () => {
     }
   });
 
-  it("N1, #11, N4, #15-entryway: X omits-expiresAt never clobbers rotated refreshToken, dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
+  it("#11, N4, #15-entryway: dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
     const dir = await makeTempDir("pubkit-pass2-");
-
-    // N1: X OAuth 2.0 without expiresAt -> 1st 401 rotates seed -> 2h later MUST refresh using live rotated token, NOT overwrite with stale credSeed!
-    const sessionFile = path.join(dir, "x-n1.json");
-    let nowMs = Date.parse("2026-12-08T12:00:00.000Z");
-    const refreshCalls: string[] = [];
-    const xClient = new XClient({
-      credentials: {
-        format: "pubkit/x-credentials@1",
-        account: { userId: "u1" },
-        oauth2: { clientId: "cid", accessToken: "SEED_AT", refreshToken: "SEED_RT" },
-      },
-      sessionStore: new SessionStore({ platform: "x", sessionFile, now: () => nowMs }),
-      now: () => nowMs,
-      fetch: async (input, init) => {
-        const url = new URL(String(input));
-        const auth = (init?.headers as Record<string, string> | undefined)?.["Authorization"] ?? "";
-        if (url.pathname === "/2/oauth2/token") {
-          const bodyStr = String(init?.body ?? "");
-          const rt = new URLSearchParams(bodyStr).get("refresh_token") ?? "";
-          refreshCalls.push(rt);
-          const n = refreshCalls.length;
-          return new Response(
-            JSON.stringify({ access_token: `ROTATED_AT_${n}`, refresh_token: `ROTATED_RT_${n}`, expires_in: 7200 }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (auth === "Bearer SEED_AT") {
-          return new Response(JSON.stringify({ title: "Unauthorized" }), { status: 401 });
-        }
-        return new Response(JSON.stringify({ data: { id: "u1", username: "u1", name: "U1" } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      },
-    });
-    await xClient.getMe();
-    // Advance clock 3 hours so ROTATED_AT_1 expires; next call MUST refresh with ROTATED_RT_1 (never SEED_RT / SEED_AT)!
-    nowMs += 3 * 3_600_000;
-    await xClient.getTweets(["1"], { includePrivateMetrics: true });
-    expect(refreshCalls).toEqual(["SEED_RT", "ROTATED_RT_1"]);
 
     // #11: Mid-stream network error in downloadBinaryAtomic MUST throw api.network (NOT fatal fs.failed)!
     const http = new HttpTransport({

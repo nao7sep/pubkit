@@ -5,10 +5,8 @@
 import {
   CLI_EXIT_CODES,
   PubKitError,
-  SessionStore,
   collectCredentialSecrets,
   loadInstagramCredentials,
-  type InstagramAuthMode,
 } from "../../core/index.ts";
 import {
   SHARED_STORAGE_OPTIONS,
@@ -31,33 +29,27 @@ import type {
 } from "./types.ts";
 import { validateInstagramPost } from "./validate.ts";
 
-const IG_HELP = `PubKit Meta Instagram Graph API commands
+const IG_HELP = `PubKit Meta Instagram Graph API commands (Facebook Login)
 
 Usage:
   pubkit instagram <command> [options]
 
 Commands:
-  validate                    Validate caption, hashtags, JPEG/aspect-ratio, video limits, and authMode offline
-  quota                       Fetch 24h content_publishing_limit + app usage headers
-  post                        Publish photo, carousel (--file), reel, trial-reel, or story (--dry-run supported)
-  delete <media-id>           Delete an Instagram media post (facebook-login + instagram_manage_contents only)
-  comment <media-id>          Post a comment on a media item (--text)
-  comments <media-id>         List comments on a media item
-  hide-comment <comment-id>   Hide or unhide a comment (--unhide to restore)
-  delete-comment <comment-id> Delete a comment
-  activity                    Fetch own media (+ optional --include-stories)
-  sync                        Idempotent Canonical JSON sync + immediate expiring signed-URL media archival
+  validate                    Validate caption, hashtags, JPEG/aspect-ratio, and video limits offline
+  post                        Publish photo, carousel (--file), reel, or trial-reel (--dry-run supported)
+  delete <media-id>           Delete an Instagram media post
+  sync                        Idempotent Canonical JSON sync + expiring signed-URL media archival
   refresh-metrics             Refresh post-April 2025 unified views Insights schema
   account-insights            Fetch account-level Insights (daily)
-  discover-profile <username> Lookup a public Business/Creator profile via business_discovery (facebook-login only)
-  hashtag-search <tag>        Search top/recent hashtag media (facebook-login only; 30 unique/7d)
+  discover-profile <username> Lookup a public Business/Creator profile via business_discovery
+  hashtag-search <tag>        Search top/recent hashtag media (30 unique/7d)
 
 Common options:
   --credentials <path>        Path to pubkit/instagram-credentials@1 JSON (or PUBKIT_INSTAGRAM_CREDENTIALS_FILE)
-  --session-file <path>       Optional lock-protected session cache for instagram-login token refresh
+  --timeout-ms <ms>           Per-request timeout in milliseconds
 `;
 
-const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
+const COMMON_FLAGS = ["credentials", "timeout-ms"];
 const STORAGE_FLAGS = ["posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 const POST_FLAGS = [
   "kind",
@@ -79,16 +71,10 @@ const POST_FLAGS = [
 ];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  validate: new Set([...POST_FLAGS, "auth-mode"]),
-  quota: new Set(COMMON_FLAGS),
+  validate: new Set(POST_FLAGS),
   post: new Set([...COMMON_FLAGS, ...POST_FLAGS, "dry-run"]),
   delete: new Set(COMMON_FLAGS),
-  comment: new Set([...COMMON_FLAGS, "text"]),
-  comments: new Set([...COMMON_FLAGS, "max-items"]),
-  "hide-comment": new Set([...COMMON_FLAGS, "unhide"]),
-  "delete-comment": new Set(COMMON_FLAGS),
-  activity: new Set([...COMMON_FLAGS, "include-stories", "max-items", "max-pages"]),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "include-stories", "full-sync", "refresh-existing", "download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "hydrate-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
   "account-insights": new Set([...COMMON_FLAGS, "since", "until"]),
   "discover-profile": new Set(COMMON_FLAGS),
@@ -111,20 +97,12 @@ async function buildClient(
   }
   const credentials = await loadInstagramCredentials(credPath, (w) => ctx.writeStderr(`Warning: ${w}`));
   ctx.logger.addSecrets(collectCredentialSecrets(credentials));
-  const sessionFile = typeof values["session-file"] === "string" ? values["session-file"] : undefined;
-  const sessionStore = sessionFile
-    ? new SessionStore({
-        platform: "instagram",
-        sessionFile,
-        onWarn: (w) => ctx.writeStderr(`Warning: ${w}`),
-      })
-    : undefined;
   const timeoutMs = intOpt(
     typeof values["timeout-ms"] === "string" ? values["timeout-ms"] : undefined,
     "timeout-ms",
     { min: 1 },
   );
-  return new InstagramClient({ credentials, sessionStore, timeoutMs, hashtagPolicy, logger: ctx.logger });
+  return new InstagramClient({ credentials, timeoutMs, hashtagPolicy, logger: ctx.logger });
 }
 
 export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> {
@@ -146,14 +124,11 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
-    "session-file": { type: "string" },
     "timeout-ms": { type: "string" },
-    "auth-mode": { type: "string" },
     "hashtag-policy": { type: "string" },
     kind: { type: "string" },
     caption: { type: "string" },
     "caption-file": { type: "string" },
-    text: { type: "string" },
     "image-url": { type: "string" },
     "video-url": { type: "string" },
     "video-path": { type: "string" },
@@ -167,13 +142,11 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     file: { type: "string" },
     "dry-run": { type: "boolean" },
     "no-file-check": { type: "boolean" },
-    "include-stories": { type: "boolean" },
     "max-items": { type: "string" },
     "max-pages": { type: "string" },
     since: { type: "string" },
     until: { type: "string" },
     mode: { type: "string" },
-    unhide: { type: "boolean" },
     ...SHARED_STORAGE_OPTIONS,
     "full-sync": { type: "boolean" },
     "refresh-existing": { type: "boolean" },
@@ -186,15 +159,12 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
   const pos = parsed.positionals;
   rejectUnsupportedFlags(v as Record<string, unknown>, allowed, `instagram ${command}`);
 
-  const authMode = enumOpt(v["auth-mode"], "auth-mode", ["instagram-login", "facebook-login"] as const) as
-    | InstagramAuthMode
-    | undefined;
   const hashtagPolicy = enumOpt(v["hashtag-policy"], "hashtag-policy", [
     "warn-5",
     "strict-5",
     "legacy-30",
   ] as const) as InstagramHashtagPolicy | undefined;
-  const explicitKind = enumOpt(v.kind, "kind", ["photo", "carousel", "reel", "trial-reel", "story"] as const) as
+  const explicitKind = enumOpt(v.kind, "kind", ["photo", "carousel", "reel", "trial-reel"] as const) as
     | InstagramPostKind
     | undefined;
   const trialStrategy = enumOpt(v["trial-strategy"], "trial-strategy", ["MANUAL", "SS_PERFORMANCE"] as const) as
@@ -230,7 +200,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       return loaded as InstagramPostInput;
     }
 
-    // If --trial-strategy is provided without --kind, infer "trial-reel" so it never accidentally publishes a public Reel (S12).
     const inferredKind: InstagramPostKind =
       explicitKind ?? (trialStrategy ? "trial-reel" : v["video-url"] || v["video-path"] ? "reel" : "photo");
 
@@ -256,7 +225,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     rejectExtraPositionals(pos, 0, "instagram validate");
     const input = await buildPostInput();
     const res = validateInstagramPost(input, {
-      authMode,
       hashtagPolicy,
       checkFiles: !v["no-file-check"],
     });
@@ -267,15 +235,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
   if (command === "post" && v["dry-run"]) {
     rejectExtraPositionals(pos, 0, "instagram post");
     const input = await buildPostInput();
-    // Load authMode from credentials if available, otherwise validate offline directly.
-    let resolvedAuthMode = authMode;
-    const credPath = v.credentials ?? process.env["PUBKIT_INSTAGRAM_CREDENTIALS_FILE"];
-    if (!resolvedAuthMode && credPath) {
-      const creds = await loadInstagramCredentials(credPath, (w) => ctx.writeStderr(`Warning: ${w}`));
-      resolvedAuthMode = creds.authMode;
-    }
     const check = validateInstagramPost(input, {
-      authMode: resolvedAuthMode,
       hashtagPolicy,
       checkFiles: !v["no-file-check"],
     });
@@ -285,10 +245,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
 
   const client = await buildClient(v as Record<string, unknown>, hashtagPolicy, ctx);
   switch (command) {
-    case "quota":
-      rejectExtraPositionals(pos, 0, "instagram quota");
-      ctx.writeStdout(await client.getQuota(ctx.signal));
-      return CLI_EXIT_CODES.SUCCESS;
     case "post": {
       rejectExtraPositionals(pos, 0, "instagram post");
       const created = await client.post(await buildPostInput(), ctx.signal);
@@ -302,51 +258,10 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       ctx.writeStdout(res);
       return res.deleted ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.RUNTIME_ERROR;
     }
-    case "comment": {
-      rejectExtraPositionals(pos, 1, "instagram comment");
-      if (!pos[0]) throw new PubKitError("args.invalid", "comment requires <media-id>.");
-      if (!v.text) throw new PubKitError("args.invalid", "comment requires --text <message>.");
-      ctx.writeStdout(await client.comment(pos[0], v.text, ctx.signal));
-      return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "comments": {
-      rejectExtraPositionals(pos, 1, "instagram comments");
-      if (!pos[0]) throw new PubKitError("args.invalid", "comments requires <media-id>.");
-      ctx.writeStdout(
-        await client.getComments(pos[0], { limit: intOpt(v["max-items"], "max-items", { min: 1 }), signal: ctx.signal }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "hide-comment": {
-      rejectExtraPositionals(pos, 1, "instagram hide-comment");
-      if (!pos[0]) throw new PubKitError("args.invalid", "hide-comment requires <comment-id>.");
-      ctx.writeStdout(await client.hideComment(pos[0], !v.unhide, ctx.signal));
-      return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "delete-comment": {
-      rejectExtraPositionals(pos, 1, "instagram delete-comment");
-      if (!pos[0]) throw new PubKitError("args.invalid", "delete-comment requires <comment-id>.");
-      const res = await client.deleteComment(pos[0], ctx.signal);
-      ctx.writeStdout(res);
-      return res.deleted ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.RUNTIME_ERROR;
-    }
-    case "activity": {
-      rejectExtraPositionals(pos, 0, "instagram activity");
-      ctx.writeStdout(
-        await client.getActivity({
-          includeStories: v["include-stories"],
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
-    }
     case "sync": {
       rejectExtraPositionals(pos, 0, "instagram sync");
       const storage = parseStorage(v as Record<string, unknown>);
       const result = await client.sync(storage, {
-        includeStories: v["include-stories"],
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
         downloadMedia: v["download-media"],

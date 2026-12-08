@@ -150,20 +150,6 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (url.endsWith("/com.atproto.repo.applyWrites")) {
-          const writes = body["writes"] as Array<{ rkey: string }>;
-          return new Response(
-            JSON.stringify({
-              results: [
-                {
-                  uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/${writes[0]!.rkey}`,
-                  cid: "bafyroot",
-                },
-              ],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
         if (url.endsWith("/com.atproto.repo.createRecord")) {
           createCount += 1;
           return new Response(
@@ -178,9 +164,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       },
     });
 
-    // 3-post thread where item 0 has threadgate (uses applyWrites) and items 1,2 chain replies
+    // 3-post thread chaining root/parent across createRecord calls
     const receipt = await client.thread([
-      { text: "1/3 Root post", threadgate: { allow: [] }, postgate: { disableQuotes: true } },
+      { text: "1/3 Root post" },
       { text: "2/3 Middle post" },
       { text: "3/3 Final post" },
     ]);
@@ -188,20 +174,16 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     expect(receipt.ok).toBe(true);
     expect(receipt.completed).toHaveLength(3);
 
-    const applyCall = bodies.find((b) => b.url.endsWith("/com.atproto.repo.applyWrites"));
-    expect(applyCall).toBeDefined();
-    expect((applyCall!.body["writes"] as unknown[]).length).toBe(3);
-
     const createCalls = bodies.filter((b) => b.url.endsWith("/com.atproto.repo.createRecord"));
-    expect(createCalls).toHaveLength(2);
+    expect(createCalls).toHaveLength(3);
 
-    const post2Record = createCalls[0]!.body["record"] as { reply: { root: { cid: string }; parent: { cid: string } } };
-    const post3Record = createCalls[1]!.body["record"] as { reply: { root: { cid: string }; parent: { cid: string } } };
-    expect(post2Record.reply.root.cid).toBe("bafyroot");
-    expect(post2Record.reply.parent.cid).toBe("bafyroot");
+    const post2Record = createCalls[1]!.body["record"] as { reply: { root: { cid: string }; parent: { cid: string } } };
+    const post3Record = createCalls[2]!.body["record"] as { reply: { root: { cid: string }; parent: { cid: string } } };
+    expect(post2Record.reply.root.cid).toBe("bafy1");
+    expect(post2Record.reply.parent.cid).toBe("bafy1");
     // Crucial 3-level thread invariant: root stays post[0], parent advances to post[1]
-    expect(post3Record.reply.root.cid).toBe("bafyroot");
-    expect(post3Record.reply.parent.cid).toBe("bafy1");
+    expect(post3Record.reply.root.cid).toBe("bafy1");
+    expect(post3Record.reply.parent.cid).toBe("bafy2");
 
     // Partial failure receipt when item 2 fails after items 0 and 1 succeed
     let partialCount = 0;

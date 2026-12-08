@@ -12,7 +12,6 @@ import {
   isFatalSyncError,
   isPubKitError,
   mergeExistingMediaList,
-  normalizeText,
   normalizeUtcTimestamp,
   persistRefreshedMetrics,
   readSyncState,
@@ -43,7 +42,6 @@ import type {
   ThreadsPostInput,
   ThreadsPostRecord,
   ThreadsProfile,
-  ThreadsQuotaSnapshot,
   ThreadsRefreshMetricsOptions,
   ThreadsRefreshMetricsResult,
   ThreadsSearchOptions,
@@ -142,7 +140,7 @@ function normalizeThreadsMedia(raw: Record<string, unknown>): ThreadsMediaRecord
   return out;
 }
 
-function normalizeThreadsPost(raw: Record<string, unknown>, isGhostPost?: boolean): ThreadsPostRecord {
+function normalizeThreadsPost(raw: Record<string, unknown>): ThreadsPostRecord {
   const media = normalizeThreadsMedia(raw);
   const rootPost = raw["root_post"] as { id?: string } | undefined;
   const repliedTo = raw["replied_to"] as { id?: string } | undefined;
@@ -160,7 +158,6 @@ function normalizeThreadsPost(raw: Record<string, unknown>, isGhostPost?: boolea
     ...(typeof raw["is_quote_post"] === "boolean" ? { isQuotePost: raw["is_quote_post"] } : {}),
     ...(typeof raw["is_reply"] === "boolean" ? { isReply: raw["is_reply"] } : {}),
     ...(typeof raw["is_reply_owned_by_me"] === "boolean" ? { isReplyOwnedByMe: raw["is_reply_owned_by_me"] } : {}),
-    ...(isGhostPost ? { isGhostPost: true } : {}),
     ...(typeof raw["topic_tag"] === "string" ? { topicTag: raw["topic_tag"] } : {}),
     ...(typeof raw["alt_text"] === "string" ? { altText: raw["alt_text"] } : {}),
     ...(rootPost?.id ? { rootPostId: rootPost.id } : {}),
@@ -225,26 +222,9 @@ export class ThreadsClient {
     if (items.length === 0) {
       throw new PubKitError("args.invalid", "Thread requires at least one post item.");
     }
-    // Validate reply items >= 1 WITH synthetic replyToId and reject ghost posts on multi-item chains (P3).
-    const results = items.map((item, idx) => {
-      const check = validateThreadsPost(idx === 0 ? item : { ...item, replyToId: item.replyToId ?? "placeholder" });
-      if (idx === 0 && items.length > 1 && item.isGhostPost) {
-        return {
-          ...check,
-          valid: false,
-          issues: [
-            ...check.issues,
-            {
-              severity: "error" as const,
-              code: "threads.ghostPost.noReplies",
-              field: "isGhostPost",
-              message: "Ghost posts cannot be the root of a multi-post reply chain.",
-            },
-          ],
-        };
-      }
-      return check;
-    });
+    const results = items.map((item, idx) =>
+      validateThreadsPost(idx === 0 ? item : { ...item, replyToId: item.replyToId ?? "placeholder" }),
+    );
     return { valid: results.every((r) => r.valid), results };
   }
 
@@ -253,7 +233,6 @@ export class ThreadsClient {
       platform: "threads",
       platformLabel: "Threads",
       grantType: "th_refresh_token",
-      allowRefresh: true,
       accountId: this.sessionAccountId,
       credentialsAuth: this.credentials.auth,
       graphBaseUrl: this.baseUrl,
@@ -392,53 +371,13 @@ export class ThreadsClient {
     if (input.replyToId) baseParams["reply_to_id"] = input.replyToId;
     if (input.quotePostId) baseParams["quote_post_id"] = input.quotePostId;
     if (input.replyControl) baseParams["reply_control"] = input.replyControl;
-    if (input.isGhostPost) baseParams["is_ghost_post"] = "true";
-    if (input.isMadeWithAi) baseParams["is_made_with_ai"] = "true";
-    if (input.textAttachment) {
-      baseParams["text_attachment"] = JSON.stringify({
-        plaintext: normalizeText(input.textAttachment.plaintext),
-        ...(input.textAttachment.linkAttachmentUrl
-          ? { link_attachment_url: input.textAttachment.linkAttachmentUrl }
-          : {}),
-        ...(input.textAttachment.textWithStylingInfo
-          ? {
-              text_with_styling_info: input.textAttachment.textWithStylingInfo.map((s) => ({
-                offset: s.offset,
-                length: s.length,
-                styling_info: s.stylingInfo,
-              })),
-            }
-          : {}),
-      });
-    }
-    if (input.pollAttachment) {
-      baseParams["poll_attachment"] = JSON.stringify({
-        option_a: input.pollAttachment.optionA.trim(),
-        option_b: input.pollAttachment.optionB.trim(),
-        ...(input.pollAttachment.optionC ? { option_c: input.pollAttachment.optionC.trim() } : {}),
-        ...(input.pollAttachment.optionD ? { option_d: input.pollAttachment.optionD.trim() } : {}),
-      });
-    }
-    if (input.textEntities && input.textEntities.length > 0) {
-      baseParams["text_entities"] = JSON.stringify(
-        input.textEntities.map((e) => ({
-          entity_type: e.entityType,
-          offset: e.offset,
-          length: e.length,
-        })),
-      );
-    }
 
-    // Use 1-step `auto_publish_text=true` ONLY for plain TEXT posts (not polls, attachments, spoilers, or ghost posts, P21).
+    // Use 1-step `auto_publish_text=true` ONLY for plain TEXT posts.
     const isPlainText =
       mediaType === "TEXT" &&
-      !input.pollAttachment &&
-      !input.textAttachment &&
       !input.linkAttachment &&
       !input.quotePostId &&
-      !input.replyToId &&
-      !input.textEntities?.length &&
-      !input.isGhostPost;
+      !input.replyToId;
 
     if (isPlainText && (input.autoPublishText ?? true)) {
       baseParams["auto_publish_text"] = "true";
@@ -469,7 +408,6 @@ export class ThreadsClient {
         if (child.mediaType === "IMAGE" && child.imageUrl) cParams["image_url"] = child.imageUrl;
         if (child.mediaType === "VIDEO" && child.videoUrl) cParams["video_url"] = child.videoUrl;
         if (child.altText) cParams["alt_text"] = child.altText;
-        if (child.isSpoilerMedia) cParams["is_spoiler_media"] = "true";
         const { data: childData } = await this.requestGraph<{ id?: string }>(
           "POST",
           `/${encodeURIComponent(userId)}/threads`,
@@ -481,15 +419,12 @@ export class ThreadsClient {
         childIds.push(childData.id);
       }
       baseParams["children"] = childIds.join(",");
-      if (input.isSpoilerMedia) baseParams["is_spoiler_media"] = "true";
     } else if (mediaType === "IMAGE") {
       baseParams["image_url"] = input.imageUrl!;
       if (input.altText) baseParams["alt_text"] = input.altText;
-      if (input.isSpoilerMedia) baseParams["is_spoiler_media"] = "true";
     } else if (mediaType === "VIDEO") {
       baseParams["video_url"] = input.videoUrl!;
       if (input.altText) baseParams["alt_text"] = input.altText;
-      if (input.isSpoilerMedia) baseParams["is_spoiler_media"] = "true";
     }
 
     const { data: container } = await this.requestGraph<{ id?: string }>(
@@ -532,7 +467,6 @@ export class ThreadsClient {
       text,
       timestamp: new Date(this.now()).toISOString(),
       ...(input.topicTag ? { topicTag: input.topicTag.trim() } : {}),
-      ...(input.isGhostPost ? { isGhostPost: true } : {}),
       ...(input.replyToId ? { repliedToId: input.replyToId, isReply: true } : {}),
     };
   }
@@ -593,17 +527,6 @@ export class ThreadsClient {
     return { ok: true, partial: false, completed };
   }
 
-  async repost(mediaId: string, signal?: AbortSignal): Promise<{ id: string }> {
-    const { data } = await this.requestGraph<{ id?: string }>(
-      "POST",
-      `/${encodeURIComponent(mediaId)}/repost`,
-      undefined,
-      signal,
-    );
-    if (!data?.id) throw new PubKitError("api.http", "Threads repost response missing id.");
-    return { id: data.id };
-  }
-
   async delete(mediaId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
     const { data } = await this.requestGraph<{ success?: boolean; deleted_id?: string }>(
       "DELETE",
@@ -614,33 +537,10 @@ export class ThreadsClient {
     return { id: data?.deleted_id ?? mediaId, deleted: data?.success ?? true };
   }
 
-  async getQuota(signal?: AbortSignal): Promise<ThreadsQuotaSnapshot> {
-    const userId = await this.resolveUserId(signal);
-    const { data } = await this.requestGraph<{ data?: Array<Record<string, unknown>> }>(
-      "GET",
-      `/${encodeURIComponent(userId)}/threads_publishing_limit`,
-      { fields: "quota_usage,config,reply_quota_usage,reply_config,delete_quota_usage,delete_config" },
-      signal,
-    );
-    const row = data?.data?.[0] ?? {};
-    const cfg = row["config"] as Record<string, unknown> | undefined;
-    const replyCfg = row["reply_config"] as Record<string, unknown> | undefined;
-    const delCfg = row["delete_config"] as Record<string, unknown> | undefined;
-    return {
-      quotaUsage: typeof row["quota_usage"] === "number" ? row["quota_usage"] : undefined,
-      quotaTotal: typeof cfg?.["quota_total"] === "number" ? cfg["quota_total"] : undefined,
-      quotaDuration: typeof cfg?.["quota_duration"] === "number" ? cfg["quota_duration"] : undefined,
-      replyQuotaUsage: typeof row["reply_quota_usage"] === "number" ? row["reply_quota_usage"] : undefined,
-      replyQuotaTotal: typeof replyCfg?.["quota_total"] === "number" ? replyCfg["quota_total"] : undefined,
-      deleteQuotaUsage: typeof row["delete_quota_usage"] === "number" ? row["delete_quota_usage"] : undefined,
-      deleteQuotaTotal: typeof delCfg?.["quota_total"] === "number" ? delCfg["quota_total"] : undefined,
-    };
-  }
-
   private async paginateEdge(
     edgePath: string,
     extraParams: Record<string, string>,
-    options: { maxPages: number; maxItems: number; isGhostPost?: boolean; signal?: AbortSignal },
+    options: { maxPages: number; maxItems: number; signal?: AbortSignal },
   ): Promise<ThreadsFeedResult> {
     const items: ThreadsPostRecord[] = [];
     const seen = new Set<string>();
@@ -668,7 +568,7 @@ export class ThreadsClient {
 
       const rows = data?.data ?? [];
       for (const row of rows) {
-        const rec = normalizeThreadsPost(row, options.isGhostPost);
+        const rec = normalizeThreadsPost(row);
         if (!rec.id || seen.has(rec.id)) continue;
         seen.add(rec.id);
         items.push(rec);
@@ -706,12 +606,8 @@ export class ThreadsClient {
       hasMore = hasMore || res.hasMore;
       lastRateLimit = res.rateLimit ?? lastRateLimit;
       for (const item of res.items) {
-        const prev = byId.get(item.id);
-        if (!prev) {
+        if (!byId.has(item.id)) {
           byId.set(item.id, item);
-        } else if (item.isGhostPost && !prev.isGhostPost) {
-          // Preserve ghost post flag when an item overlaps /threads and /ghost_posts (M20).
-          byId.set(item.id, { ...prev, isGhostPost: true });
         }
       }
     };
@@ -729,17 +625,6 @@ export class ThreadsClient {
         await this.paginateEdge(`/${encodeURIComponent(userId)}/replies`, rangeParams, {
           maxPages,
           maxItems,
-          signal: options.signal,
-        }),
-      );
-    }
-
-    if (options.includeGhostPosts) {
-      mergeFrom(
-        await this.paginateEdge(`/${encodeURIComponent(userId)}/ghost_posts`, rangeParams, {
-          maxPages,
-          maxItems,
-          isGhostPost: true,
           signal: options.signal,
         }),
       );
@@ -808,7 +693,6 @@ export class ThreadsClient {
       fetchItems: async () => {
         const activity = await this.getActivity({
           includeReplies: options.includeReplies ?? true,
-          includeGhostPosts: options.includeGhostPosts ?? false,
           since: options.since,
           until: options.until,
           maxPages: options.maxPages ?? (fullSync ? 50 : 5),
@@ -1021,38 +905,6 @@ export class ThreadsClient {
       ...(typeof data["follower_count"] === "number" ? { followerCount: data["follower_count"] } : {}),
       ...(typeof data["is_verified"] === "boolean" ? { isVerified: data["is_verified"] } : {}),
     };
-  }
-
-  async getReplies(
-    mediaId: string,
-    options: { reverse?: boolean; maxPages?: number; maxItems?: number; signal?: AbortSignal } = {},
-  ): Promise<ThreadsFeedResult> {
-    return this.paginateEdge(
-      `/${encodeURIComponent(mediaId)}/replies`,
-      options.reverse !== undefined ? { reverse: String(options.reverse) } : {},
-      { maxPages: options.maxPages ?? 3, maxItems: options.maxItems ?? 50, signal: options.signal },
-    );
-  }
-
-  async getConversation(
-    mediaId: string,
-    options: { reverse?: boolean; maxPages?: number; maxItems?: number; signal?: AbortSignal } = {},
-  ): Promise<ThreadsFeedResult> {
-    return this.paginateEdge(
-      `/${encodeURIComponent(mediaId)}/conversation`,
-      options.reverse !== undefined ? { reverse: String(options.reverse) } : {},
-      { maxPages: options.maxPages ?? 3, maxItems: options.maxItems ?? 50, signal: options.signal },
-    );
-  }
-
-  async hideReply(replyId: string, hide: boolean, signal?: AbortSignal): Promise<{ id: string; hidden: boolean }> {
-    await this.requestGraph(
-      "POST",
-      `/${encodeURIComponent(replyId)}/manage_reply`,
-      { hide: String(hide) },
-      signal,
-    );
-    return { id: replyId, hidden: hide };
   }
 }
 

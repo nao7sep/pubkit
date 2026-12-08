@@ -171,10 +171,8 @@ export function needsMetaProactiveRefresh(
 export async function resolveMetaAccessToken(params: {
   platform: PlatformId;
   platformLabel: "Threads" | "Instagram";
-  grantType: "th_refresh_token" | "ig_refresh_token";
-  allowRefresh: boolean;
+  grantType: "th_refresh_token";
   accountId: string;
-  authMode?: string;
   credentialsAuth: { accessToken: string; issuedAt?: string; expiresAt?: string };
   graphBaseUrl: string;
   http: HttpTransport;
@@ -188,7 +186,6 @@ export async function resolveMetaAccessToken(params: {
     format: SESSION_FORMAT,
     platform: params.platform,
     accountId: params.accountId,
-    ...(params.authMode ? { authMode: params.authMode } : {}),
     accessToken: params.credentialsAuth.accessToken,
     ...(params.credentialsAuth.issuedAt ? { issuedAt: params.credentialsAuth.issuedAt } : {}),
     ...(params.credentialsAuth.expiresAt ? { expiresAt: params.credentialsAuth.expiresAt } : {}),
@@ -209,7 +206,7 @@ export async function resolveMetaAccessToken(params: {
 
   params.http.addSecrets([active.accessToken]);
 
-  if (!params.allowRefresh || !needsMetaProactiveRefresh(active, params.now())) {
+  if (!needsMetaProactiveRefresh(active, params.now())) {
     return active.accessToken;
   }
 
@@ -231,7 +228,6 @@ export async function resolveMetaAccessToken(params: {
           platformLabel: params.platformLabel,
           grantType: params.grantType,
           accountId: params.accountId,
-          authMode: params.authMode,
           graphBaseUrl: params.graphBaseUrl,
           currentToken: tokenToRefresh,
           http: params.http,
@@ -254,9 +250,8 @@ export async function resolveMetaAccessToken(params: {
 export async function refreshMetaLongLivedToken(params: {
   platform: PlatformId;
   platformLabel: "Threads" | "Instagram";
-  grantType: "th_refresh_token" | "ig_refresh_token";
+  grantType: "th_refresh_token";
   accountId: string;
-  authMode?: string;
   graphBaseUrl: string;
   currentToken: string;
   http: HttpTransport;
@@ -287,7 +282,6 @@ export async function refreshMetaLongLivedToken(params: {
     format: SESSION_FORMAT,
     platform: params.platform,
     accountId: params.accountId,
-    ...(params.authMode ? { authMode: params.authMode } : {}),
     accessToken: res.data.access_token,
     issuedAt: new Date(nowMs).toISOString(),
     expiresAt: new Date(nowMs + expiresInSec * 1000).toISOString(),

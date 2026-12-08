@@ -3,7 +3,7 @@
  * OAuth 2.0 / ATProto / Meta tokens, bound to platform + accountId + authMode + endpoint.
  */
 
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, stat, unlink, utimes } from "node:fs/promises";
 import path from "node:path";
 import { resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
@@ -21,15 +21,9 @@ export interface StoredSessionRecord {
   authMode?: string;
   accessToken: string;
   refreshToken?: string;
-  /** Short SHA-256 fingerprint of the credentials-file seed token so re-auth overrides dead stored tokens. */
-  credentialFingerprint?: string;
   issuedAt?: string;
   expiresAt?: string;
   endpoint?: string;
-}
-
-export function hashCredentialSeed(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
 }
 
 export interface SessionBinding {
@@ -57,7 +51,6 @@ function encodeSessionForDisk(session: StoredSessionRecord): Buffer {
     ...(session.authMode ? { authMode: session.authMode } : {}),
     accessToken: encodeObfSecret(session.accessToken),
     ...(session.refreshToken ? { refreshToken: encodeObfSecret(session.refreshToken) } : {}),
-    ...(session.credentialFingerprint ? { credentialFingerprint: session.credentialFingerprint } : {}),
     ...(session.issuedAt ? { issuedAt: session.issuedAt } : {}),
     ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     ...(session.endpoint ? { endpoint: session.endpoint } : {}),
@@ -139,8 +132,6 @@ function decodeSessionFromDisk(
     authMode,
     accessToken,
     refreshToken,
-    credentialFingerprint:
-      typeof obj["credentialFingerprint"] === "string" ? obj["credentialFingerprint"] : undefined,
     issuedAt: typeof obj["issuedAt"] === "string" ? obj["issuedAt"] : undefined,
     expiresAt: typeof obj["expiresAt"] === "string" ? obj["expiresAt"] : undefined,
     endpoint,

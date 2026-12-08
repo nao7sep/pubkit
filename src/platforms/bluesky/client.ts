@@ -270,7 +270,7 @@ export class BlueskyClient {
       uri: "at://did:plc:placeholder/app.bsky.feed.post/placeholder",
       cid: "bafyplaceholder",
     };
-    // Validate reply items >= 1 WITH synthetic reply so root-only `threadgate` fails preflight before item 0 posts (P3).
+    // Validate reply items >= 1 with a synthetic reply ref so each item is checked in its thread role preflight.
     const results = items.map((item, idx) =>
       validateBlueskyPost(
         idx === 0 ? item : { ...item, reply: item.reply ?? { root: placeholderRef, parent: placeholderRef } },
@@ -704,67 +704,7 @@ export class BlueskyClient {
       throw err;
     };
 
-    if (input.threadgate || input.postgate) {
-      const writes: Array<Record<string, unknown>> = [
-        {
-          $type: "com.atproto.repo.applyWrites#create",
-          collection: "app.bsky.feed.post",
-          rkey,
-          value: postRecord,
-        },
-      ];
-      if (input.threadgate) {
-        writes.push({
-          $type: "com.atproto.repo.applyWrites#create",
-          collection: "app.bsky.feed.threadgate",
-          rkey,
-          value: {
-            $type: "app.bsky.feed.threadgate",
-            post: postUri,
-            createdAt,
-            ...(input.threadgate.allow !== undefined ? { allow: input.threadgate.allow } : {}),
-            ...(input.threadgate.hiddenReplies ? { hiddenReplies: input.threadgate.hiddenReplies } : {}),
-          },
-        });
-      }
-      if (input.postgate) {
-        writes.push({
-          $type: "com.atproto.repo.applyWrites#create",
-          collection: "app.bsky.feed.postgate",
-          rkey,
-          value: {
-            $type: "app.bsky.feed.postgate",
-            post: postUri,
-            createdAt,
-            ...(input.postgate.disableQuotes
-              ? { embeddingRules: [{ $type: "app.bsky.feed.postgate#disableRule" }] }
-              : {}),
-            ...(input.postgate.detachedEmbeddingUris
-              ? { detachedEmbeddingUris: input.postgate.detachedEmbeddingUris }
-              : {}),
-          },
-        });
-      }
-
-      const { data } = await this.xrpc<{ results?: Array<{ uri?: string; cid?: string }> }>(
-        "POST",
-        identity.pdsEndpoint,
-        "com.atproto.repo.applyWrites",
-        { bearer: session.accessToken, body: { repo: identity.did, writes }, signal },
-      ).catch(attachRkeyOnAmbiguousError);
-      const first = data?.results?.[0];
-      const uri = first?.uri ?? postUri;
-      const cid = first?.cid;
-      if (!cid) {
-        throw new PubKitError("api.http", `Bluesky applyWrites response missing CID for created post ${uri}.`, {
-          details: { uri, rkey, postUri },
-        });
-      }
-      this.logger?.info("bluesky.post.created", "Created Bluesky post atomically with gates", { uri });
-      return normalizeRawRepoPost(uri, cid, postRecord, identity.handle);
-    }
-
-    // Pass client-generated or caller-supplied TID rkey so ambiguous timeout retries are idempotent/reconcilable (P25 + #18).
+    // Pass client-generated or caller-supplied TID rkey so ambiguous timeout retries are idempotent/reconcilable.
     const { data } = await this.xrpc<{ uri?: string; cid?: string }>(
       "POST",
       identity.pdsEndpoint,
@@ -850,33 +790,6 @@ export class BlueskyClient {
     }
 
     return { ok: true, partial: false, completed };
-  }
-
-  async repost(subject: BlueskyStrongRef, signal?: AbortSignal): Promise<BlueskyStrongRef> {
-    const identity = await this.resolveIdentity(signal);
-    const session = await this.ensureSession(signal);
-    const { data } = await this.xrpc<{ uri?: string; cid?: string }>(
-      "POST",
-      identity.pdsEndpoint,
-      "com.atproto.repo.createRecord",
-      {
-        bearer: session.accessToken,
-        body: {
-          repo: identity.did,
-          collection: "app.bsky.feed.repost",
-          record: {
-            $type: "app.bsky.feed.repost",
-            subject,
-            createdAt: new Date(this.now()).toISOString(),
-          },
-        },
-        signal,
-      },
-    );
-    if (!data?.uri || !data?.cid) {
-      throw new PubKitError("api.http", "Bluesky repost response missing uri/cid.");
-    }
-    return { uri: data.uri, cid: data.cid };
   }
 
   async delete(
@@ -1140,8 +1053,7 @@ export class BlueskyClient {
 
   async sync(storageInput: StorageLayout, options: BlueskySyncOptions = {}): Promise<BlueskySyncResult> {
     const identity = await this.resolveIdentity(options.signal);
-    const collection = options.collection ?? "app.bsky.feed.post";
-    const scope = collection === "app.bsky.feed.post" ? undefined : collection;
+    const collection = "app.bsky.feed.post";
     const fullSync = options.fullSync ?? false;
     const refreshExisting = options.refreshExisting ?? false;
 
@@ -1150,7 +1062,6 @@ export class BlueskyClient {
     return runArchiveSync<BlueskyPostRecord>({
       platform: "bluesky",
       accountId: identity.did,
-      scope,
       storageInput,
       fullSync,
       refreshExisting,
@@ -1164,7 +1075,7 @@ export class BlueskyClient {
           signal: options.signal,
         });
 
-        if ((options.hydrateMetrics ?? false) && collection === "app.bsky.feed.post") {
+        if (options.hydrateMetrics ?? false) {
           const targets = listed.items.filter((t) => refreshExisting || !existingState?.knownIds.includes(t.rkey));
           if (targets.length > 0) {
             const views = await this.getPosts(
@@ -1200,7 +1111,6 @@ export class BlueskyClient {
           const archived = await archiveMediaList({
             postId: item.rkey,
             createdAt: item.createdAt,
-            scope,
             items: media as unknown as Record<string, unknown>[],
             existingItems: existingMedia,
             layout,

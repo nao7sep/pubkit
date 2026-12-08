@@ -15,11 +15,8 @@ export const THREADS_MAX_TEXT_LENGTH = 500;
 export const THREADS_MAX_UNIQUE_LINKS = 5;
 export const THREADS_MAX_ALT_TEXT = 1_000;
 export const THREADS_MAX_TOPIC_TAG = 50;
-export const THREADS_MAX_TEXT_ATTACHMENT = 10_000;
 export const THREADS_MIN_CAROUSEL_ITEMS = 2;
 export const THREADS_MAX_CAROUSEL_ITEMS = 20;
-export const THREADS_MAX_SPOILER_ENTITIES = 10;
-export const THREADS_MAX_POLL_OPTION = 25;
 
 const GRAPHEME_SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 // Match actual emoji graphemes (pictographs, regional flags, keycap sequences, emoji presentation)
@@ -138,12 +135,12 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     });
   }
 
-  if (mediaType === "TEXT" && normalizedText.trim().length === 0 && !input.textAttachment && !input.pollAttachment) {
+  if (mediaType === "TEXT" && normalizedText.trim().length === 0) {
     issues.push({
       severity: "error",
       code: "threads.text.empty",
       field: "text",
-      message: "TEXT post requires non-empty text, textAttachment, or pollAttachment.",
+      message: "TEXT post requires non-empty text.",
     });
   }
 
@@ -258,143 +255,6 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
           message: `Carousel item ${i} altText exceeds ${THREADS_MAX_ALT_TEXT} characters.`,
         });
       }
-    }
-  }
-
-  if (input.textAttachment) {
-    if (mediaType !== "TEXT" || suppliedMediaCount > 0) {
-      issues.push({
-        severity: "error",
-        code: "threads.textAttachment.textOnly",
-        field: "textAttachment",
-        message: "textAttachment is only valid on TEXT posts.",
-      });
-    }
-    const normPlain = normalizeText(input.textAttachment.plaintext);
-    const plainLen = Array.from(normPlain).length;
-    if (plainLen === 0 || plainLen > THREADS_MAX_TEXT_ATTACHMENT) {
-      issues.push({
-        severity: "error",
-        code: "threads.textAttachment.length",
-        field: "textAttachment.plaintext",
-        message: `textAttachment.plaintext must be 1–${THREADS_MAX_TEXT_ATTACHMENT} characters (got ${plainLen}).`,
-      });
-    }
-    if (input.textAttachment.textWithStylingInfo) {
-      if (normPlain !== input.textAttachment.plaintext) {
-        issues.push({
-          severity: "error",
-          code: "threads.textAttachment.stylingRequiresPreNormalized",
-          field: "textAttachment.textWithStylingInfo",
-          message: "textWithStylingInfo requires pre-normalized (NFC + LF) plaintext so offsets do not shift.",
-        });
-      }
-      const sorted = [...input.textAttachment.textWithStylingInfo].sort((a, b) => a.offset - b.offset);
-      for (let i = 0; i < sorted.length; i += 1) {
-        const s = sorted[i]!;
-        if (s.offset < 0 || s.length <= 0 || s.offset + s.length > plainLen) {
-          issues.push({
-            severity: "error",
-            code: "threads.textAttachment.stylingRange",
-            field: `textAttachment.textWithStylingInfo[${i}]`,
-            message: "textAttachment styling range is out of bounds.",
-          });
-        }
-        if (i > 0 && s.offset < sorted[i - 1]!.offset + sorted[i - 1]!.length) {
-          issues.push({
-            severity: "error",
-            code: "threads.textAttachment.stylingOverlap",
-            field: `textAttachment.textWithStylingInfo[${i}]`,
-            message: "textAttachment styling ranges must not overlap.",
-          });
-        }
-      }
-    }
-  }
-
-  if (input.pollAttachment) {
-    if (mediaType !== "TEXT" || suppliedMediaCount > 0 || input.textAttachment) {
-      issues.push({
-        severity: "error",
-        code: "threads.poll.mutuallyExclusive",
-        field: "pollAttachment",
-        message: "pollAttachment is mutually exclusive with media, carousel, and textAttachment.",
-      });
-    }
-    if (input.pollAttachment.optionD !== undefined && input.pollAttachment.optionC === undefined) {
-      issues.push({
-        severity: "error",
-        code: "threads.poll.missingOptionC",
-        field: "pollAttachment.optionD",
-        message: "pollAttachment.optionD cannot be specified without optionC.",
-      });
-    }
-    const opts = [
-      input.pollAttachment.optionA,
-      input.pollAttachment.optionB,
-      input.pollAttachment.optionC,
-      input.pollAttachment.optionD,
-    ].filter((o): o is string => o !== undefined);
-    if (opts.length < 2) {
-      issues.push({
-        severity: "error",
-        code: "threads.poll.minOptions",
-        field: "pollAttachment",
-        message: "Poll requires at least optionA and optionB.",
-      });
-    }
-    for (let i = 0; i < opts.length; i += 1) {
-      const len = Array.from(opts[i]!.trim()).length;
-      if (len === 0 || len > THREADS_MAX_POLL_OPTION) {
-        issues.push({
-          severity: "error",
-          code: "threads.poll.optionLength",
-          field: `pollAttachment.option${i}`,
-          message: `Poll option must be 1–${THREADS_MAX_POLL_OPTION} characters.`,
-        });
-      }
-    }
-  }
-
-  if (input.textEntities && input.textEntities.length > 0) {
-    if (textChanged) {
-      issues.push({
-        severity: "error",
-        code: "threads.textEntities.requiresPreNormalized",
-        field: "textEntities",
-        message: "textEntities offsets require already-normalized (NFC + LF) text so spoiler ranges do not shift.",
-      });
-    }
-    if (input.textEntities.length > THREADS_MAX_SPOILER_ENTITIES) {
-      issues.push({
-        severity: "error",
-        code: "threads.textEntities.maxCount",
-        field: "textEntities",
-        message: `At most ${THREADS_MAX_SPOILER_ENTITIES} textEntities are allowed.`,
-      });
-    }
-    const textLen = Array.from(normalizedText).length;
-    for (let i = 0; i < input.textEntities.length; i += 1) {
-      const e = input.textEntities[i]!;
-      if (e.offset < 0 || e.length <= 0 || e.offset + e.length > textLen) {
-        issues.push({
-          severity: "error",
-          code: "threads.textEntities.outOfBounds",
-          field: `textEntities[${i}]`,
-          message: "textEntities spoiler offset/length exceeds normalized text bounds.",
-        });
-      }
-    }
-  }
-
-  if (input.isGhostPost) {
-    if (mediaType !== "TEXT" || input.replyToId) {
-      issues.push({
-        severity: "error",
-        code: "threads.ghostPost.invalid",
-        field: "isGhostPost",
-        message: "Ghost posts must be top-level TEXT posts (no replies or media embeds).",
-      });
     }
   }
 
