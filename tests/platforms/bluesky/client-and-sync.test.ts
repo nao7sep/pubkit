@@ -1,0 +1,480 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../../../src/cli.ts";
+import {
+  SESSION_FORMAT,
+  SessionStore,
+  decodeStoredSecret,
+  type BlueskyCredentials,
+} from "../../../src/core/index.ts";
+import { createBlueskyClient } from "../../../src/platforms/bluesky/index.ts";
+
+const tempDirs: string[] = [];
+function makeTmp(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-bsky-client-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function makeJwt(expSec: number): string {
+  const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const p = Buffer.from(JSON.stringify({ exp: expSec })).toString("base64url");
+  return `${h}.${p}.sig`;
+}
+
+function makeCreds(overrides?: Partial<BlueskyCredentials>): BlueskyCredentials {
+  return {
+    format: "pubkit/bluesky-credentials@1",
+    account: {
+      did: "did:plc:dh7barnexai7qlaan775gflu",
+      handle: "stale-old-handle.bsky.social",
+      ...overrides?.account,
+    },
+    auth: {
+      appPassword: "xxxx-xxxx-xxxx-xxxx",
+      ...overrides?.auth,
+    },
+  };
+}
+
+describe("BlueskyClient session, publishing, video, threads, and sync", () => {
+  it("resolves identity from permanent DID (ignoring stale handle), rotates single-use refreshSession, and falls back to createSession on Entryway", async () => {
+    const dir = makeTmp();
+    const sessionFile = path.join(dir, "bsky-session.json");
+    const nowMs = Date.parse("2026-12-08T12:00:00Z");
+
+    // Pre-seed expired accessToken + valid refreshToken
+    writeFileSync(
+      sessionFile,
+      JSON.stringify({
+        format: SESSION_FORMAT,
+        platform: "bluesky",
+        accountId: "did:plc:dh7barnexai7qlaan775gflu",
+        accessToken: makeJwt(Math.floor(nowMs / 1000) - 60),
+        refreshToken: "old-refresh-token",
+        issuedAt: "2026-12-08T09:00:00.000Z",
+        expiresAt: "2026-12-08T11:59:00.000Z",
+        endpoint: "https://scalycap.us-west.host.bsky.network",
+      }),
+    );
+
+    const calls: string[] = [];
+    const client = createBlueskyClient({
+      credentials: makeCreds(),
+      now: () => nowMs,
+      sessionStore: new SessionStore({ platform: "bluesky", sessionFile, now: () => nowMs }),
+      fetch: async (input, init) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes("plc.directory/did%3Aplc%3Adh7barnexai7qlaan775gflu")) {
+          return new Response(
+            JSON.stringify({
+              id: "did:plc:dh7barnexai7qlaan775gflu",
+              alsoKnownAs: ["at://mindozer.bsky.social"],
+              service: [
+                {
+                  id: "#atproto_pds",
+                  type: "AtprotoPersonalDataServer",
+                  serviceEndpoint: "https://scalycap.us-west.host.bsky.network",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url === "https://bsky.social/xrpc/com.atproto.server.refreshSession") {
+          const auth = (init?.headers as Record<string, string>)["Authorization"];
+          expect(auth).toBe("Bearer old-refresh-token");
+          return new Response(
+            JSON.stringify({
+              did: "did:plc:dh7barnexai7qlaan775gflu",
+              handle: "mindozer.bsky.social",
+              accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
+              refreshJwt: "new-rotated-refresh-token",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    const identity = await client.resolveIdentity();
+    expect(identity.handle).toBe("mindozer.bsky.social");
+    expect(identity.pdsEndpoint).toBe("https://scalycap.us-west.host.bsky.network");
+
+    const session = await client.ensureSession();
+    expect(session.refreshToken).toBe("new-rotated-refresh-token");
+    expect(calls).toContain("https://bsky.social/xrpc/com.atproto.server.refreshSession");
+    const persisted = JSON.parse(readFileSync(sessionFile, "utf8")) as { refreshToken: string };
+    expect(persisted.refreshToken.startsWith("obf:")).toBe(true);
+    expect(decodeStoredSecret(persisted.refreshToken)).toBe("new-rotated-refresh-token");
+  });
+
+  it("uses atomic applyWrites when threadgate/postgate are present and preserves reply.root on 3-post threads + partial receipt", async () => {
+    const nowMs = Date.parse("2026-12-08T12:00:00Z");
+    const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let createCount = 0;
+
+    const client = createBlueskyClient({
+      credentials: makeCreds({
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      }),
+      now: () => nowMs,
+      sleep: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        bodies.push({ url, body });
+
+        if (url.endsWith("/com.atproto.server.createSession")) {
+          return new Response(
+            JSON.stringify({
+              did: "did:plc:dh7barnexai7qlaan775gflu",
+              handle: "mindozer.bsky.social",
+              accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
+              refreshJwt: "ref1",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/com.atproto.repo.applyWrites")) {
+          const writes = body["writes"] as Array<{ rkey: string }>;
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/${writes[0]!.rkey}`,
+                  cid: "bafyroot",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/com.atproto.repo.createRecord")) {
+          createCount += 1;
+          return new Response(
+            JSON.stringify({
+              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rkey${createCount}`,
+              cid: `bafy${createCount}`,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    // 3-post thread where item 0 has threadgate (uses applyWrites) and items 1,2 chain replies
+    const receipt = await client.thread([
+      { text: "1/3 Root post", threadgate: { allow: [] }, postgate: { disableQuotes: true } },
+      { text: "2/3 Middle post" },
+      { text: "3/3 Final post" },
+    ]);
+
+    expect(receipt.ok).toBe(true);
+    expect(receipt.completed).toHaveLength(3);
+
+    const applyCall = bodies.find((b) => b.url.endsWith("/com.atproto.repo.applyWrites"));
+    expect(applyCall).toBeDefined();
+    expect((applyCall!.body["writes"] as unknown[]).length).toBe(3);
+
+    const createCalls = bodies.filter((b) => b.url.endsWith("/com.atproto.repo.createRecord"));
+    expect(createCalls).toHaveLength(2);
+
+    const post2Record = createCalls[0]!.body["record"] as { reply: { root: { cid: string }; parent: { cid: string } } };
+    const post3Record = createCalls[1]!.body["record"] as { reply: { root: { cid: string }; parent: { cid: string } } };
+    expect(post2Record.reply.root.cid).toBe("bafyroot");
+    expect(post2Record.reply.parent.cid).toBe("bafyroot");
+    // Crucial 3-level thread invariant: root stays post[0], parent advances to post[1]
+    expect(post3Record.reply.root.cid).toBe("bafyroot");
+    expect(post3Record.reply.parent.cid).toBe("bafy1");
+
+    // Partial failure receipt when item 2 fails after items 0 and 1 succeed
+    let partialCount = 0;
+    const partialClient = createBlueskyClient({
+      credentials: makeCreds({
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      }),
+      now: () => nowMs,
+      sleep: async () => {},
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/com.atproto.server.createSession")) {
+          return new Response(
+            JSON.stringify({
+              did: "did:plc:dh7barnexai7qlaan775gflu",
+              handle: "mindozer.bsky.social",
+              accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
+              refreshJwt: "ref1",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/com.atproto.repo.createRecord")) {
+          partialCount += 1;
+          if (partialCount === 3) {
+            return new Response(JSON.stringify({ error: "RateLimitExceeded", message: "Slow down" }), {
+              status: 429,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/p${partialCount}`,
+              cid: `bafyp${partialCount}`,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    const partialReceipt = await partialClient.thread([{ text: "A" }, { text: "B" }, { text: "C" }]);
+    expect(partialReceipt.ok).toBe(false);
+    expect(partialReceipt.partial).toBe(true);
+    expect(partialReceipt.completed).toHaveLength(2);
+    expect(partialReceipt.failedIndex).toBe(2);
+    expect(partialReceipt.error?.code).toBe("api.rateLimited");
+  });
+
+  it("uploads video using exact getServiceAuth aud=did:web:<USER_PDS_HOST> & lxm=com.atproto.repo.uploadBlob", async () => {
+    const dir = makeTmp();
+    const mp4 = path.join(dir, "clip.mp4");
+    writeFileSync(mp4, Buffer.from("fake-mp4-bytes"));
+    const nowMs = Date.parse("2026-12-08T12:00:00Z");
+
+    let seenServiceAuthUrl = "";
+    let polls = 0;
+
+    const client = createBlueskyClient({
+      credentials: makeCreds({
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      }),
+      now: () => nowMs,
+      sleep: async () => {},
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/com.atproto.server.createSession")) {
+          return new Response(
+            JSON.stringify({
+              did: "did:plc:dh7barnexai7qlaan775gflu",
+              handle: "mindozer.bsky.social",
+              accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
+              refreshJwt: "ref1",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/com.atproto.server.getServiceAuth")) {
+          seenServiceAuthUrl = url;
+          return new Response(JSON.stringify({ token: "service-jwt-xyz" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.startsWith("https://video.bsky.app/xrpc/app.bsky.video.uploadVideo")) {
+          return new Response(JSON.stringify({ jobId: "job-777" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.startsWith("https://video.bsky.app/xrpc/app.bsky.video.getJobStatus")) {
+          polls += 1;
+          return new Response(
+            JSON.stringify({
+              jobStatus:
+                polls === 1
+                  ? { jobId: "job-777", state: "JOB_STATE_PROCESSING" }
+                  : {
+                      jobId: "job-777",
+                      state: "JOB_STATE_COMPLETED",
+                      blob: {
+                        $type: "blob",
+                        ref: { $link: "bafyvideo777" },
+                        mimeType: "video/mp4",
+                        size: 14,
+                      },
+                    },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/com.atproto.repo.createRecord")) {
+          return new Response(
+            JSON.stringify({
+              uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/vid1",
+              cid: "bafypostvid",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    const created = await client.post({ text: "Video test", video: { path: mp4, alt: "clip" } });
+    expect(created.rkey).toBe("vid1");
+    expect(seenServiceAuthUrl).toContain(
+      "aud=did%3Aweb%3Ascalycap.us-west.host.bsky.network&lxm=com.atproto.repo.uploadBlob",
+    );
+    expect(polls).toBe(2);
+  });
+
+  it("syncs authoritatively via listRecords, downloads lossless getBlob once with zero-HTTP cid dedup, and batches refreshMetrics", async () => {
+    const dir = makeTmp();
+    const postsDir = path.join(dir, "posts");
+    const metadataDir = path.join(dir, "meta");
+    const imagesDir = path.join(dir, "media/images");
+    const nowMs = Date.parse("2026-12-08T12:00:00Z");
+
+    let blobDownloads = 0;
+    let likeCount = 5;
+
+    const client = createBlueskyClient({
+      credentials: {
+        format: "pubkit/bluesky-credentials@1",
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      },
+      now: () => nowMs,
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.includes("/com.atproto.repo.listRecords")) {
+          return new Response(
+            JSON.stringify({
+              records: [
+                {
+                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/3kpost1",
+                  cid: "bafypost1",
+                  value: {
+                    $type: "app.bsky.feed.post",
+                    text: "Hello image",
+                    createdAt: "2026-12-07T08:00:00.000Z",
+                    embed: {
+                      $type: "app.bsky.embed.images",
+                      images: [
+                        {
+                          alt: "Sample",
+                          image: {
+                            $type: "blob",
+                            ref: { $link: "bafkreiimg1" },
+                            mimeType: "image/png",
+                            size: 12,
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/com.atproto.sync.getBlob")) {
+          blobDownloads += 1;
+          return new Response(Buffer.from("PNG-RAW-DATA"), {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        if (url.includes("/app.bsky.feed.getPosts")) {
+          return new Response(
+            JSON.stringify({
+              posts: [
+                {
+                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/3kpost1",
+                  cid: "bafypost1",
+                  author: { handle: "mindozer.bsky.social" },
+                  record: { text: "Hello image", createdAt: "2026-12-07T08:00:00.000Z" },
+                  likeCount,
+                  repostCount: 1,
+                  replyCount: 0,
+                  quoteCount: 0,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/com.atproto.identity.resolveHandle")) {
+          return new Response(JSON.stringify({ did: "did:plc:feedauthor" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/app.bsky.feed.getFeed")) {
+          expect(url).toContain(encodeURIComponent("at://did:plc:feedauthor/app.bsky.feed.generator/whats-hot"));
+          return new Response(JSON.stringify({ feed: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    const layout = { postsDir, metadataDir, imagesDir };
+
+    // 1st sync: writes post + meta + downloads blob
+    const s1 = await client.sync(layout, { hydrateMetrics: true });
+    expect(s1.written).toBe(1);
+    expect(s1.mediaDownloaded).toBe(1);
+    expect(blobDownloads).toBe(1);
+
+    // 2nd sync with refreshExisting=true: CID file exists locally -> ZERO HTTP getBlob requests!
+    const s2 = await client.sync(layout, { refreshExisting: true, hydrateMetrics: true });
+    expect(s2.mediaDownloaded).toBe(0);
+    expect(s2.mediaSkipped).toBe(1);
+    expect(blobDownloads).toBe(1);
+
+    // refreshMetrics updates only metadataDir file, leaves postsDir untouched
+    const postBefore = readFileSync(path.join(postsDir, "2026/12/3kpost1.json"), "utf8");
+    likeCount = 42;
+    const r1 = await client.refreshMetrics(layout);
+    expect(r1.updated).toBe(1);
+    expect(readFileSync(path.join(postsDir, "2026/12/3kpost1.json"), "utf8")).toBe(postBefore);
+    expect(JSON.parse(readFileSync(path.join(metadataDir, "2026/12/3kpost1.meta.json"), "utf8")).metrics.likeCount).toBe(42);
+
+    // Web feed URL auto-resolution
+    const feed = await client.getFeed("https://bsky.app/profile/discover.bsky.social/feed/whats-hot");
+    expect(feed.items).toEqual([]);
+  });
+
+  it("wires `pubkit bluesky validate` through CLI cleanly", async () => {
+    const out: string[] = [];
+    const code = await runCli(["bluesky", "validate", "--text", "Hello Bluesky!"], undefined, {
+      stdout: (s) => out.push(s),
+      stderr: () => {},
+    });
+    expect(code).toBe(0);
+    const parsed = JSON.parse(out.join(""));
+    expect(parsed.valid).toBe(true);
+    expect(parsed.metrics.graphemes).toBe(14);
+  });
+});

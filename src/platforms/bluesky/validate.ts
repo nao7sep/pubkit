@@ -1,0 +1,272 @@
+/**
+ * Pure offline pre-flight validator for Bluesky AT Protocol posts, embeds, facets, and gates.
+ */
+
+import { statSync } from "node:fs";
+import {
+  countGraphemes,
+  normalizeText,
+  utf8ByteLength,
+  type ValidationIssue,
+  type ValidationResult,
+} from "../../core/index.ts";
+import { validateBlueskyFacets } from "./facets.ts";
+import type { BlueskyPostInput } from "./types.ts";
+
+export const BSKY_MAX_GRAPHEMES = 300;
+export const BSKY_MAX_UTF8_BYTES = 3_000;
+export const BSKY_MAX_IMAGES = 4;
+export const BSKY_MAX_IMAGE_BYTES = 2_000_000; // 2 MB decimal (Lexicon)
+export const BSKY_MAX_EXTERNAL_THUMB_BYTES = 1_000_000; // 1 MB decimal (external.json asymmetry!)
+export const BSKY_MAX_VIDEO_BYTES = 300_000_000; // 300 MB decimal
+export const BSKY_MAX_CAPTION_BYTES = 20_000;
+export const BSKY_MAX_CAPTIONS = 20;
+export const BSKY_MAX_LANGS = 3;
+export const BSKY_MAX_TAGS = 8;
+
+export function validateBlueskyPost(
+  input: BlueskyPostInput,
+  options: { checkFiles?: boolean } = {},
+): ValidationResult {
+  const checkFiles = options.checkFiles ?? true;
+  const issues: ValidationIssue[] = [];
+
+  const normalizedText = normalizeText(input.text ?? "");
+  const graphemes = countGraphemes(normalizedText);
+  const bytes = utf8ByteLength(normalizedText);
+
+  const hasEmbed = Boolean(
+    (input.images?.length ?? 0) > 0 || input.video || input.external || input.quote,
+  );
+
+  if (normalizedText.trim().length === 0 && !hasEmbed) {
+    issues.push({
+      severity: "error",
+      code: "bluesky.text.empty",
+      field: "text",
+      message: "Post text cannot be empty unless an embed (images, video, external card, or quote) is present.",
+    });
+  }
+
+  if (graphemes > BSKY_MAX_GRAPHEMES) {
+    issues.push({
+      severity: "error",
+      code: "bluesky.text.maxGraphemes",
+      field: "text",
+      message: `Text length ${graphemes} graphemes exceeds Bluesky limit of ${BSKY_MAX_GRAPHEMES}.`,
+    });
+  }
+  if (bytes > BSKY_MAX_UTF8_BYTES) {
+    issues.push({
+      severity: "error",
+      code: "bluesky.text.maxBytes",
+      field: "text",
+      message: `Text byte length ${bytes} exceeds Bluesky limit of ${BSKY_MAX_UTF8_BYTES} UTF-8 bytes.`,
+    });
+  }
+  if ((input.text ?? "") !== normalizedText) {
+    issues.push({
+      severity: "warning",
+      code: "bluesky.text.normalized",
+      field: "text",
+      message: "Text will be normalized to NFC + LF before facet byte indexing and submission.",
+    });
+  }
+
+  if (input.langs && input.langs.length > BSKY_MAX_LANGS) {
+    issues.push({
+      severity: "error",
+      code: "bluesky.langs.maxLength",
+      field: "langs",
+      message: `At most ${BSKY_MAX_LANGS} language tags are allowed.`,
+    });
+  }
+
+  if (input.tags) {
+    if (input.tags.length > BSKY_MAX_TAGS) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.tags.maxLength",
+        field: "tags",
+        message: `At most ${BSKY_MAX_TAGS} out-of-band tags are allowed.`,
+      });
+    }
+    for (let i = 0; i < input.tags.length; i += 1) {
+      const t = input.tags[i]!;
+      if (countGraphemes(t) > 64 || utf8ByteLength(t) > 640) {
+        issues.push({
+          severity: "error",
+          code: "bluesky.tags.itemTooLong",
+          field: `tags[${i}]`,
+          message: `Tag "${t}" exceeds 64 graphemes or 640 UTF-8 bytes.`,
+        });
+      }
+    }
+  }
+
+  if (input.facets && input.facets.length > 0) {
+    issues.push(...validateBlueskyFacets(normalizedText, input.facets));
+  }
+
+  // Embed mutual exclusivity (quote may combine with one media embed via recordWithMedia)
+  const mediaEmbedCount =
+    ((input.images?.length ?? 0) > 0 ? 1 : 0) + (input.video ? 1 : 0) + (input.external ? 1 : 0);
+  if (mediaEmbedCount > 1) {
+    issues.push({
+      severity: "error",
+      code: "bluesky.embed.mutuallyExclusive",
+      field: "embed",
+      message: "Only one media embed (images, video, or external card) may be attached per post.",
+    });
+  }
+
+  if (input.images && input.images.length > 0) {
+    if (input.images.length > BSKY_MAX_IMAGES) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.images.maxCount",
+        field: "images",
+        message: `At most ${BSKY_MAX_IMAGES} images are allowed (got ${input.images.length}).`,
+      });
+    }
+    for (let i = 0; i < input.images.length; i += 1) {
+      const img = input.images[i]!;
+      const altGraphemes = countGraphemes(img.alt ?? "");
+      if (altGraphemes > 2_000) {
+        issues.push({
+          severity: "error",
+          code: "bluesky.images.altTooLong",
+          field: `images[${i}].alt`,
+          message: `Image alt text (${altGraphemes} graphemes) exceeds official client cap of 2,000 graphemes.`,
+        });
+      } else if (altGraphemes > 1_000) {
+        issues.push({
+          severity: "warning",
+          code: "bluesky.images.altLongWarning",
+          field: `images[${i}].alt`,
+          message: `Image alt text (${altGraphemes} graphemes) exceeds 1,000 graphemes.`,
+        });
+      }
+      if (checkFiles) {
+        checkFileSize(img.path, BSKY_MAX_IMAGE_BYTES, `images[${i}].path`, "bluesky.images", issues);
+      }
+    }
+  }
+
+  if (input.external?.thumbPath && checkFiles) {
+    checkFileSize(
+      input.external.thumbPath,
+      BSKY_MAX_EXTERNAL_THUMB_BYTES,
+      "external.thumbPath",
+      "bluesky.external.thumb",
+      issues,
+    );
+  }
+
+  if (input.video) {
+    if (input.video.alt && (countGraphemes(input.video.alt) > 1_000 || utf8ByteLength(input.video.alt) > 10_000)) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.video.altTooLong",
+        field: "video.alt",
+        message: "Video alt text exceeds 1,000 graphemes or 10,000 UTF-8 bytes.",
+      });
+    }
+    if (checkFiles) {
+      checkFileSize(input.video.path, BSKY_MAX_VIDEO_BYTES, "video.path", "bluesky.video", issues);
+    }
+    if (input.video.captions) {
+      if (input.video.captions.length > BSKY_MAX_CAPTIONS) {
+        issues.push({
+          severity: "error",
+          code: "bluesky.video.tooManyCaptions",
+          field: "video.captions",
+          message: `At most ${BSKY_MAX_CAPTIONS} caption tracks are allowed.`,
+        });
+      }
+      if (checkFiles) {
+        for (let i = 0; i < input.video.captions.length; i += 1) {
+          checkFileSize(
+            input.video.captions[i]!.path,
+            BSKY_MAX_CAPTION_BYTES,
+            `video.captions[${i}].path`,
+            "bluesky.video.caption",
+            issues,
+          );
+        }
+      }
+    }
+  }
+
+  if (input.threadgate) {
+    if (input.reply) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.threadgate.rootOnly",
+        field: "threadgate",
+        message: "Threadgate applies only to root posts and cannot be attached to a reply.",
+      });
+    }
+    if (input.threadgate.allow && input.threadgate.allow.length > 5) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.threadgate.maxAllow",
+        field: "threadgate.allow",
+        message: "Threadgate allows at most 5 allow rules.",
+      });
+    }
+    if (input.threadgate.hiddenReplies && input.threadgate.hiddenReplies.length > 300) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.threadgate.maxHiddenReplies",
+        field: "threadgate.hiddenReplies",
+        message: "Threadgate allows at most 300 hiddenReplies.",
+      });
+    }
+  }
+
+  if (input.postgate?.detachedEmbeddingUris && input.postgate.detachedEmbeddingUris.length > 50) {
+    issues.push({
+      severity: "error",
+      code: "bluesky.postgate.maxDetached",
+      field: "postgate.detachedEmbeddingUris",
+      message: "Postgate allows at most 50 detachedEmbeddingUris.",
+    });
+  }
+
+  return {
+    valid: !issues.some((i) => i.severity === "error"),
+    normalizedText,
+    issues,
+    metrics: {
+      graphemes,
+      maxGraphemes: BSKY_MAX_GRAPHEMES,
+      utf8Bytes: bytes,
+      maxUtf8Bytes: BSKY_MAX_UTF8_BYTES,
+    },
+  };
+}
+
+function checkFileSize(
+  filePath: string,
+  maxBytes: number,
+  field: string,
+  codePrefix: string,
+  issues: ValidationIssue[],
+): void {
+  try {
+    const info = statSync(filePath);
+    if (info.size === 0) {
+      issues.push({ severity: "error", code: `${codePrefix}.emptyFile`, field, message: `File is empty: ${filePath}` });
+    } else if (info.size > maxBytes) {
+      issues.push({
+        severity: "error",
+        code: `${codePrefix}.tooLarge`,
+        field,
+        message: `File (${info.size} bytes) exceeds limit (${maxBytes} bytes): ${filePath}`,
+      });
+    }
+  } catch {
+    issues.push({ severity: "error", code: `${codePrefix}.notFound`, field, message: `File not found: ${filePath}` });
+  }
+}

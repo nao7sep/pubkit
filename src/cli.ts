@@ -15,6 +15,7 @@ import {
   type DiagnosticLogger,
   type PlatformId,
 } from "./core/index.ts";
+import { runBlueskyCli } from "./platforms/bluesky/cli.ts";
 import { runXCli } from "./platforms/x/cli.ts";
 
 export interface PlatformCliContext {
@@ -91,6 +92,7 @@ function extractGlobalFlags(argv: readonly string[]): {
 
 const DEFAULT_HANDLERS: Partial<Record<PlatformId, PlatformCliHandler>> = {
   x: runXCli,
+  bluesky: runBlueskyCli,
 };
 
 export async function runCli(
