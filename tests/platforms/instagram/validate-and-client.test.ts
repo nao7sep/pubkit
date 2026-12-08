@@ -257,6 +257,79 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     expect(mediaDownloads).toBe(1);
   });
 
+  it("supports carousel publish, discoverProfile, and hashtagSearch over Facebook Login Graph API", async () => {
+    const calls: Array<{ method: string; url: string; body: string }> = [];
+    let containerSeq = 0;
+    const client = createInstagramClient({
+      credentials: makeCreds(),
+      sleep: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? init.body : "";
+        calls.push({ method, url, body });
+        if (method === "POST" && url.endsWith("/1784140000123/media")) {
+          containerSeq += 1;
+          return new Response(JSON.stringify({ id: `cont-${containerSeq}` }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "GET" && url.includes("status_code")) {
+          return new Response(JSON.stringify({ status_code: "FINISHED" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.endsWith("/1784140000123/media_publish")) {
+          return new Response(JSON.stringify({ id: "ig-carousel-1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("business_discovery.username")) {
+          return new Response(
+            JSON.stringify({ business_discovery: { id: "99", username: "target", followers_count: 500 } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/ig_hashtag_search")) {
+          return new Response(JSON.stringify({ data: [{ id: "ht-42" }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/ht-42/top_media")) {
+          return new Response(
+            JSON.stringify({
+              data: [{ id: "m1", media_type: "IMAGE", caption: "#pubkit", timestamp: "2026-12-08T00:00:00+0000" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected: " + url, { status: 500 });
+      },
+    });
+
+    const pub = await client.post({
+      kind: "carousel",
+      caption: "2 slides",
+      carouselItems: [
+        { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/1.jpg" },
+        { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/2.jpg" },
+      ],
+    });
+    expect(pub.id).toBe("ig-carousel-1");
+    expect(calls.some((c) => c.body.includes("media_type=CAROUSEL") && c.body.includes("children=cont-1%2Ccont-2"))).toBe(true);
+
+    const prof = await client.discoverProfile("@target");
+    expect(prof.username).toBe("target");
+
+    const ht = await client.hashtagSearch("#pubkit", "top");
+    expect(ht.hashtagId).toBe("ht-42");
+    expect(ht.items).toHaveLength(1);
+  });
+
   it("wires `pubkit instagram validate` cleanly through CLI", async () => {
     const out: string[] = [];
     const code = await runCli(

@@ -1,6 +1,6 @@
 /**
- * Pure offline pre-flight validator for Meta Threads posts, carousels, polls, text attachments,
- * emoji UTF-8 byte length quirk, 5-unique-link cap, and topic_tag syntax.
+ * Pure offline pre-flight validator for Meta Threads posts and carousels:
+ * emoji UTF-8 byte length quirk, 5-unique-link cap, topic_tag syntax, and input field validation.
  */
 
 import {
@@ -96,8 +96,41 @@ export function inferThreadsMediaType(input: ThreadsPostInput): ThreadsMediaType
   return "TEXT";
 }
 
+const ALLOWED_THREADS_POST_KEYS = new Set([
+  "text",
+  "mediaType",
+  "imageUrl",
+  "videoUrl",
+  "altText",
+  "linkAttachment",
+  "topicTag",
+  "replyToId",
+  "quotePostId",
+  "replyControl",
+  "carouselItems",
+  "autoPublishText",
+]);
+const ALLOWED_THREADS_CAROUSEL_ITEM_KEYS = new Set([
+  "mediaType",
+  "imageUrl",
+  "videoUrl",
+  "altText",
+]);
+
 export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
   const issues: ValidationIssue[] = [];
+  if (input && typeof input === "object") {
+    for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
+      if (val !== undefined && !ALLOWED_THREADS_POST_KEYS.has(key)) {
+        issues.push({
+          severity: "error",
+          code: "threads.input.unsupportedField",
+          field: key,
+          message: `Unsupported Threads post field "${key}".`,
+        });
+      }
+    }
+  }
   const normalizedText = normalizeText(input.text ?? "");
   const mediaType = inferThreadsMediaType(input);
   const effectiveLength = countThreadsTextLength(normalizedText);
@@ -238,6 +271,18 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     }
     for (let i = 0; i < items.length; i += 1) {
       const c = items[i]!;
+      if (c && typeof c === "object") {
+        for (const [key, val] of Object.entries(c as unknown as Record<string, unknown>)) {
+          if (val !== undefined && !ALLOWED_THREADS_CAROUSEL_ITEM_KEYS.has(key)) {
+            issues.push({
+              severity: "error",
+              code: "threads.input.unsupportedField",
+              field: `carouselItems[${i}].${key}`,
+              message: `Unsupported Threads carousel item field "${key}".`,
+            });
+          }
+        }
+      }
       const url = c.mediaType === "IMAGE" ? c.imageUrl : c.videoUrl;
       if (!url || !isValidHttpsUrl(url)) {
         issues.push({

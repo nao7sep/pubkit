@@ -2,12 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  HttpTransport,
-  SessionStore,
-  isPubKitError,
-  type XCredentials,
-} from "../../../src/core/index.ts";
+import { isPubKitError, type XCredentials } from "../../../src/core/index.ts";
 import {
   XAuthProvider,
   X_PPU_POST_NO_URL_USD,
@@ -108,7 +103,7 @@ describe("X weighted length and pre-flight validation", () => {
 });
 
 describe("XAuthProvider", () => {
-  it("builds deterministic OAuth 1.0a HMAC-SHA1 headers and enforces oauth2-only capabilities", async () => {
+  it("builds deterministic OAuth 1.0a HMAC-SHA1 headers and selects OAuth 1.0a vs App Bearer correctly", async () => {
     const hdr = buildOAuth1Header(
       "POST",
       "https://api.x.com/2/tweets",
@@ -128,12 +123,32 @@ describe("XAuthProvider", () => {
       format: "pubkit/x-credentials@1",
       app: { bearerToken: "app-bearer-tok" },
     };
-    const auth = new XAuthProvider({ credentials: bearerOnly });
-    expect(await auth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "app-or-read-any")).toBe(
-      "Bearer app-bearer-tok",
-    );
+    const bearerAuth = new XAuthProvider({ credentials: bearerOnly });
+    expect(
+      await bearerAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "app-or-read-any"),
+    ).toBe("Bearer app-bearer-tok");
     await expect(
-      auth.resolveAuthHeader("POST", "https://api.x.com/2/tweets", "user-any"),
+      bearerAuth.resolveAuthHeader("POST", "https://api.x.com/2/tweets", "user-any"),
     ).rejects.toSatisfy((err: unknown) => isPubKitError(err) && err.code === "auth.missing");
+
+    const dualBlock: XCredentials = {
+      format: "pubkit/x-credentials@1",
+      app: { bearerToken: "app-bearer-tok" },
+      oauth1: {
+        consumerKey: "ck",
+        consumerSecret: "cs",
+        accessToken: "at",
+        accessTokenSecret: "as",
+      },
+    };
+    const dualAuth = new XAuthProvider({ credentials: dualBlock });
+    expect(
+      (await dualAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "read-any")).startsWith(
+        "OAuth ",
+      ),
+    ).toBe(true);
+    expect(
+      await dualAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/all", "app-or-read-any"),
+    ).toBe("Bearer app-bearer-tok");
   });
 });

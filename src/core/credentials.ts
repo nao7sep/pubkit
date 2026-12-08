@@ -347,6 +347,13 @@ export async function loadInstagramCredentials(
   onWarn?: (message: string) => void,
 ): Promise<InstagramCredentials> {
   const raw = await readCredentialJson(filePath, "instagram", onWarn);
+  if (raw["authMode"] !== undefined && raw["authMode"] !== "facebook-login") {
+    throw new PubKitError(
+      "store.invalid",
+      `Instagram credentials file ${filePath} specifies unsupported authMode "${String(raw["authMode"])}" (PubKit supports Facebook Login only).`,
+      { details: { path: filePath, authMode: raw["authMode"] } },
+    );
+  }
   const accRaw = asObject(raw["account"], filePath, 'Field "account"');
   const igUserId = optionalPlainString(accRaw, "igUserId");
   if (!igUserId) {

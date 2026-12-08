@@ -1,5 +1,5 @@
 /**
- * Pure offline pre-flight validator for Bluesky AT Protocol posts, embeds, facets, and gates.
+ * Pure offline pre-flight validator for Bluesky AT Protocol posts, embeds, facets, and input fields.
  */
 
 import { statSync } from "node:fs";
@@ -27,12 +27,40 @@ export const BSKY_MAX_TAGS = 8;
 
 const SUPPORTED_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif"]);
 
+const ALLOWED_BLUESKY_POST_KEYS = new Set([
+  "text",
+  "langs",
+  "tags",
+  "labels",
+  "facets",
+  "autoFacets",
+  "reply",
+  "quote",
+  "images",
+  "video",
+  "external",
+  "rkey",
+  "createdAt",
+]);
+
 export function validateBlueskyPost(
   input: BlueskyPostInput,
   options: { checkFiles?: boolean } = {},
 ): ValidationResult {
   const checkFiles = options.checkFiles ?? true;
   const issues: ValidationIssue[] = [];
+  if (input && typeof input === "object") {
+    for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
+      if (val !== undefined && !ALLOWED_BLUESKY_POST_KEYS.has(key)) {
+        issues.push({
+          severity: "error",
+          code: "bluesky.input.unsupportedField",
+          field: key,
+          message: `Unsupported Bluesky post field "${key}".`,
+        });
+      }
+    }
+  }
 
   const normalizedText = normalizeText(input.text ?? "");
   const graphemes = countGraphemes(normalizedText);

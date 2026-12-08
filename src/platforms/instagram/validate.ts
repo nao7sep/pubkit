@@ -30,8 +30,8 @@ export const IG_MIN_CAROUSEL_ITEMS = 2;
 export const IG_MAX_CAROUSEL_ITEMS = 10;
 export const IG_MAX_REEL_BYTES = 300 * 1024 * 1024; // 300 MB
 export const IG_MAX_REEL_DURATION_SEC = 900; // 15 min
-export const IG_MAX_STORY_CAROUSEL_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
-export const IG_MAX_STORY_CAROUSEL_VIDEO_DURATION_SEC = 60;
+export const IG_MAX_CAROUSEL_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
+export const IG_MAX_CAROUSEL_VIDEO_DURATION_SEC = 60;
 export const IG_MIN_VIDEO_DURATION_SEC = 3;
 
 const VALID_KINDS = new Set(["photo", "carousel", "reel", "trial-reel"]);
@@ -59,7 +59,6 @@ function validateImageMetrics(
   dim: InstagramMediaDimensions | undefined,
   fieldPrefix: string,
   issues: ValidationIssue[],
-  checkAspectRatio = true,
 ): number | null {
   if (!dim) return null;
   if (dim.bytes !== undefined && dim.bytes > IG_MAX_IMAGE_BYTES) {
@@ -78,7 +77,7 @@ function validateImageMetrics(
       message: `Instagram requires sRGB JPEG images (got "${dim.colorSpace}").`,
     });
   }
-  if (checkAspectRatio && dim.width > 0 && dim.height > 0) {
+  if (dim.width > 0 && dim.height > 0) {
     const ratio = dim.width / dim.height;
     if (ratio < IG_MIN_ASPECT_RATIO || ratio > IG_MAX_ASPECT_RATIO) {
       issues.push({
@@ -111,8 +110,8 @@ function validateVideoConstraints(
   },
   issues: ValidationIssue[],
 ): void {
-  const maxBytes = opts.isReel ? IG_MAX_REEL_BYTES : IG_MAX_STORY_CAROUSEL_VIDEO_BYTES;
-  const maxDur = opts.isReel ? IG_MAX_REEL_DURATION_SEC : IG_MAX_STORY_CAROUSEL_VIDEO_DURATION_SEC;
+  const maxBytes = opts.isReel ? IG_MAX_REEL_BYTES : IG_MAX_CAROUSEL_VIDEO_BYTES;
+  const maxDur = opts.isReel ? IG_MAX_REEL_DURATION_SEC : IG_MAX_CAROUSEL_VIDEO_DURATION_SEC;
 
   if (!opts.videoUrl && !opts.videoPath) {
     issues.push({
@@ -155,7 +154,7 @@ function validateVideoConstraints(
             severity: "error",
             code: "instagram.video.tooLarge",
             field: `${opts.fieldPrefix}.videoPath`,
-            message: `Video file (${info.size} bytes) exceeds ${opts.isReel ? "300 MB Reels" : "100 MB Story/Carousel"} limit.`,
+            message: `Video file (${info.size} bytes) exceeds ${opts.isReel ? "300 MB Reels" : "100 MB Carousel"} limit.`,
           });
         }
       } catch {
@@ -173,7 +172,7 @@ function validateVideoConstraints(
       severity: "error",
       code: "instagram.video.tooLarge",
       field: `${opts.fieldPrefix}.bytes`,
-      message: `Video (${opts.dim.bytes} bytes) exceeds ${opts.isReel ? "300 MB Reels" : "100 MB Story/Carousel"} limit.`,
+      message: `Video (${opts.dim.bytes} bytes) exceeds ${opts.isReel ? "300 MB Reels" : "100 MB Carousel"} limit.`,
     });
   }
   if (opts.dim?.durationSec !== undefined) {

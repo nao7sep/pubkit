@@ -266,17 +266,7 @@ export class BlueskyClient {
     if (items.length === 0) {
       throw new PubKitError("args.invalid", "Thread requires at least one post item.");
     }
-    const placeholderRef: BlueskyStrongRef = {
-      uri: "at://did:plc:placeholder/app.bsky.feed.post/placeholder",
-      cid: "bafyplaceholder",
-    };
-    // Validate reply items >= 1 with a synthetic reply ref so each item is checked in its thread role preflight.
-    const results = items.map((item, idx) =>
-      validateBlueskyPost(
-        idx === 0 ? item : { ...item, reply: item.reply ?? { root: placeholderRef, parent: placeholderRef } },
-        options,
-      ),
-    );
+    const results = items.map((item) => validateBlueskyPost(item, options));
     return { valid: results.every((r) => r.valid), results };
   }
 
@@ -794,24 +784,29 @@ export class BlueskyClient {
 
   async delete(
     uriOrRkey: string,
-    collection = "app.bsky.feed.post",
     signal?: AbortSignal,
-  ): Promise<{ rkey: string; collection: string; deleted: boolean }> {
+  ): Promise<{ rkey: string; collection: "app.bsky.feed.post"; deleted: boolean }> {
+    const targetCollection = "app.bsky.feed.post" as const;
+    let rkey = uriOrRkey.trim();
+    const parsedUri = rkey.startsWith("at://") ? parseAtUri(rkey) : undefined;
+    if (parsedUri && parsedUri.collection !== targetCollection) {
+      throw new PubKitError(
+        "args.invalid",
+        `Only "${targetCollection}" posts can be deleted (got collection "${parsedUri.collection}").`,
+      );
+    }
+
     const identity = await this.resolveIdentity(signal);
     const session = await this.ensureSession(signal);
 
-    let targetCollection = collection;
-    let rkey = uriOrRkey.trim();
-    if (rkey.startsWith("at://")) {
-      const parsed = parseAtUri(rkey);
-      if (parsed.repo !== identity.did) {
+    if (parsedUri) {
+      if (parsedUri.repo !== identity.did) {
         throw new PubKitError(
           "args.invalid",
-          `Cannot delete AT-URI belonging to "${parsed.repo}" using account "${identity.did}".`,
+          `Cannot delete AT-URI belonging to "${parsedUri.repo}" using account "${identity.did}".`,
         );
       }
-      targetCollection = parsed.collection;
-      rkey = parsed.rkey;
+      rkey = parsedUri.rkey;
     }
 
     await this.xrpc("POST", identity.pdsEndpoint, "com.atproto.repo.deleteRecord", {

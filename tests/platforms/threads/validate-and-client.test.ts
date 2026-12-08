@@ -137,7 +137,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     ).rejects.toMatchObject({ code: "media.processingFailed", details: { errorMessage: "INVALID_ASPEC_RATIO" } });
   });
 
-  it("proactively refreshes token when >=24h old and within 7 days of expiry, merges disjoint threads+replies+ghost_posts, downloads signed media once with stripped Canonical URL, and returns saves: null", async () => {
+  it("proactively refreshes token when >=24h old and within 7 days of expiry, merges disjoint threads+replies, downloads signed media once with stripped Canonical URL, and returns saves: null", async () => {
     const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
     const metadataDir = path.join(dir, "meta");
@@ -253,6 +253,64 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(s2.mediaSkipped).toBe(1);
     expect(mediaDownloads).toBe(1);
     expect(JSON.parse(readFileSync(sessionFile, "utf8")).format).toBe(SESSION_FORMAT);
+  });
+
+  it("rejects removed/unsupported post and carousel fields and publishes self-reply threads cleanly", async () => {
+    const badPost = validateThreadsPost({
+      text: "Hello",
+      isGhostPost: true,
+      pollAttachment: { optionA: "A", optionB: "B" },
+    } as never);
+    expect(badPost.valid).toBe(false);
+    expect(badPost.issues.filter((i) => i.code === "threads.input.unsupportedField")).toHaveLength(2);
+
+    const badCarousel = validateThreadsPost({
+      mediaType: "CAROUSEL",
+      carouselItems: [
+        { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/1.jpg", isSpoilerMedia: true } as never,
+        { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/2.jpg" },
+      ],
+    });
+    expect(badCarousel.valid).toBe(false);
+    expect(badCarousel.issues.some((i) => i.code === "threads.input.unsupportedField" && i.field === "carouselItems[0].isSpoilerMedia")).toBe(true);
+
+    const calls: Array<{ url: string; body: string }> = [];
+    let counter = 0;
+    const client = createThreadsClient({
+      credentials: makeCreds(),
+      sleep: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? init.body : "";
+        calls.push({ url, body });
+        if (method === "POST" && url.endsWith("/th-user-1/threads")) {
+          counter += 1;
+          return new Response(JSON.stringify({ id: `th-${counter}` }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "GET" && url.includes("status")) {
+          return new Response(JSON.stringify({ status: "FINISHED" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.endsWith("/th-user-1/threads_publish")) {
+          return new Response(JSON.stringify({ id: "th-pub-2" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("unexpected: " + url, { status: 500 });
+      },
+    });
+    expect(client.validateThread([{ text: "1/2" }, { text: "2/2" }]).valid).toBe(true);
+    const receipt = await client.thread([{ text: "1/2 Root" }, { text: "2/2 Reply" }]);
+    expect(receipt.ok).toBe(true);
+    expect(receipt.completed).toHaveLength(2);
+    expect(calls[1]!.body).toContain("reply_to_id=th-1");
   });
 
   it("wires `pubkit threads validate` cleanly via CLI", async () => {

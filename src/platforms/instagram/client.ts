@@ -570,8 +570,8 @@ export class InstagramClient {
         let mediaSkipped = 0;
         let mediaUnavailable = 0;
 
-        // Archive media BEFORE fetching Insights so Story Insights errors (e.g. code 10 <5 viewers)
-        // never block Story media archival (fixes #12).
+        // Archive media BEFORE fetching Insights so Insights errors (e.g. code 10 <5 viewers)
+        // never block media archival.
         if (media && media.length > 0) {
           if (wantMedia) {
             const archived = await archiveMediaList({

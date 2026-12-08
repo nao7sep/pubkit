@@ -151,6 +151,34 @@ describe("1-file-per-account credential loaders", () => {
     await expect(loadInstagramCredentials(badIgFile)).rejects.toSatisfy(
       (err: unknown) => isPubKitError(err) && err.code === "store.invalid",
     );
+
+    const legacyIgFile = path.join(dir, "ig-legacy.json");
+    await writeFile(
+      legacyIgFile,
+      JSON.stringify({
+        format: "pubkit/instagram-credentials@1",
+        authMode: "instagram-login",
+        account: { igUserId: "1784140000" },
+        auth: { accessToken: "tok" },
+      }),
+      { mode: 0o600 },
+    );
+    await expect(loadInstagramCredentials(legacyIgFile)).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "store.invalid",
+    );
+
+    const oauth2OnlyXFile = path.join(dir, "x-oauth2-only.json");
+    await writeFile(
+      oauth2OnlyXFile,
+      JSON.stringify({
+        format: "pubkit/x-credentials@1",
+        oauth2: { clientId: "cid", accessToken: "tok" },
+      }),
+      { mode: 0o600 },
+    );
+    await expect(loadXCredentials(oauth2OnlyXFile)).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "auth.missing",
+    );
   });
 });
 

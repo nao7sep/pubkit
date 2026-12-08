@@ -35,8 +35,8 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
 ```
 
 - `account` (optional): `username` and `userId` (64-bit Snowflake string).
-- `app` (optional): `owner` (app billing owner handle) and `bearerToken` (public read-only endpoints such as `search`, `get`, `list-tweets`).
-- `oauth1` (optional): complete 4-tuple (`consumerKey`, `consumerSecret`, `accessToken`, `accessTokenSecret`) for OAuth 1.0a user-context calls (`me`, `post`, `thread`, `media/upload`, `media/metadata`, `delete`, `sync`, `refresh-metrics`).
+- `app` (optional): `owner` (app billing owner handle) and `bearerToken` (used for `search --archive` and as a fallback for public read-only endpoints such as `search`, `get`, `list-tweets`, and `resolve-user` when `oauth1` is absent).
+- `oauth1` (optional): complete 4-tuple (`consumerKey`, `consumerSecret`, `accessToken`, `accessTokenSecret`) for OAuth 1.0a user-context calls (`me`, `post`, `thread`, `media/upload`, `media/metadata`, `delete`, `sync`, `refresh-metrics`) and default signing for `search` (recent), `get`, `list-tweets`, and `resolve-user` when present.
 
 ## Bluesky (`pubkit/bluesky-credentials@1`)
 
@@ -75,7 +75,16 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
     "accessToken": "obf:...",
     "issuedAt": "2026-12-08T00:00:00Z",
     "expiresAt": "2027-02-06T00:00:00Z",
-    "scopes": ["threads_basic", "threads_content_publish", "threads_read_replies", "threads_manage_insights", "threads_delete"]
+    "scopes": [
+      "threads_basic",
+      "threads_content_publish",
+      "threads_read_replies",
+      "threads_manage_replies",
+      "threads_manage_insights",
+      "threads_delete",
+      "threads_keyword_search",
+      "threads_profile_discovery"
+    ]
   }
 }
 ```

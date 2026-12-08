@@ -119,7 +119,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     expect(decodeStoredSecret(persisted.refreshToken)).toBe("new-rotated-refresh-token");
   });
 
-  it("uses atomic applyWrites when threadgate/postgate are present and preserves reply.root on 3-post threads + partial receipt", async () => {
+  it("preserves reply.root on 3-post threads + partial receipt", async () => {
     const nowMs = Date.parse("2026-12-08T12:00:00Z");
     const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
     let createCount = 0;
@@ -446,6 +446,11 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     // Web feed URL auto-resolution
     const feed = await client.getFeed("https://bsky.app/profile/discover.bsky.social/feed/whats-hot");
     expect(feed.items).toEqual([]);
+
+    // delete rejects non-post collection AT-URIs (L2)
+    await expect(
+      client.delete("at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.repost/3krep1"),
+    ).rejects.toSatisfy((err: unknown) => err instanceof Error && err.message.includes("app.bsky.feed.post"));
   });
 
   it("wires `pubkit bluesky validate` through CLI cleanly", async () => {

@@ -222,9 +222,7 @@ export class ThreadsClient {
     if (items.length === 0) {
       throw new PubKitError("args.invalid", "Thread requires at least one post item.");
     }
-    const results = items.map((item, idx) =>
-      validateThreadsPost(idx === 0 ? item : { ...item, replyToId: item.replyToId ?? "placeholder" }),
-    );
+    const results = items.map((item) => validateThreadsPost(item));
     return { valid: results.every((r) => r.valid), results };
   }
 

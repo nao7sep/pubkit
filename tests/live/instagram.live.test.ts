@@ -9,7 +9,7 @@ import { loadInstagramCredentials } from "../../src/core/index.ts";
 import { createInstagramClient } from "../../src/platforms/instagram/index.ts";
 
 describe("Meta Instagram Graph API live smoke test", () => {
-  it("fetches publishing quota and recent media activity cleanly", async () => {
+  it("fetches recent media activity cleanly", async () => {
     const credPath = process.env["PUBKIT_INSTAGRAM_CREDENTIALS_FILE"];
     if (!credPath) {
       throw new Error(

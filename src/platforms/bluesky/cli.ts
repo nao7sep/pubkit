@@ -135,7 +135,6 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     "no-file-check": { type: "boolean" },
     file: { type: "string" },
     "delay-ms": { type: "string" },
-    collection: { type: "string" },
     cursor: { type: "string" },
     "max-items": { type: "string" },
     "max-pages": { type: "string" },
@@ -247,7 +246,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     case "delete": {
       rejectExtraPositionals(pos, 1, "bluesky delete");
       if (!pos[0]) throw new PubKitError("args.invalid", "delete requires <at-uri|rkey>.");
-      ctx.writeStdout(await client.delete(pos[0], undefined, ctx.signal));
+      ctx.writeStdout(await client.delete(pos[0], ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
     }
     case "get": {
