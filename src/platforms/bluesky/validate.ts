@@ -49,16 +49,29 @@ export function validateBlueskyPost(
 ): ValidationResult {
   const checkFiles = options.checkFiles ?? true;
   const issues: ValidationIssue[] = [];
-  if (input && typeof input === "object") {
-    for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
-      if (val !== undefined && !ALLOWED_BLUESKY_POST_KEYS.has(key)) {
-        issues.push({
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      valid: false,
+      normalizedText: "",
+      issues: [
+        {
           severity: "error",
-          code: "bluesky.input.unsupportedField",
-          field: key,
-          message: `Unsupported Bluesky post field "${key}".`,
-        });
-      }
+          code: "bluesky.input.invalid",
+          field: "input",
+          message: "Bluesky post input must be a JSON object.",
+        },
+      ],
+      metrics: { graphemes: 0, maxGraphemes: BSKY_MAX_GRAPHEMES, utf8Bytes: 0, maxUtf8Bytes: BSKY_MAX_UTF8_BYTES },
+    };
+  }
+  for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
+    if (val !== undefined && !ALLOWED_BLUESKY_POST_KEYS.has(key)) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.input.unsupportedField",
+        field: key,
+        message: `Unsupported Bluesky post field "${key}".`,
+      });
     }
   }
 

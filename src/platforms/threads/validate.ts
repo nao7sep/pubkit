@@ -119,16 +119,29 @@ const ALLOWED_THREADS_CAROUSEL_ITEM_KEYS = new Set([
 
 export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
   const issues: ValidationIssue[] = [];
-  if (input && typeof input === "object") {
-    for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
-      if (val !== undefined && !ALLOWED_THREADS_POST_KEYS.has(key)) {
-        issues.push({
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      valid: false,
+      normalizedText: "",
+      issues: [
+        {
           severity: "error",
-          code: "threads.input.unsupportedField",
-          field: key,
-          message: `Unsupported Threads post field "${key}".`,
-        });
-      }
+          code: "threads.input.invalid",
+          field: "input",
+          message: "Threads post input must be a JSON object.",
+        },
+      ],
+      metrics: { effectiveLength: 0, maxLength: THREADS_MAX_TEXT_LENGTH, uniqueLinks: 0, maxUniqueLinks: THREADS_MAX_UNIQUE_LINKS, mediaType: "TEXT" },
+    };
+  }
+  for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
+    if (val !== undefined && !ALLOWED_THREADS_POST_KEYS.has(key)) {
+      issues.push({
+        severity: "error",
+        code: "threads.input.unsupportedField",
+        field: key,
+        message: `Unsupported Threads post field "${key}".`,
+      });
     }
   }
   const normalizedText = normalizeText(input.text ?? "");

@@ -276,8 +276,10 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
 
     const calls: Array<{ url: string; body: string }> = [];
     let counter = 0;
+    let publishCounter = 0;
     const client = createThreadsClient({
       credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
       sleep: async () => {},
       fetch: async (input, init) => {
         const url = String(input);
@@ -298,7 +300,8 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
           });
         }
         if (method === "POST" && url.endsWith("/th-user-1/threads_publish")) {
-          return new Response(JSON.stringify({ id: "th-pub-2" }), {
+          publishCounter += 1;
+          return new Response(JSON.stringify({ id: `th-pub-${publishCounter}` }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
           });
@@ -306,11 +309,14 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
         return new Response("unexpected: " + url, { status: 500 });
       },
     });
-    expect(client.validateThread([{ text: "1/2" }, { text: "2/2" }]).valid).toBe(true);
-    const receipt = await client.thread([{ text: "1/2 Root" }, { text: "2/2 Reply" }]);
+    expect(client.validateThread([{ text: "1/3" }, { text: "2/3" }, { text: "3/3" }]).valid).toBe(true);
+    expect(client.validateThread([{ text: "1/2" }, null as never]).valid).toBe(false);
+    const receipt = await client.thread([{ text: "1/3 Root" }, { text: "2/3 Mid" }, { text: "3/3 Tail" }]);
     expect(receipt.ok).toBe(true);
-    expect(receipt.completed).toHaveLength(2);
-    expect(calls[1]!.body).toContain("reply_to_id=th-1");
+    expect(receipt.completed).toHaveLength(3);
+    const createBodies = calls.filter((c) => c.url.endsWith("/th-user-1/threads")).map((c) => c.body);
+    expect(createBodies[1]).toContain("reply_to_id=th-1");
+    expect(createBodies[2]).toContain("reply_to_id=th-pub-1");
   });
 
   it("wires `pubkit threads validate` cleanly via CLI", async () => {
