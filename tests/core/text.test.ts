@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  codePointLength,
   countGraphemes,
   normalizeText,
   sliceCodePoints,
@@ -20,7 +19,6 @@ describe("core text utilities", () => {
     const sample = "A &amp; B / 🧪🚀👨‍💻 https://t.co/lWKchrZuhG";
     expect(countGraphemes("👨‍💻")).toBe(1);
     expect(utf8ByteLength("🧪")).toBe(4);
-    expect(codePointLength("🧪🚀")).toBe(2);
 
     const start = Array.from("A &amp; B / 🧪🚀👨‍💻 ").length;
     const end = start + "https://t.co/lWKchrZuhG".length;

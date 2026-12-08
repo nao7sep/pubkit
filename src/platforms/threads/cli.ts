@@ -2,16 +2,25 @@
  * Thin CLI adapter for `pubkit threads <command> [options]`.
  */
 
-import { readFile } from "node:fs/promises";
-import { parseArgs } from "node:util";
 import {
   CLI_EXIT_CODES,
   PubKitError,
   SessionStore,
+  collectCredentialSecrets,
   loadThreadsCredentials,
-  type StorageGrouping,
-  type StorageLayout,
 } from "../../core/index.ts";
+import {
+  SHARED_STORAGE_OPTIONS,
+  enumOpt,
+  exitCodeForThreadReceipt,
+  intOpt,
+  loadJsonFile,
+  parseCommandArgs,
+  parseStorage,
+  readTextOption,
+  rejectExtraPositionals,
+  rejectUnsupportedFlags,
+} from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
 import { ThreadsClient } from "./client.ts";
 import type { ThreadsPostInput, ThreadsReplyControl } from "./types.ts";
@@ -45,30 +54,28 @@ Common options:
   --session-file <path>  Optional lock-protected session cache for proactive >=24h/<60d token refresh
 `;
 
-async function readTextOption(textOpt?: string, textFileOpt?: string): Promise<string> {
-  if (textOpt !== undefined && textFileOpt !== undefined) {
-    throw new PubKitError("args.invalid", "Specify either --text or --text-file, not both.");
-  }
-  if (textOpt !== undefined) return textOpt;
-  if (textFileOpt === "-") {
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  }
-  if (textFileOpt) return readFile(textFileOpt, "utf8");
-  return "";
-}
+const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
+const STORAGE_FLAGS = ["posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
+const POST_FLAGS = ["text", "text-file", "image-url", "video-url", "alt-text", "link-attachment", "topic-tag", "reply-to", "quote-post", "reply-control", "ghost-post", "made-with-ai", "spoiler-media"];
 
-function intOpt(val: string | undefined, name: string): number | undefined {
-  if (val === undefined) return undefined;
-  const n = Number(val);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new PubKitError("args.invalid", `--${name} must be a non-negative integer (got "${val}").`);
-  }
-  return n;
-}
+const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
+  validate: new Set(POST_FLAGS),
+  me: new Set(COMMON_FLAGS),
+  quota: new Set(COMMON_FLAGS),
+  post: new Set([...COMMON_FLAGS, ...POST_FLAGS, "dry-run"]),
+  thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run"]),
+  repost: new Set(COMMON_FLAGS),
+  delete: new Set(COMMON_FLAGS),
+  activity: new Set([...COMMON_FLAGS, "include-ghost-posts", "no-replies", "since", "until", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "include-ghost-posts", "no-replies", "since", "until", "full-sync", "refresh-existing", "download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
+  "account-insights": new Set([...COMMON_FLAGS, "since", "until"]),
+  search: new Set([...COMMON_FLAGS, "search-type", "search-mode", "media-type", "since", "until", "max-items", "max-pages"]),
+  profile: new Set(COMMON_FLAGS),
+  replies: new Set([...COMMON_FLAGS, "max-items", "max-pages"]),
+  conversation: new Set([...COMMON_FLAGS, "max-items", "max-pages"]),
+  "hide-reply": new Set([...COMMON_FLAGS, "unhide"]),
+};
 
 async function buildClient(values: Record<string, unknown>, ctx: PlatformCliContext): Promise<ThreadsClient> {
   const credPath =
@@ -81,6 +88,7 @@ async function buildClient(values: Record<string, unknown>, ctx: PlatformCliCont
     );
   }
   const credentials = await loadThreadsCredentials(credPath, (w) => ctx.writeStderr(`Warning: ${w}`));
+  ctx.logger.addSecrets(collectCredentialSecrets(credentials));
   const sessionFile = typeof values["session-file"] === "string" ? values["session-file"] : undefined;
   const sessionStore = sessionFile
     ? new SessionStore({
@@ -89,91 +97,86 @@ async function buildClient(values: Record<string, unknown>, ctx: PlatformCliCont
         onWarn: (w) => ctx.writeStderr(`Warning: ${w}`),
       })
     : undefined;
-  const timeoutMs = intOpt(typeof values["timeout-ms"] === "string" ? values["timeout-ms"] : undefined, "timeout-ms");
+  const timeoutMs = intOpt(
+    typeof values["timeout-ms"] === "string" ? values["timeout-ms"] : undefined,
+    "timeout-ms",
+    { min: 1 },
+  );
   return new ThreadsClient({ credentials, sessionStore, timeoutMs, logger: ctx.logger });
-}
-
-function parseStorage(values: Record<string, unknown>): StorageLayout {
-  const postsDir = typeof values["posts-dir"] === "string" ? values["posts-dir"] : "";
-  if (!postsDir) throw new PubKitError("args.invalid", "--posts-dir is required.");
-  const grouping = typeof values["grouping"] === "string" ? values["grouping"] : "ym";
-  if (grouping !== "ym" && grouping !== "flat") {
-    throw new PubKitError("args.invalid", `--grouping must be "ym" or "flat".`);
-  }
-  return {
-    postsDir,
-    metadataDir: typeof values["metadata-dir"] === "string" ? values["metadata-dir"] : undefined,
-    stateFile: typeof values["state-file"] === "string" ? values["state-file"] : undefined,
-    mediaDir: typeof values["media-dir"] === "string" ? values["media-dir"] : undefined,
-    imagesDir: typeof values["images-dir"] === "string" ? values["images-dir"] : undefined,
-    videosDir: typeof values["videos-dir"] === "string" ? values["videos-dir"] : undefined,
-    attachmentsDir: typeof values["attachments-dir"] === "string" ? values["attachments-dir"] : undefined,
-    grouping: grouping as StorageGrouping,
-  };
 }
 
 export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
   const [command, ...rest] = ctx.args;
   if (!command || command === "-h" || command === "--help") {
     ctx.writeStderr(THREADS_HELP.trimEnd());
+    return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+  }
+
+  const allowed = ALLOWED_FLAGS[command];
+  if (!allowed) {
+    throw new PubKitError("args.invalid", `Unknown threads command "${command}". Run "pubkit threads --help".`);
+  }
+
+  if (rest.includes("-h") || rest.includes("--help")) {
+    ctx.writeStderr(THREADS_HELP.trimEnd());
     return CLI_EXIT_CODES.SUCCESS;
   }
 
-  const parsed = parseArgs({
-    args: rest,
-    allowPositionals: true,
-    strict: true,
-    options: {
-      credentials: { type: "string" },
-      "session-file": { type: "string" },
-      "timeout-ms": { type: "string" },
-      text: { type: "string" },
-      "text-file": { type: "string" },
-      "image-url": { type: "string" },
-      "video-url": { type: "string" },
-      "alt-text": { type: "string" },
-      "link-attachment": { type: "string" },
-      "topic-tag": { type: "string" },
-      "reply-to": { type: "string" },
-      "quote-post": { type: "string" },
-      "reply-control": { type: "string" },
-      "ghost-post": { type: "boolean" },
-      "made-with-ai": { type: "boolean" },
-      "spoiler-media": { type: "boolean" },
-      "dry-run": { type: "boolean" },
-      file: { type: "string" },
-      "delay-ms": { type: "string" },
-      "include-ghost-posts": { type: "boolean" },
-      "no-replies": { type: "boolean" },
-      since: { type: "string" },
-      until: { type: "string" },
-      "max-items": { type: "string" },
-      "max-pages": { type: "string" },
-      "search-type": { type: "string" },
-      "search-mode": { type: "string" },
-      "media-type": { type: "string" },
-      unhide: { type: "boolean" },
-      "posts-dir": { type: "string" },
-      "metadata-dir": { type: "string" },
-      "state-file": { type: "string" },
-      "media-dir": { type: "string" },
-      "images-dir": { type: "string" },
-      "videos-dir": { type: "string" },
-      "attachments-dir": { type: "string" },
-      grouping: { type: "string" },
-      "full-sync": { type: "boolean" },
-      "refresh-existing": { type: "boolean" },
-      "download-media": { type: "boolean" },
-      "hydrate-metrics": { type: "boolean" },
-      "recent-days": { type: "string" },
-    },
+  const parsed = parseCommandArgs(rest, {
+    credentials: { type: "string" },
+    "session-file": { type: "string" },
+    "timeout-ms": { type: "string" },
+    text: { type: "string" },
+    "text-file": { type: "string" },
+    "image-url": { type: "string" },
+    "video-url": { type: "string" },
+    "alt-text": { type: "string" },
+    "link-attachment": { type: "string" },
+    "topic-tag": { type: "string" },
+    "reply-to": { type: "string" },
+    "quote-post": { type: "string" },
+    "reply-control": { type: "string" },
+    "ghost-post": { type: "boolean" },
+    "made-with-ai": { type: "boolean" },
+    "spoiler-media": { type: "boolean" },
+    "dry-run": { type: "boolean" },
+    file: { type: "string" },
+    "delay-ms": { type: "string" },
+    "include-ghost-posts": { type: "boolean" },
+    "no-replies": { type: "boolean" },
+    since: { type: "string" },
+    until: { type: "string" },
+    "max-items": { type: "string" },
+    "max-pages": { type: "string" },
+    "search-type": { type: "string" },
+    "search-mode": { type: "string" },
+    "media-type": { type: "string" },
+    unhide: { type: "boolean" },
+    ...SHARED_STORAGE_OPTIONS,
+    "full-sync": { type: "boolean" },
+    "refresh-existing": { type: "boolean" },
+    "download-media": { type: "boolean" },
+    "hydrate-metrics": { type: "boolean" },
+    "recent-days": { type: "string" },
   });
 
   const v = parsed.values;
   const pos = parsed.positionals;
+  rejectUnsupportedFlags(v as Record<string, unknown>, allowed, `threads ${command}`);
+
+  const replyControl = enumOpt(v["reply-control"], "reply-control", [
+    "everyone",
+    "accounts_you_follow",
+    "mentioned_only",
+    "parent_post_author_only",
+    "followers_only",
+  ] as const) as ThreadsReplyControl | undefined;
+  const searchType = enumOpt(v["search-type"], "search-type", ["TOP", "RECENT"] as const);
+  const searchMode = enumOpt(v["search-mode"], "search-mode", ["KEYWORD", "TAG"] as const);
+  const mediaType = enumOpt(v["media-type"], "media-type", ["TEXT", "IMAGE", "VIDEO"] as const);
 
   const buildPostInput = async (): Promise<ThreadsPostInput> => ({
-    text: await readTextOption(v.text, v["text-file"]),
+    text: await readTextOption(v.text, v["text-file"], ctx.signal),
     imageUrl: v["image-url"],
     videoUrl: v["video-url"],
     altText: v["alt-text"],
@@ -181,164 +184,186 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
     topicTag: v["topic-tag"],
     replyToId: v["reply-to"],
     quotePostId: v["quote-post"],
-    replyControl: v["reply-control"] as ThreadsReplyControl | undefined,
+    replyControl,
     isGhostPost: v["ghost-post"],
     isMadeWithAi: v["made-with-ai"],
     isSpoilerMedia: v["spoiler-media"],
   });
 
   if (command === "validate") {
+    rejectExtraPositionals(pos, 0, "threads validate");
     const res = validateThreadsPost(await buildPostInput());
     ctx.writeStdout(res);
     return res.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  const client = await buildClient(v, ctx);
-  try {
-    switch (command) {
-      case "me":
-        ctx.writeStdout(await client.getMe(ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      case "quota":
-        ctx.writeStdout(await client.getQuota(ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      case "post": {
-        const input = await buildPostInput();
-        if (v["dry-run"]) {
-          const check = client.validatePost(input);
-          ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
-          return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-        }
-        ctx.writeStdout(await client.post(input, ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "thread": {
-        const threadFile = v.file ?? pos[0];
-        if (!threadFile) throw new PubKitError("args.invalid", "thread requires --file <items.json>.");
-        const items = JSON.parse(await readFile(threadFile, "utf8")) as ThreadsPostInput[];
-        if (!Array.isArray(items)) throw new PubKitError("args.invalid", "Thread file must be a JSON array.");
-        if (v["dry-run"]) {
-          const check = client.validateThread(items);
-          ctx.writeStdout({ dryRun: true, ...check });
-          return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-        }
-        const receipt = await client.thread(items, {
-          delayMs: intOpt(v["delay-ms"], "delay-ms"),
-          signal: ctx.signal,
-        });
-        ctx.writeStdout(receipt);
-        if (receipt.ok) return CLI_EXIT_CODES.SUCCESS;
-        return receipt.partial ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.RUNTIME_ERROR;
-      }
-      case "repost": {
-        if (!pos[0]) throw new PubKitError("args.invalid", "repost requires <media-id>.");
-        ctx.writeStdout(await client.repost(pos[0], ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "delete": {
-        if (!pos[0]) throw new PubKitError("args.invalid", "delete requires <media-id>.");
-        ctx.writeStdout(await client.delete(pos[0], ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "activity": {
-        ctx.writeStdout(
-          await client.getActivity({
-            includeReplies: !v["no-replies"],
-            includeGhostPosts: v["include-ghost-posts"],
-            since: v.since,
-            until: v.until,
-            maxItems: intOpt(v["max-items"], "max-items"),
-            maxPages: intOpt(v["max-pages"], "max-pages"),
-            signal: ctx.signal,
-          }),
-        );
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "sync": {
-        const storage = parseStorage(v);
-        ctx.writeStdout(
-          await client.sync(storage, {
-            includeReplies: !v["no-replies"],
-            includeGhostPosts: v["include-ghost-posts"],
-            since: v.since,
-            until: v.until,
-            fullSync: v["full-sync"],
-            refreshExisting: v["refresh-existing"],
-            downloadMedia: v["download-media"],
-            hydrateMetrics: v["hydrate-metrics"],
-            maxItems: intOpt(v["max-items"], "max-items"),
-            maxPages: intOpt(v["max-pages"], "max-pages"),
-            signal: ctx.signal,
-          }),
-        );
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "refresh-metrics": {
-        const storage = parseStorage(v);
-        ctx.writeStdout(
-          await client.refreshMetrics(storage, {
-            ids: pos.length > 0 ? pos : undefined,
-            recentDays: intOpt(v["recent-days"], "recent-days"),
-            signal: ctx.signal,
-          }),
-        );
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "account-insights": {
-        ctx.writeStdout(await client.getAccountInsights({ since: v.since, until: v.until, signal: ctx.signal }));
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "search": {
-        ctx.writeStdout(
-          await client.search(pos.join(" "), {
-            searchType: v["search-type"] as "TOP" | "RECENT" | undefined,
-            searchMode: v["search-mode"] as "KEYWORD" | "TAG" | undefined,
-            mediaType: v["media-type"] as "TEXT" | "IMAGE" | "VIDEO" | undefined,
-            since: v.since,
-            until: v.until,
-            maxItems: intOpt(v["max-items"], "max-items"),
-            maxPages: intOpt(v["max-pages"], "max-pages"),
-            signal: ctx.signal,
-          }),
-        );
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "profile": {
-        if (!pos[0]) throw new PubKitError("args.invalid", "profile requires <username>.");
-        ctx.writeStdout(await client.lookupProfile(pos[0], ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "replies": {
-        if (!pos[0]) throw new PubKitError("args.invalid", "replies requires <media-id>.");
-        ctx.writeStdout(
-          await client.getReplies(pos[0], {
-            maxItems: intOpt(v["max-items"], "max-items"),
-            maxPages: intOpt(v["max-pages"], "max-pages"),
-            signal: ctx.signal,
-          }),
-        );
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "conversation": {
-        if (!pos[0]) throw new PubKitError("args.invalid", "conversation requires <media-id>.");
-        ctx.writeStdout(
-          await client.getConversation(pos[0], {
-            maxItems: intOpt(v["max-items"], "max-items"),
-            maxPages: intOpt(v["max-pages"], "max-pages"),
-            signal: ctx.signal,
-          }),
-        );
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      case "hide-reply": {
-        if (!pos[0]) throw new PubKitError("args.invalid", "hide-reply requires <reply-id>.");
-        ctx.writeStdout(await client.hideReply(pos[0], !v.unhide, ctx.signal));
-        return CLI_EXIT_CODES.SUCCESS;
-      }
-      default:
-        throw new PubKitError("args.invalid", `Unknown threads command "${command}". Run "pubkit threads --help".`);
+  if (command === "post" && v["dry-run"]) {
+    rejectExtraPositionals(pos, 0, "threads post");
+    const input = await buildPostInput();
+    const check = validateThreadsPost(input);
+    ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
+    return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+  }
+
+  if (command === "thread" && v["dry-run"]) {
+    rejectExtraPositionals(pos, v.file ? 0 : 1, "threads thread");
+    const threadFile = v.file ?? pos[0];
+    if (!threadFile) throw new PubKitError("args.invalid", "thread requires --file <items.json>.");
+    const items = await loadJsonFile(threadFile);
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new PubKitError("args.invalid", "Thread file must be a non-empty JSON array.");
     }
-  } finally {
-    client.close();
+    const check = new ThreadsClient({
+      credentials: { format: "pubkit/threads-credentials@1", auth: { accessToken: "dry-run" } },
+    }).validateThread(items as ThreadsPostInput[]);
+    ctx.writeStdout({ dryRun: true, ...check });
+    return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+  }
+
+  const client = await buildClient(v as Record<string, unknown>, ctx);
+  switch (command) {
+    case "me":
+      rejectExtraPositionals(pos, 0, "threads me");
+      ctx.writeStdout(await client.getMe(ctx.signal));
+      return CLI_EXIT_CODES.SUCCESS;
+    case "quota":
+      rejectExtraPositionals(pos, 0, "threads quota");
+      ctx.writeStdout(await client.getQuota(ctx.signal));
+      return CLI_EXIT_CODES.SUCCESS;
+    case "post": {
+      rejectExtraPositionals(pos, 0, "threads post");
+      ctx.writeStdout(await client.post(await buildPostInput(), ctx.signal));
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "thread": {
+      rejectExtraPositionals(pos, v.file ? 0 : 1, "threads thread");
+      const threadFile = v.file ?? pos[0];
+      if (!threadFile) throw new PubKitError("args.invalid", "thread requires --file <items.json>.");
+      const items = await loadJsonFile(threadFile);
+      if (!Array.isArray(items)) throw new PubKitError("args.invalid", "Thread file must be a JSON array.");
+      const receipt = await client.thread(items as ThreadsPostInput[], {
+        delayMs: intOpt(v["delay-ms"], "delay-ms"),
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(receipt);
+      return exitCodeForThreadReceipt(receipt);
+    }
+    case "repost": {
+      rejectExtraPositionals(pos, 1, "threads repost");
+      if (!pos[0]) throw new PubKitError("args.invalid", "repost requires <media-id>.");
+      ctx.writeStdout(await client.repost(pos[0], ctx.signal));
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "delete": {
+      rejectExtraPositionals(pos, 1, "threads delete");
+      if (!pos[0]) throw new PubKitError("args.invalid", "delete requires <media-id>.");
+      const res = await client.delete(pos[0], ctx.signal);
+      ctx.writeStdout(res);
+      return res.deleted ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.RUNTIME_ERROR;
+    }
+    case "activity": {
+      rejectExtraPositionals(pos, 0, "threads activity");
+      ctx.writeStdout(
+        await client.getActivity({
+          includeReplies: !v["no-replies"],
+          includeGhostPosts: v["include-ghost-posts"],
+          since: v.since,
+          until: v.until,
+          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+          signal: ctx.signal,
+        }),
+      );
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "sync": {
+      rejectExtraPositionals(pos, 0, "threads sync");
+      const storage = parseStorage(v as Record<string, unknown>);
+      ctx.writeStdout(
+        await client.sync(storage, {
+          includeReplies: !v["no-replies"],
+          includeGhostPosts: v["include-ghost-posts"],
+          since: v.since,
+          until: v.until,
+          fullSync: v["full-sync"],
+          refreshExisting: v["refresh-existing"],
+          downloadMedia: v["download-media"],
+          hydrateMetrics: v["hydrate-metrics"],
+          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+          signal: ctx.signal,
+        }),
+      );
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "refresh-metrics": {
+      const storage = parseStorage(v as Record<string, unknown>);
+      ctx.writeStdout(
+        await client.refreshMetrics(storage, {
+          ids: pos.length > 0 ? pos : undefined,
+          recentDays: intOpt(v["recent-days"], "recent-days"),
+          signal: ctx.signal,
+        }),
+      );
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "account-insights": {
+      rejectExtraPositionals(pos, 0, "threads account-insights");
+      ctx.writeStdout(await client.getAccountInsights({ since: v.since, until: v.until, signal: ctx.signal }));
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "search": {
+      ctx.writeStdout(
+        await client.search(pos.join(" "), {
+          searchType,
+          searchMode,
+          mediaType,
+          since: v.since,
+          until: v.until,
+          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+          signal: ctx.signal,
+        }),
+      );
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "profile": {
+      rejectExtraPositionals(pos, 1, "threads profile");
+      if (!pos[0]) throw new PubKitError("args.invalid", "profile requires <username>.");
+      ctx.writeStdout(await client.lookupProfile(pos[0], ctx.signal));
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "replies": {
+      rejectExtraPositionals(pos, 1, "threads replies");
+      if (!pos[0]) throw new PubKitError("args.invalid", "replies requires <media-id>.");
+      ctx.writeStdout(
+        await client.getReplies(pos[0], {
+          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+          signal: ctx.signal,
+        }),
+      );
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "conversation": {
+      rejectExtraPositionals(pos, 1, "threads conversation");
+      if (!pos[0]) throw new PubKitError("args.invalid", "conversation requires <media-id>.");
+      ctx.writeStdout(
+        await client.getConversation(pos[0], {
+          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+          signal: ctx.signal,
+        }),
+      );
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    case "hide-reply": {
+      rejectExtraPositionals(pos, 1, "threads hide-reply");
+      if (!pos[0]) throw new PubKitError("args.invalid", "hide-reply requires <reply-id>.");
+      ctx.writeStdout(await client.hideReply(pos[0], !v.unhide, ctx.signal));
+      return CLI_EXIT_CODES.SUCCESS;
+    }
+    default:
+      throw new PubKitError("args.invalid", `Unknown threads command "${command}". Run "pubkit threads --help".`);
   }
 }

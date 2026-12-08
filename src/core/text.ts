@@ -33,10 +33,6 @@ export function utf8ByteLength(text: string): number {
   return UTF8_ENCODER.encode(text).byteLength;
 }
 
-export function codePointLength(text: string): number {
-  return Array.from(text).length;
-}
-
 export function sliceCodePoints(text: string, start: number, end?: number): string {
   return Array.from(text).slice(start, end).join("");
 }
@@ -65,6 +61,9 @@ export function unescapeBasicHtmlEntities(text: string): string {
   });
 }
 
+// ISO date-time without an explicit timezone offset (e.g. "2026-12-08T12:00:00" or "2026-12-08 12:00:00")
+const NAIVE_ISO_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
 export function normalizeUtcTimestamp(value: unknown): string | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     const d = new Date(value);
@@ -73,7 +72,8 @@ export function normalizeUtcTimestamp(value: unknown): string | null {
   if (typeof value === "string") {
     const trimmed = value.trim();
     if (!trimmed) return null;
-    const ms = Date.parse(trimmed);
+    const candidate = NAIVE_ISO_RE.test(trimmed) ? `${trimmed.replace(" ", "T")}Z` : trimmed;
+    const ms = Date.parse(candidate);
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   }
   return null;
@@ -91,17 +91,17 @@ const DEFAULT_VOLATILE_CDN_PARAMS = new Set([
   "_nc_gid",
   "edm",
   "efg",
-  "X-Amz-Signature",
-  "X-Amz-Credential",
-  "X-Amz-Date",
-  "X-Amz-Expires",
-  "X-Amz-Security-Token",
-  "Signature",
-  "Expires",
+  "x-amz-signature",
+  "x-amz-credential",
+  "x-amz-date",
+  "x-amz-expires",
+  "x-amz-security-token",
+  "signature",
+  "expires",
 ]);
 
 /**
- * Strips rotating/signed CDN query parameters so canonical metadata stays Git-stable.
+ * Strips rotating/signed CDN query parameters (case-insensitively) so canonical metadata stays Git-stable.
  */
 export function stripVolatileUrlQuery(
   rawUrl: string,
@@ -110,7 +110,8 @@ export function stripVolatileUrlQuery(
   try {
     const parsed = new URL(rawUrl);
     for (const key of [...parsed.searchParams.keys()]) {
-      if (volatileParams.has(key) || volatileParams.has(key.toLowerCase())) {
+      const lower = key.toLowerCase();
+      if (volatileParams.has(lower) || volatileParams.has(key) || lower.startsWith("_nc_")) {
         parsed.searchParams.delete(key);
       }
     }

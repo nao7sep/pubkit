@@ -1,56 +1,50 @@
 /**
  * X API v2 client: publishing, pre-validated threads with partial receipts, delta activity,
- * batch metrics (with 30-day private-metric guard), curation, and Git-friendly idempotent sync.
+ * batch metrics (with active 30-day private-metric guard), curation, and SoC archive sync.
  */
 
-import { access, readFile } from "node:fs/promises";
-import path from "node:path";
 import {
   HttpTransport,
   PubKitError,
-  SYNC_STATE_FORMAT,
+  archiveMediaList,
   collectCredentialSecrets,
+  filterRecentIdsBeforeFetch,
   normalizeUtcTimestamp,
-  orderOldestFirst,
+  persistRefreshedMetrics,
   readSyncState,
-  resolveMediaFilePath,
-  resolveMetadataFilePath,
-  resolvePostFilePath,
   resolveStorageLayout,
-  sliceCodePoints,
-  throwIfAborted,
-  unescapeBasicHtmlEntities,
-  updateUtcWatermark,
-  writeCanonicalJsonIfChanged,
-  writeSyncState,
+  runArchiveSync,
+  sleep as defaultSleep,
   type StorageLayout,
-  type SyncState,
+  type SyncItemError,
   type ThreadReceipt,
   type ValidationResult,
 } from "../../core/index.ts";
 import { XAuthProvider, type XAuthCapability } from "./auth.ts";
-import { normalizeXMediaObject, pickDownloadUrlAndExt, uploadXMedia } from "./media.ts";
+import { pickDownloadUrlAndExt, uploadXMedia } from "./media.ts";
+import {
+  classifyXHttpError,
+  deriveXSnowflakeTimestampMs,
+  normalizeTweet,
+  normalizeUser,
+  parseMediaIncludes,
+  parsePartialErrors,
+} from "./normalize.ts";
 import type {
   XActivityOptions,
   XActivityResult,
   XBatchTweetsResult,
   XClientOptions,
   XMediaRecord,
-  XNonPublicMetrics,
-  XOrganicMetrics,
   XPartialApiError,
   XPostInput,
-  XPostKind,
   XPostRecord,
-  XPublicMetrics,
-  XReferencedTweet,
   XRefreshMetricsOptions,
   XRefreshMetricsResult,
   XSearchOptions,
   XSyncOptions,
   XSyncResult,
   XThreadOptions,
-  XUrlEntity,
   XUserRecord,
 } from "./types.ts";
 import { validateXPost, validateXSearchQuery } from "./validate.ts";
@@ -75,259 +69,13 @@ const BASE_TWEET_FIELDS = [
 
 const MEDIA_FIELDS = "media_key,type,url,preview_image_url,alt_text,width,height,duration_ms,variants";
 
-async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return;
-  throwIfAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new PubKitError("cancelled", "Operation cancelled during delay.", { cause: signal?.reason }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function classifyTweetKind(refs?: XReferencedTweet[]): XPostKind {
-  if (!refs || refs.length === 0) return "post";
-  if (refs.some((r) => r.type === "retweeted")) return "repost";
-  if (refs.some((r) => r.type === "replied_to")) return "reply";
-  if (refs.some((r) => r.type === "quoted")) return "quote";
-  return "post";
-}
-
-function normalizeTweet(
-  raw: Record<string, unknown>,
-  mediaByKey?: ReadonlyMap<string, XMediaRecord>,
-  usernameHint?: string,
-): XPostRecord {
-  const id = String(raw["id"] ?? "");
-  const noteTweet = raw["note_tweet"] as Record<string, unknown> | undefined;
-  const rawText =
-    typeof noteTweet?.["text"] === "string"
-      ? noteTweet["text"]
-      : typeof raw["text"] === "string"
-        ? raw["text"]
-        : "";
-
-  // Slice entities on the raw HTML-escaped string using Unicode code-point indices BEFORE unescaping.
-  const entities = (noteTweet?.["entities"] ?? raw["entities"]) as Record<string, unknown> | undefined;
-  let urls: XUrlEntity[] | undefined;
-  if (Array.isArray(entities?.["urls"]) && entities["urls"].length > 0) {
-    urls = (entities["urls"] as Array<Record<string, unknown>>).map((u) => {
-      const start = Number(u["start"] ?? 0);
-      const end = Number(u["end"] ?? 0);
-      return {
-        start,
-        end,
-        slice: sliceCodePoints(rawText, start, end),
-        url: String(u["url"] ?? ""),
-        ...(typeof u["expanded_url"] === "string" ? { expandedUrl: u["expanded_url"] } : {}),
-        ...(typeof u["display_url"] === "string" ? { displayUrl: u["display_url"] } : {}),
-        ...(typeof u["media_key"] === "string" ? { mediaKey: u["media_key"] } : {}),
-      };
-    });
+function requireTimestamp(value: string | undefined, name: string): string | undefined {
+  if (value === undefined) return undefined;
+  const norm = normalizeUtcTimestamp(value);
+  if (!norm) {
+    throw new PubKitError("args.invalid", `Invalid ISO timestamp for ${name}: "${value}"`);
   }
-
-  const text = unescapeBasicHtmlEntities(rawText);
-
-  let referencedTweets: XReferencedTweet[] | undefined;
-  if (Array.isArray(raw["referenced_tweets"]) && raw["referenced_tweets"].length > 0) {
-    referencedTweets = (raw["referenced_tweets"] as Array<Record<string, unknown>>)
-      .filter((r) => typeof r["id"] === "string" && typeof r["type"] === "string")
-      .map((r) => ({
-        type: r["type"] as XReferencedTweet["type"],
-        id: String(r["id"]),
-      }));
-  }
-
-  const attachments = raw["attachments"] as Record<string, unknown> | undefined;
-  const mediaKeys = Array.isArray(attachments?.["media_keys"])
-    ? (attachments["media_keys"] as unknown[]).map((k) => String(k))
-    : undefined;
-
-  let media: XMediaRecord[] | undefined;
-  if (mediaKeys && mediaByKey) {
-    const resolved = mediaKeys
-      .map((k) => mediaByKey.get(k))
-      .filter((m): m is XMediaRecord => m !== undefined);
-    if (resolved.length > 0) media = resolved;
-  }
-
-  const pubRaw = raw["public_metrics"] as Record<string, unknown> | undefined;
-  const publicMetrics: XPublicMetrics | undefined = pubRaw
-    ? {
-        retweetCount: Number(pubRaw["retweet_count"] ?? 0),
-        replyCount: Number(pubRaw["reply_count"] ?? 0),
-        likeCount: Number(pubRaw["like_count"] ?? 0),
-        quoteCount: Number(pubRaw["quote_count"] ?? 0),
-        bookmarkCount: Number(pubRaw["bookmark_count"] ?? 0),
-        impressionCount: Number(pubRaw["impression_count"] ?? 0),
-      }
-    : undefined;
-
-  const npRaw = raw["non_public_metrics"] as Record<string, unknown> | undefined;
-  const nonPublicMetrics: XNonPublicMetrics | undefined = npRaw
-    ? {
-        ...(npRaw["impression_count"] !== undefined ? { impressionCount: Number(npRaw["impression_count"]) } : {}),
-        ...(npRaw["engagements"] !== undefined ? { engagements: Number(npRaw["engagements"]) } : {}),
-        ...(npRaw["url_link_clicks"] !== undefined ? { urlLinkClicks: Number(npRaw["url_link_clicks"]) } : {}),
-        ...(npRaw["user_profile_clicks"] !== undefined
-          ? { userProfileClicks: Number(npRaw["user_profile_clicks"]) }
-          : {}),
-      }
-    : undefined;
-
-  const orgRaw = raw["organic_metrics"] as Record<string, unknown> | undefined;
-  const organicMetrics: XOrganicMetrics | undefined = orgRaw
-    ? {
-        ...(orgRaw["impression_count"] !== undefined ? { impressionCount: Number(orgRaw["impression_count"]) } : {}),
-        ...(orgRaw["like_count"] !== undefined ? { likeCount: Number(orgRaw["like_count"]) } : {}),
-        ...(orgRaw["reply_count"] !== undefined ? { replyCount: Number(orgRaw["reply_count"]) } : {}),
-        ...(orgRaw["retweet_count"] !== undefined ? { retweetCount: Number(orgRaw["retweet_count"]) } : {}),
-        ...(orgRaw["url_link_clicks"] !== undefined ? { urlLinkClicks: Number(orgRaw["url_link_clicks"]) } : {}),
-        ...(orgRaw["user_profile_clicks"] !== undefined
-          ? { userProfileClicks: Number(orgRaw["user_profile_clicks"]) }
-          : {}),
-      }
-    : undefined;
-
-  const editHistory = Array.isArray(raw["edit_history_tweet_ids"])
-    ? (raw["edit_history_tweet_ids"] as unknown[])
-        .map((v) => String(v))
-        .filter((v) => v.length > 0)
-    : undefined;
-
-  return {
-    id,
-    text,
-    rawText,
-    ...(usernameHint && id ? { url: `https://x.com/${usernameHint}/status/${id}` } : {}),
-    createdAt: normalizeUtcTimestamp(raw["created_at"]),
-    ...(typeof raw["author_id"] === "string" ? { authorId: raw["author_id"] } : {}),
-    ...(typeof raw["conversation_id"] === "string" ? { conversationId: raw["conversation_id"] } : {}),
-    ...(typeof raw["in_reply_to_user_id"] === "string" ? { inReplyToUserId: raw["in_reply_to_user_id"] } : {}),
-    kind: classifyTweetKind(referencedTweets),
-    ...(referencedTweets ? { referencedTweets } : {}),
-    ...(mediaKeys && mediaKeys.length > 0 ? { mediaKeys } : {}),
-    ...(media ? { media } : {}),
-    ...(urls ? { urls } : {}),
-    ...(publicMetrics ? { publicMetrics } : {}),
-    ...(nonPublicMetrics ? { nonPublicMetrics } : {}),
-    ...(organicMetrics ? { organicMetrics } : {}),
-    ...(typeof raw["reply_settings"] === "string" ? { replySettings: raw["reply_settings"] } : {}),
-    ...(typeof raw["lang"] === "string" ? { lang: raw["lang"] } : {}),
-    ...(editHistory && editHistory.length > 0 ? { editHistoryTweetIds: editHistory } : {}),
-  };
-}
-
-function parseMediaIncludes(payload: Record<string, unknown>): Map<string, XMediaRecord> {
-  const map = new Map<string, XMediaRecord>();
-  const includes = payload["includes"] as Record<string, unknown> | undefined;
-  if (!Array.isArray(includes?.["media"])) return map;
-  for (const raw of includes["media"] as Array<Record<string, unknown>>) {
-    const rec = normalizeXMediaObject(raw);
-    if (rec.mediaKey) map.set(rec.mediaKey, rec);
-  }
-  return map;
-}
-
-function parsePartialErrors(payload: Record<string, unknown>): XPartialApiError[] {
-  if (!Array.isArray(payload["errors"])) return [];
-  return (payload["errors"] as Array<Record<string, unknown>>).map((e) => ({
-    ...(typeof e["resource_id"] === "string" ? { resourceId: e["resource_id"] } : {}),
-    ...(typeof e["resource_type"] === "string" ? { resourceType: e["resource_type"] } : {}),
-    ...(typeof e["title"] === "string" ? { title: e["title"] } : {}),
-    ...(typeof e["detail"] === "string" ? { detail: e["detail"] } : {}),
-    ...(typeof e["type"] === "string" ? { type: e["type"] } : {}),
-  }));
-}
-
-function classifyXHttpError(status: number, body: unknown, rateLimit?: XBatchTweetsResult["rateLimit"]): PubKitError {
-  const obj = body && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
-  const detail =
-    typeof obj?.["detail"] === "string"
-      ? obj["detail"]
-      : typeof obj?.["title"] === "string"
-        ? obj["title"]
-        : `HTTP ${status}`;
-
-  if (status === 401) {
-    return new PubKitError("auth.failed", `X authentication failed (401): ${detail}`, {
-      httpStatus: status,
-      rateLimit,
-    });
-  }
-  if (status === 403) {
-    const lower = detail.toLowerCase();
-    if (
-      lower.includes("oauth 1.0a") ||
-      lower.includes("scope") ||
-      lower.includes("client-not-enrolled")
-    ) {
-      return new PubKitError("auth.scopeMissing", `X auth/scope rejected (403): ${detail}`, {
-        httpStatus: status,
-        rateLimit,
-      });
-    }
-    if (
-      lower.includes("enterprise") ||
-      lower.includes("tier") ||
-      lower.includes("reply to a conversation") ||
-      lower.includes("not allowed")
-    ) {
-      return new PubKitError("api.tierRestricted", `X API restriction (403): ${detail}`, {
-        httpStatus: status,
-        rateLimit,
-      });
-    }
-    return new PubKitError("api.http", `X API refused request (403): ${detail}`, {
-      httpStatus: status,
-      rateLimit,
-    });
-  }
-  if (status === 404) {
-    return new PubKitError("api.notFound", `X resource not found (404): ${detail}`, {
-      httpStatus: status,
-      rateLimit,
-    });
-  }
-  if (status === 429) {
-    return new PubKitError("api.rateLimited", `X API rate limit reached (429): ${detail}`, {
-      httpStatus: status,
-      rateLimit,
-    });
-  }
-  return new PubKitError("api.http", `X API error (HTTP ${status}): ${detail}`, {
-    httpStatus: status,
-    rateLimit,
-  });
-}
-
-function normalizeUser(raw: Record<string, unknown>): XUserRecord {
-  const pm = raw["public_metrics"] as Record<string, unknown> | undefined;
-  return {
-    id: String(raw["id"] ?? ""),
-    username: String(raw["username"] ?? ""),
-    name: String(raw["name"] ?? ""),
-    ...(typeof raw["verified"] === "boolean" ? { verified: raw["verified"] } : {}),
-    ...(typeof raw["verified_type"] === "string" ? { verifiedType: raw["verified_type"] } : {}),
-    ...(pm
-      ? {
-          publicMetrics: {
-            followersCount: Number(pm["followers_count"] ?? 0),
-            followingCount: Number(pm["following_count"] ?? 0),
-            tweetCount: Number(pm["tweet_count"] ?? 0),
-            listedCount: Number(pm["listed_count"] ?? 0),
-            ...(pm["like_count"] !== undefined ? { likeCount: Number(pm["like_count"]) } : {}),
-            ...(pm["media_count"] !== undefined ? { mediaCount: Number(pm["media_count"]) } : {}),
-          },
-        }
-      : {}),
-  };
+  return norm;
 }
 
 export class XClient {
@@ -347,6 +95,7 @@ export class XClient {
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
     const secrets = collectCredentialSecrets(options.credentials);
+    options.logger?.addSecrets(secrets);
     this.http = new HttpTransport({
       fetch: options.fetch,
       defaultTimeoutMs: options.timeoutMs,
@@ -361,10 +110,6 @@ export class XClient {
       sessionStore: options.sessionStore,
       now: this.now,
     });
-  }
-
-  close(): void {
-    // Node's built-in fetch dispatcher manages pooled keep-alive sockets automatically.
   }
 
   validatePost(input: XPostInput, options?: { checkFiles?: boolean }): ValidationResult {
@@ -391,53 +136,60 @@ export class XClient {
   }
 
   private async apiJson<T>(
-    method: string,
-    urlStr: string,
+    method: "GET" | "POST" | "DELETE",
+    url: string,
     capability: XAuthCapability,
-    options: { json?: unknown; signal?: AbortSignal } = {},
+    options: { body?: Record<string, unknown>; signal?: AbortSignal } = {},
   ): Promise<{ data: T; rateLimit?: XBatchTweetsResult["rateLimit"] }> {
-    const authHeader = await this.auth.resolveAuthHeader(method, urlStr, capability, options.signal);
+    const authHeader = await this.auth.resolveAuthHeader(method, url, capability, options.signal);
     const headers: Record<string, string> = { Authorization: authHeader };
-    let body: string | undefined;
-    if (options.json !== undefined) {
+    let serializedBody: string | undefined;
+    if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify(options.json);
+      serializedBody = JSON.stringify(options.body);
     }
-    const res = await this.http.requestJson<T>(urlStr, {
+
+    const res = await this.http.requestJson<T>(url, {
       method,
       headers,
-      body,
+      body: serializedBody,
       signal: options.signal,
     });
     if (res.status < 200 || res.status >= 300) {
-      throw classifyXHttpError(res.status, res.data, res.rateLimit);
+      throw classifyXHttpError(res.status, res.data, this.http.getSecrets(), res.rateLimit);
     }
     return { data: res.data, rateLimit: res.rateLimit };
   }
 
   async getMe(signal?: AbortSignal): Promise<XUserRecord> {
     if (this.cachedMe) return this.cachedMe;
-    const url = `${this.baseUrl}/2/users/me?user.fields=id,name,username,public_metrics,verified,verified_type`;
-    const { data } = await this.apiJson<{ data: Record<string, unknown> }>("GET", url, "user-any", { signal });
-    const user = normalizeUser(data.data);
-    this.cachedMe = user;
-    return user;
+    const { data } = await this.apiJson<{ data?: Record<string, unknown> }>(
+      "GET",
+      `${this.baseUrl}/2/users/me?user.fields=public_metrics,verified,verified_type`,
+      "user-any",
+      { signal },
+    );
+    if (!data?.data) {
+      throw new PubKitError("api.http", "X /2/users/me response missing data object.");
+    }
+    this.cachedMe = normalizeUser(data.data);
+    return this.cachedMe;
   }
 
   async resolveUsers(usernames: readonly string[], signal?: AbortSignal): Promise<XUserRecord[]> {
-    const clean = usernames.map((u) => u.replace(/^@/, "").trim()).filter((u) => u.length > 0);
+    const clean = [...new Set(usernames.map((u) => u.replace(/^@/, "").trim()).filter((u) => u.length > 0))];
     if (clean.length === 0) {
       throw new PubKitError("args.invalid", "At least one username is required.");
     }
     const out: XUserRecord[] = [];
     for (let i = 0; i < clean.length; i += 100) {
       const chunk = clean.slice(i, i + 100);
-      const url = `${this.baseUrl}/2/users/by?usernames=${encodeURIComponent(chunk.join(","))}&user.fields=id,name,username,public_metrics,verified,verified_type`;
+      const url = `${this.baseUrl}/2/users/by?usernames=${encodeURIComponent(chunk.join(","))}&user.fields=public_metrics,verified,verified_type`;
       const { data } = await this.apiJson<{ data?: Array<Record<string, unknown>> }>("GET", url, "read-any", {
         signal,
       });
-      if (Array.isArray(data.data)) {
-        for (const raw of data.data) out.push(normalizeUser(raw));
+      if (Array.isArray(data?.data)) {
+        for (const u of data.data) out.push(normalizeUser(u));
       }
     }
     return out;
@@ -458,14 +210,15 @@ export class XClient {
     const mediaIds: string[] = [];
     if (input.media && input.media.length > 0) {
       for (const item of input.media) {
-        const uploaded = await uploadXMedia(item, {
+        const up = await uploadXMedia(item, {
           baseUrl: this.baseUrl,
           http: this.http,
           auth: this.auth,
+          classifyError: (s, d, rl) => classifyXHttpError(s, d, this.http.getSecrets(), rl),
           sleep: this.sleep,
           signal,
         });
-        mediaIds.push(uploaded.mediaId);
+        mediaIds.push(up.mediaId);
       }
     }
 
@@ -479,12 +232,12 @@ export class XClient {
     if (input.replyToId) {
       payload["reply"] = {
         in_reply_to_tweet_id: input.replyToId,
-        ...(input.excludeReplyUserIds?.length
-          ? { exclude_reply_user_ids: input.excludeReplyUserIds }
-          : {}),
+        ...(input.excludeReplyUserIds?.length ? { exclude_reply_user_ids: input.excludeReplyUserIds } : {}),
       };
     }
-    if (input.quoteTweetId) payload["quote_tweet_id"] = input.quoteTweetId;
+    if (input.quoteTweetId) {
+      payload["quote_tweet_id"] = input.quoteTweetId;
+    }
     if (input.poll) {
       payload["poll"] = {
         options: input.poll.options.map((o) => o.trim()),
@@ -493,47 +246,56 @@ export class XClient {
     }
     if (input.replySettings) payload["reply_settings"] = input.replySettings;
     if (input.communityId) payload["community_id"] = input.communityId;
-    if (input.shareWithFollowers) payload["share_with_followers"] = true;
-    if (input.forSuperFollowersOnly) payload["for_super_followers_only"] = true;
+    if (input.shareWithFollowers !== undefined) payload["share_with_followers"] = input.shareWithFollowers;
+    if (input.forSuperFollowersOnly !== undefined) payload["for_super_followers_only"] = input.forSuperFollowersOnly;
 
-    const { data } = await this.apiJson<{ data: Record<string, unknown> }>(
+    const { data } = await this.apiJson<{ data?: { id: string; text: string } }>(
       "POST",
       `${this.baseUrl}/2/tweets`,
       "user-any",
-      { json: payload, signal },
+      { body: payload, signal },
     );
-    const rec = normalizeTweet(data.data, undefined, this.credentials.account?.username);
-    this.logger?.info("x.post.created", "Created X post", {
-      id: rec.id,
-      media_count: mediaIds.length,
-      is_reply: Boolean(input.replyToId),
-    });
-    return rec;
+
+    if (!data?.data?.id) {
+      throw new PubKitError("api.http", "X POST /2/tweets response missing data.id.");
+    }
+
+    this.logger?.info("x.post.created", "Created X post", { id: data.data.id, media_count: mediaIds.length });
+    return normalizeTweet(
+      {
+        id: data.data.id,
+        text: data.data.text ?? check.normalizedText ?? "",
+        created_at: new Date(this.now()).toISOString(),
+        ...(input.replyToId ? { referenced_tweets: [{ type: "replied_to", id: input.replyToId }] } : {}),
+      },
+      undefined,
+      this.credentials.account?.username,
+    );
   }
 
-  /**
-   * Publishes a self-reply thread serially.
-   * Pre-validates ALL items before publishing item 0, and returns a partial receipt
-   * containing every already-published post ID if a later item fails.
-   */
-  async thread(items: readonly XPostInput[], options: XThreadOptions = {}): Promise<ThreadReceipt<XPostRecord>> {
+  async thread(
+    items: readonly XPostInput[],
+    options: XThreadOptions = {},
+  ): Promise<ThreadReceipt<XPostRecord>> {
     const preflight = this.validateThread(items, { checkFiles: true });
     if (!preflight.valid) {
       const errors = preflight.results.flatMap((r, idx) =>
         r.issues.filter((i) => i.severity === "error").map((i) => `[item ${idx}] ${i.message}`),
       );
-      throw new PubKitError("validation.failed", `X thread validation failed before posting item 0: ${errors.join("; ")}`, {
-        details: { results: preflight.results },
-      });
+      throw new PubKitError(
+        "validation.failed",
+        `X thread validation failed before posting item 0: ${errors.join("; ")}`,
+        { details: { results: preflight.results } },
+      );
     }
 
-    const delayMs = options.delayMs ?? 2_000;
+    const delayMs = options.delayMs ?? 1_000;
     const completed: ThreadReceipt<XPostRecord>["completed"] = [];
     let parentId: string | undefined = items[0]!.replyToId;
 
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
-      const effective: XPostInput = i === 0 ? item : { ...item, replyToId: parentId };
+      const effective: XPostInput = parentId ? { ...item, replyToId: parentId } : item;
       try {
         if (i > 0 && delayMs > 0) {
           await this.sleep(delayMs, options.signal);
@@ -542,7 +304,7 @@ export class XClient {
         completed.push({ index: i, result: created });
         parentId = created.id;
       } catch (err) {
-        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err), { cause: err });
+        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
         this.logger?.error(
           "x.thread.failed",
           `X thread failed at item ${i} (${completed.length} already published)`,
@@ -567,10 +329,10 @@ export class XClient {
     return { ok: true, partial: false, completed };
   }
 
-  async delete(tweetId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
-    const cleanId = tweetId.trim();
+  async delete(id: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
+    const cleanId = id.trim();
     if (!/^\d+$/.test(cleanId)) {
-      throw new PubKitError("args.invalid", `Invalid X tweet ID: "${tweetId}"`);
+      throw new PubKitError("args.invalid", `Invalid X tweet ID: "${id}"`);
     }
     const { data } = await this.apiJson<{ data?: { deleted?: boolean } }>(
       "DELETE",
@@ -603,15 +365,15 @@ export class XClient {
 
     for (let i = 0; i < clean.length; i += 100) {
       const chunk = clean.slice(i, i + 100);
-      // Avoid requesting >30d non_public_metrics / organic_metrics when timestamps are known.
+      // Avoid requesting >30d non_public_metrics / organic_metrics using known timestamps OR Snowflake ID decoding (P7).
       let requestPrivate = Boolean(options.includePrivateMetrics);
-      if (requestPrivate && options.tweetCreatedAtById) {
+      if (requestPrivate) {
         const nowMs = this.now();
         const allWithin30d = chunk.every((id) => {
-          const ts = options.tweetCreatedAtById!.get(id);
-          if (!ts) return true;
-          const ms = Date.parse(ts);
-          return Number.isFinite(ms) && nowMs - ms < THIRTY_DAYS_MS;
+          const ts = options.tweetCreatedAtById?.get(id);
+          const ms = ts ? Date.parse(ts) : (deriveXSnowflakeTimestampMs(id) ?? NaN);
+          if (!Number.isFinite(ms)) return true;
+          return nowMs - ms < THIRTY_DAYS_MS;
         });
         if (!allWithin30d) {
           requestPrivate = false;
@@ -657,61 +419,51 @@ export class XClient {
     return me.id;
   }
 
-  /**
-   * Fetches user timeline WITHOUT passing `exclude` so the 3,200 history cap and
-   * own self-replies stay intact, classifying post/reply/quote/repost client-side.
-   */
-  async getActivity(options: XActivityOptions = {}): Promise<XActivityResult> {
-    const userId = await this.resolveTargetUserId(options.userId, options.signal);
-    const maxPages = options.maxPages ?? 5;
-    const maxItems = options.maxItems ?? 100;
-    const includeSet = options.includeTypes ? new Set(options.includeTypes) : null;
-
-    const fields = options.includePrivateMetrics
-      ? [...BASE_TWEET_FIELDS, "non_public_metrics", "organic_metrics"]
-      : BASE_TWEET_FIELDS;
-
+  private async paginateTweets(params: {
+    endpoint: string;
+    capability: XAuthCapability;
+    tokenParam: "pagination_token" | "next_token";
+    minPageSize: number;
+    maxPages: number;
+    maxItems: number;
+    cursor?: string;
+    baseQuery: Record<string, string>;
+    includeMedia?: boolean;
+    includeTypes?: Set<string> | null;
+    usernameHint?: string;
+    signal?: AbortSignal;
+  }): Promise<XActivityResult> {
     const items: XPostRecord[] = [];
+    const errors: XPartialApiError[] = [];
     const seen = new Set<string>();
-    let paginationToken: string | undefined = options.cursor;
+    let cursor: string | undefined = params.cursor;
     let pagesFetched = 0;
     let newestId: string | null = null;
     let lastRateLimit: XActivityResult["rateLimit"];
     let hasMore = false;
 
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const pageSize = Math.max(5, Math.min(100, maxItems - items.length));
-      const params = new URLSearchParams({
+    while (pagesFetched < params.maxPages && items.length < params.maxItems) {
+      const remaining = params.maxItems - items.length;
+      const pageSize = Math.max(params.minPageSize, Math.min(100, remaining));
+      const sp = new URLSearchParams({
+        ...params.baseQuery,
         max_results: String(pageSize),
-        "tweet.fields": fields.join(","),
       });
-      if (options.includeMedia) {
-        params.set("expansions", "attachments.media_keys");
-        params.set("media.fields", MEDIA_FIELDS);
+      if (params.includeMedia) {
+        sp.set("expansions", "attachments.media_keys");
+        sp.set("media.fields", MEDIA_FIELDS);
       }
-      if (options.sinceId) {
-        params.set("since_id", options.sinceId);
-      } else if (options.sinceTime) {
-        const norm = normalizeUtcTimestamp(options.sinceTime);
-        if (norm) params.set("start_time", norm);
-      }
-      if (options.untilTime) {
-        const norm = normalizeUtcTimestamp(options.untilTime);
-        if (norm) params.set("end_time", norm);
-      }
-      if (paginationToken) {
-        params.set("pagination_token", paginationToken);
-      }
+      if (cursor) sp.set(params.tokenParam, cursor);
 
-      const capability: XAuthCapability = options.includePrivateMetrics ? "user-any" : "read-any";
       const { data, rateLimit } = await this.apiJson<Record<string, unknown>>(
         "GET",
-        `${this.baseUrl}/2/users/${encodeURIComponent(userId)}/tweets?${params.toString()}`,
-        capability,
-        { signal: options.signal },
+        `${params.endpoint}?${sp.toString()}`,
+        params.capability,
+        { signal: params.signal },
       );
       pagesFetched += 1;
       lastRateLimit = rateLimit;
+      errors.push(...parsePartialErrors(data));
 
       const mediaMap = parseMediaIncludes(data);
       const rawItems = Array.isArray(data["data"]) ? (data["data"] as Array<Record<string, unknown>>) : [];
@@ -720,33 +472,70 @@ export class XClient {
         newestId = meta["newest_id"];
       }
 
+      // Preserve every already-billed tweet returned on this page (never silently discard billed tweets, P14).
       for (const raw of rawItems) {
-        const rec = normalizeTweet(raw, mediaMap, this.credentials.account?.username);
+        const rec = normalizeTweet(raw, mediaMap, params.usernameHint);
         if (seen.has(rec.id)) continue;
         seen.add(rec.id);
-        if (includeSet && !includeSet.has(rec.kind)) continue;
+        if (params.includeTypes && !params.includeTypes.has(rec.kind)) continue;
         items.push(rec);
-        if (items.length >= maxItems) break;
       }
 
       const nextToken = typeof meta?.["next_token"] === "string" ? meta["next_token"] : undefined;
       if (!nextToken || rawItems.length === 0) {
-        paginationToken = undefined;
+        cursor = undefined;
         hasMore = false;
         break;
       }
-      paginationToken = nextToken;
+      cursor = nextToken;
       hasMore = true;
     }
 
     return {
       items,
-      newestId,
-      nextCursor: paginationToken ?? null,
+      errors,
+      newestId: newestId ?? items[0]?.id ?? null,
+      nextCursor: cursor ?? null,
       hasMore,
       pagesFetched,
       rateLimit: lastRateLimit,
     };
+  }
+
+  /**
+   * Fetches user timeline WITHOUT passing `exclude` so the 3,200 history cap and
+   * own self-replies stay intact, classifying post/reply/quote/repost client-side.
+   */
+  async getActivity(options: XActivityOptions = {}): Promise<XActivityResult> {
+    const userId = await this.resolveTargetUserId(options.userId, options.signal);
+    const fields = options.includePrivateMetrics
+      ? [...BASE_TWEET_FIELDS, "non_public_metrics", "organic_metrics"]
+      : BASE_TWEET_FIELDS;
+    const baseQuery: Record<string, string> = { "tweet.fields": fields.join(",") };
+
+    if (options.sinceId) {
+      baseQuery["since_id"] = options.sinceId;
+    } else if (options.sinceTime) {
+      baseQuery["start_time"] = requireTimestamp(options.sinceTime, "sinceTime")!;
+    }
+    if (options.untilTime) {
+      baseQuery["end_time"] = requireTimestamp(options.untilTime, "untilTime")!;
+    }
+
+    return this.paginateTweets({
+      endpoint: `${this.baseUrl}/2/users/${encodeURIComponent(userId)}/tweets`,
+      capability: options.includePrivateMetrics ? "user-any" : "read-any",
+      tokenParam: "pagination_token",
+      minPageSize: 5,
+      maxPages: options.maxPages ?? 5,
+      maxItems: options.maxItems ?? 100,
+      cursor: options.cursor,
+      baseQuery,
+      includeMedia: options.includeMedia,
+      includeTypes: options.includeTypes ? new Set(options.includeTypes) : null,
+      usernameHint: this.credentials.account?.username,
+      signal: options.signal,
+    });
   }
 
   async search(query: string, options: XSearchOptions = {}): Promise<XActivityResult> {
@@ -759,405 +548,313 @@ export class XClient {
     }
 
     const endpoint = options.archive ? "/2/tweets/search/all" : "/2/tweets/search/recent";
-    const maxPages = options.maxPages ?? 3;
-    const maxItems = options.maxItems ?? 50;
-
-    const items: XPostRecord[] = [];
-    const seen = new Set<string>();
-    let nextToken: string | undefined = options.cursor;
-    let pagesFetched = 0;
-    let newestId: string | null = null;
-    let lastRateLimit: XActivityResult["rateLimit"];
-    let hasMore = false;
-
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const pageSize = Math.max(10, Math.min(100, maxItems - items.length));
-      const params = new URLSearchParams({
-        query: check.normalizedText!,
-        max_results: String(pageSize),
-        "tweet.fields": BASE_TWEET_FIELDS.join(","),
-      });
-      if (options.sortOrder) params.set("sort_order", options.sortOrder);
-      if (options.includeMedia) {
-        params.set("expansions", "attachments.media_keys");
-        params.set("media.fields", MEDIA_FIELDS);
-      }
-      if (options.sinceId) params.set("since_id", options.sinceId);
-      else if (options.sinceTime) {
-        const norm = normalizeUtcTimestamp(options.sinceTime);
-        if (norm) params.set("start_time", norm);
-      }
-      if (options.untilTime) {
-        const norm = normalizeUtcTimestamp(options.untilTime);
-        if (norm) params.set("end_time", norm);
-      }
-      // Search endpoints use `next_token` as query parameter (unlike timelines' `pagination_token`).
-      if (nextToken) params.set("next_token", nextToken);
-
-      const { data, rateLimit } = await this.apiJson<Record<string, unknown>>(
-        "GET",
-        `${this.baseUrl}${endpoint}?${params.toString()}`,
-        "read-any",
-        { signal: options.signal },
-      );
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-
-      const mediaMap = parseMediaIncludes(data);
-      const rawItems = Array.isArray(data["data"]) ? (data["data"] as Array<Record<string, unknown>>) : [];
-      const meta = data["meta"] as Record<string, unknown> | undefined;
-      if (pagesFetched === 1 && typeof meta?.["newest_id"] === "string") {
-        newestId = meta["newest_id"];
-      }
-
-      for (const raw of rawItems) {
-        const rec = normalizeTweet(raw, mediaMap);
-        if (seen.has(rec.id)) continue;
-        seen.add(rec.id);
-        items.push(rec);
-        if (items.length >= maxItems) break;
-      }
-
-      const token = typeof meta?.["next_token"] === "string" ? meta["next_token"] : undefined;
-      if (!token || rawItems.length === 0) {
-        nextToken = undefined;
-        hasMore = false;
-        break;
-      }
-      nextToken = token;
-      hasMore = true;
+    const baseQuery: Record<string, string> = {
+      query: check.normalizedText!,
+      "tweet.fields": BASE_TWEET_FIELDS.join(","),
+    };
+    if (options.sortOrder) baseQuery["sort_order"] = options.sortOrder;
+    if (options.sinceId) {
+      baseQuery["since_id"] = options.sinceId;
+    } else if (options.sinceTime) {
+      baseQuery["start_time"] = requireTimestamp(options.sinceTime, "sinceTime")!;
+    }
+    if (options.untilTime) {
+      baseQuery["end_time"] = requireTimestamp(options.untilTime, "untilTime")!;
     }
 
-    return { items, newestId, nextCursor: nextToken ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
+    return this.paginateTweets({
+      endpoint: `${this.baseUrl}${endpoint}`,
+      // Full-archive search requires App-Only Bearer when available (P20).
+      capability: options.archive ? "app-or-read-any" : "read-any",
+      tokenParam: "next_token",
+      minPageSize: 10,
+      maxPages: options.maxPages ?? 3,
+      maxItems: options.maxItems ?? 50,
+      cursor: options.cursor,
+      baseQuery,
+      includeMedia: options.includeMedia,
+      signal: options.signal,
+    });
   }
 
-  async getListTweets(listId: string, options: { maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal } = {}): Promise<XActivityResult> {
+  async getListTweets(
+    listId: string,
+    options: { maxPages?: number; maxItems?: number; cursor?: string; includeMedia?: boolean; signal?: AbortSignal } = {},
+  ): Promise<XActivityResult> {
     const cleanId = listId.trim();
     if (!/^\d+$/.test(cleanId)) {
       throw new PubKitError("args.invalid", `Invalid X list ID: "${listId}"`);
     }
-    return this.paginateCollection(
-      `${this.baseUrl}/2/lists/${encodeURIComponent(cleanId)}/tweets`,
-      "read-any",
-      options,
-    );
-  }
-
-  async getBookmarks(options: { userId?: string; maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal } = {}): Promise<XActivityResult> {
-    const userId = await this.resolveTargetUserId(options.userId, options.signal);
-    // Bookmarks strictly require OAuth 2.0 User Context (OAuth 1.0a returns 403).
-    return this.paginateCollection(
-      `${this.baseUrl}/2/users/${encodeURIComponent(userId)}/bookmarks`,
-      "oauth2-only",
-      options,
-    );
-  }
-
-  private async paginateCollection(
-    baseEndpoint: string,
-    capability: XAuthCapability,
-    options: { maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal },
-  ): Promise<XActivityResult> {
-    const maxPages = options.maxPages ?? 3;
-    const maxItems = options.maxItems ?? 100;
-    const items: XPostRecord[] = [];
-    const seen = new Set<string>();
-    let paginationToken = options.cursor;
-    let pagesFetched = 0;
-    let lastRateLimit: XActivityResult["rateLimit"];
-    let hasMore = false;
-
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const pageSize = Math.max(1, Math.min(100, maxItems - items.length));
-      const params = new URLSearchParams({
-        max_results: String(pageSize),
-        "tweet.fields": BASE_TWEET_FIELDS.join(","),
-      });
-      if (paginationToken) params.set("pagination_token", paginationToken);
-
-      const { data, rateLimit } = await this.apiJson<Record<string, unknown>>(
-        "GET",
-        `${baseEndpoint}?${params.toString()}`,
-        capability,
-        { signal: options.signal },
-      );
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-
-      const rawItems = Array.isArray(data["data"]) ? (data["data"] as Array<Record<string, unknown>>) : [];
-      for (const raw of rawItems) {
-        const rec = normalizeTweet(raw);
-        if (seen.has(rec.id)) continue;
-        seen.add(rec.id);
-        items.push(rec);
-        if (items.length >= maxItems) break;
-      }
-
-      const meta = data["meta"] as Record<string, unknown> | undefined;
-      const next = typeof meta?.["next_token"] === "string" ? meta["next_token"] : undefined;
-      if (!next || rawItems.length === 0) {
-        paginationToken = undefined;
-        hasMore = false;
-        break;
-      }
-      paginationToken = next;
-      hasMore = true;
-    }
-
-    return {
-      items,
-      newestId: items[0]?.id ?? null,
-      nextCursor: paginationToken ?? null,
-      hasMore,
-      pagesFetched,
-      rateLimit: lastRateLimit,
-    };
-  }
-
-  /**
-   * Git-friendly, gap-free oldest-to-newest local sync using caller-configurable StorageLayout.
-   * Uses selective `attachments.media_keys` expansion ONLY for tweets that actually have media
-   * to avoid unnecessary PPU expansion charges on text-only posts.
-   */
-  async sync(storageInput: StorageLayout, options: XSyncOptions = {}): Promise<XSyncResult> {
-    const layout = resolveStorageLayout(storageInput);
-    const userId = await this.resolveTargetUserId(options.userId, options.signal);
-    const existingState = await readSyncState(layout.stateFile, "x");
-    const knownIds = new Set<string>(existingState?.knownIds ?? []);
-    let watermark = {
-      newestId: existingState?.newestId ?? null,
-      newestCreatedAt: existingState?.newestCreatedAt ?? null,
-    };
-
-    const fullSync = options.fullSync ?? false;
-    const refreshExisting = options.refreshExisting ?? false;
-    const useDeltaSinceId = !fullSync && !refreshExisting && watermark.newestId ? watermark.newestId : undefined;
-
-    const activity = await this.getActivity({
-      userId,
-      sinceId: useDeltaSinceId,
-      maxPages: options.maxPages ?? 10,
-      maxItems: options.maxItems ?? 200,
-      includeMedia: false,
-      includePrivateMetrics: options.includePrivateMetrics,
+    return this.paginateTweets({
+      endpoint: `${this.baseUrl}/2/lists/${encodeURIComponent(cleanId)}/tweets`,
+      capability: "read-any",
+      tokenParam: "pagination_token",
+      minPageSize: 1,
+      maxPages: options.maxPages ?? 3,
+      maxItems: options.maxItems ?? 100,
+      cursor: options.cursor,
+      baseQuery: { "tweet.fields": BASE_TWEET_FIELDS.join(",") },
+      includeMedia: options.includeMedia,
       signal: options.signal,
     });
+  }
 
-    const targets: XPostRecord[] = [];
-    let skippedKnown = 0;
-    for (const item of activity.items) {
-      if (!fullSync && !refreshExisting && knownIds.has(item.id)) {
-        skippedKnown += 1;
-        continue;
-      }
-      targets.push(item);
-    }
-
-    // Selective media metadata hydration ONLY for posts that have mediaKeys.
-    const mediaTargetIds = targets.filter((t) => (t.mediaKeys?.length ?? 0) > 0).map((t) => t.id);
-    const hydratedMediaByTweetId = new Map<string, XMediaRecord[]>();
-    if (mediaTargetIds.length > 0 && (options.downloadMedia || layout.mediaDir || layout.imagesDir || layout.videosDir)) {
-      const mediaBatch = await this.getTweets(mediaTargetIds, {
-        includeMedia: true,
-        signal: options.signal,
-      });
-      for (const t of mediaBatch.items) {
-        if (t.media) hydratedMediaByTweetId.set(t.id, t.media);
-      }
-    }
-
-    // Hydrate oldest-to-newest so partial interruption never leaves gaps below watermark.
-    const ordered = orderOldestFirst(targets);
-    let written = 0;
-    let unchanged = 0;
-    let mediaDownloaded = 0;
-    let mediaSkipped = 0;
-
-    const persistState = async (updateSyncAt: boolean): Promise<SyncState> => {
-      const next: SyncState = {
-        format: SYNC_STATE_FORMAT,
-        platform: "x",
-        accountId: userId,
-        newestId: watermark.newestId,
-        newestCreatedAt: watermark.newestCreatedAt,
-        lastSyncAt: updateSyncAt ? new Date(this.now()).toISOString() : (existingState?.lastSyncAt ?? null),
-        knownIds: [...knownIds],
-      };
-      await writeSyncState(layout.stateFile, next);
-      return next;
-    };
-
-    try {
-      for (const item of ordered) {
-        throwIfAborted(options.signal);
-        const enrichedMedia = hydratedMediaByTweetId.get(item.id) ?? item.media;
-        const postToSave: XPostRecord = enrichedMedia ? { ...item, media: enrichedMedia } : { ...item };
-
-        if (postToSave.media && postToSave.media.length > 0 && (options.downloadMedia ?? Boolean(layout.mediaDir || layout.imagesDir || layout.videosDir))) {
-          const updatedMedia: XMediaRecord[] = [];
-          for (const m of postToSave.media) {
-            const picked = pickDownloadUrlAndExt(m);
-            if (!picked) {
-              updatedMedia.push(m);
-              continue;
-            }
-            const destPath = resolveMediaFilePath(layout, {
-              postId: postToSave.id,
-              mediaId: m.mediaKey,
-              kind: picked.kind,
-              ext: picked.ext,
-              createdAt: postToSave.createdAt,
-            });
-            if (!destPath) {
-              updatedMedia.push(m);
-              continue;
-            }
-            // Immutable X media: skip HTTP download entirely if file already exists on disk.
-            let exists = false;
-            try {
-              await access(destPath);
-              exists = true;
-            } catch {
-              exists = false;
-            }
-            if (exists) {
-              mediaSkipped += 1;
-              updatedMedia.push({ ...m, localPath: path.relative(layout.postsDir, destPath) });
-            } else {
-              const dl = await this.http.downloadBinaryAtomic(picked.url, destPath, {
-                signal: options.signal,
-              });
-              mediaDownloaded += 1;
-              updatedMedia.push({
-                ...m,
-                localPath: path.relative(layout.postsDir, destPath),
-                sha256: dl.sha256,
-                bytes: dl.bytes,
-                mimeType: dl.mimeType,
-              });
-            }
-          }
-          postToSave.media = updatedMedia;
-        }
-
-        const postPath = resolvePostFilePath(layout, { id: postToSave.id, createdAt: postToSave.createdAt });
-        const metaPath = resolveMetadataFilePath(layout, { id: postToSave.id, createdAt: postToSave.createdAt });
-
-        if (metaPath) {
-          const { publicMetrics, nonPublicMetrics, organicMetrics, media, ...corePost } = postToSave;
-          const pRes = await writeCanonicalJsonIfChanged(postPath, corePost);
-          const mRes = await writeCanonicalJsonIfChanged(metaPath, {
-            id: postToSave.id,
-            ...(publicMetrics ? { publicMetrics } : {}),
-            ...(nonPublicMetrics ? { nonPublicMetrics } : {}),
-            ...(organicMetrics ? { organicMetrics } : {}),
-            ...(media ? { media } : {}),
-          });
-          if (pRes.written || mRes.written) written += 1;
-          else unchanged += 1;
-        } else {
-          const res = await writeCanonicalJsonIfChanged(postPath, postToSave);
-          if (res.written) written += 1;
-          else unchanged += 1;
-        }
-
-        knownIds.add(postToSave.id);
-        watermark = updateUtcWatermark(watermark, { id: postToSave.id, createdAt: postToSave.createdAt });
-      }
-
-      const finalState = await persistState(true);
-      return {
-        postsDir: layout.postsDir,
-        stateFile: layout.stateFile,
-        pagesFetched: activity.pagesFetched,
-        discovered: activity.items.length,
-        written,
-        unchanged,
-        skippedKnown,
-        mediaDownloaded,
-        mediaSkipped,
-        state: finalState,
-      };
-    } catch (err) {
-      if (written > 0 || unchanged > 0) {
-        await persistState(false).catch(() => {});
-      }
-      throw err;
-    }
+  async getBookmarks(
+    options: { userId?: string; maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal } = {},
+  ): Promise<XActivityResult> {
+    const userId = await this.resolveTargetUserId(options.userId, options.signal);
+    return this.paginateTweets({
+      endpoint: `${this.baseUrl}/2/users/${encodeURIComponent(userId)}/bookmarks`,
+      capability: "oauth2-only",
+      tokenParam: "pagination_token",
+      minPageSize: 1,
+      maxPages: options.maxPages ?? 3,
+      maxItems: options.maxItems ?? 100,
+      cursor: options.cursor,
+      baseQuery: { "tweet.fields": BASE_TWEET_FIELDS.join(",") },
+      signal: options.signal,
+    });
   }
 
   /**
-   * Refreshes volatile metrics in batches of 100 IDs and writes back ONLY files whose
-   * canonical JSON bytes actually changed.
+   * Git-friendly, gap-free oldest-to-newest local sync using shared `runArchiveSync`.
+   * Uses selective `attachments.media_keys` expansion ONLY for tweets that actually have media
+   * when media downloads are active (avoiding unnecessary PPU expansion charges).
    */
+  async sync(storageInput: StorageLayout, options: XSyncOptions = {}): Promise<XSyncResult> {
+    const userId = await this.resolveTargetUserId(options.userId, options.signal);
+    const fullSync = options.fullSync ?? false;
+    const refreshExisting = options.refreshExisting ?? false;
+
+    const hydratedMediaByTweetId = new Map<string, XMediaRecord[]>();
+    const failedMediaHydrationIds = new Set<string>();
+
+    return runArchiveSync<XPostRecord>({
+      platform: "x",
+      accountId: userId,
+      storageInput,
+      fullSync,
+      refreshExisting,
+      downloadMedia: options.downloadMedia,
+      now: this.now,
+      signal: options.signal,
+      fetchItems: async ({ existingState, wantMedia }) => {
+        const useDelta = !fullSync && !refreshExisting && !options.sinceId && !options.sinceTime && !options.cursor;
+        const activity = await this.getActivity({
+          userId,
+          sinceId: options.sinceId ?? (useDelta ? (existingState?.newestId ?? undefined) : undefined),
+          sinceTime: options.sinceTime,
+          untilTime: options.untilTime,
+          cursor: options.cursor,
+          maxPages: options.maxPages ?? (fullSync ? 32 : 10),
+          maxItems: options.maxItems ?? (fullSync ? 3_200 : 200),
+          includeMedia: false,
+          includePrivateMetrics: options.includePrivateMetrics,
+          signal: options.signal,
+        });
+
+        // Selective media expansion ONLY for tweets with media_keys when media download is enabled (K1 fix).
+        if (wantMedia) {
+          const mediaTweetIds = activity.items
+            .filter((t) => (t.mediaKeys?.length ?? 0) > 0 && (refreshExisting || !existingState?.knownIds.includes(t.id)))
+            .map((t) => t.id);
+
+          if (mediaTweetIds.length > 0) {
+            const mediaBatch = await this.getTweets(mediaTweetIds, {
+              includeMedia: true,
+              signal: options.signal,
+            });
+            for (const mt of mediaBatch.items) {
+              if (mt.media) hydratedMediaByTweetId.set(mt.id, mt.media);
+            }
+            // Track tweets whose media hydration failed or was omitted (P15).
+            const returnedSet = new Set(mediaBatch.items.map((m) => m.id));
+            for (const err of mediaBatch.errors) {
+              if (err.resourceId) failedMediaHydrationIds.add(err.resourceId);
+            }
+            for (const reqId of mediaTweetIds) {
+              if (!returnedSet.has(reqId)) failedMediaHydrationIds.add(reqId);
+            }
+          }
+        }
+
+        return {
+          items: activity.items,
+          pagesFetched: activity.pagesFetched,
+          hasMore: activity.hasMore,
+          nextCursor: activity.nextCursor,
+        };
+      },
+      getId: (t) => t.id,
+      getCreatedAt: (t) => t.createdAt,
+      prepareItem: async ({ item, existingPost, existingMeta, layout, wantMedia }) => {
+        const existingMedia = (existingMeta?.["media"] ?? existingPost?.["media"]) as
+          | Record<string, unknown>[]
+          | undefined;
+        const itemErrors: SyncItemError[] = [];
+
+        if (failedMediaHydrationIds.has(item.id)) {
+          itemErrors.push({
+            id: item.id,
+            stage: "media",
+            code: "api.http",
+            message: `Selective media expansion failed or omitted tweet ${item.id}.`,
+          });
+        }
+
+        let media: XMediaRecord[] | undefined = hydratedMediaByTweetId.get(item.id) ?? item.media;
+        let mediaDownloaded = 0;
+        let mediaSkipped = 0;
+        let mediaUnavailable = 0;
+
+        if (wantMedia && media && media.length > 0) {
+          const archived = await archiveMediaList({
+            postId: item.id,
+            createdAt: item.createdAt,
+            items: media as unknown as Record<string, unknown>[],
+            existingItems: existingMedia,
+            layout,
+            http: this.http,
+            getDescriptor: (raw) => {
+              const m = raw as unknown as XMediaRecord;
+              const picked = pickDownloadUrlAndExt(m);
+              return {
+                id: m.mediaKey,
+                kind: picked?.kind ?? (m.type === "photo" ? "image" : "video"),
+                ext: picked?.ext ?? (m.type === "photo" ? "jpg" : "mp4"),
+                downloadUrl: picked?.url,
+              };
+            },
+            signal: options.signal,
+          });
+          media = archived.media as unknown as XMediaRecord[];
+          mediaDownloaded = archived.downloaded;
+          mediaSkipped = archived.skipped;
+          mediaUnavailable = archived.unavailable;
+          itemErrors.push(...archived.errors);
+        } else if (!media && existingMedia) {
+          // Preserve previously archived media metadata when re-syncing without media dirs (S6).
+          media = existingMedia as unknown as XMediaRecord[];
+        }
+
+        // Preserve unrecoverable >30d private/organic metrics if missing on refresh (S6).
+        const prevMetaSource = existingMeta ?? existingPost;
+        const publicMetrics = item.publicMetrics ?? (prevMetaSource?.["publicMetrics"] as XPostRecord["publicMetrics"]);
+        const nonPublicMetrics =
+          item.nonPublicMetrics ?? (prevMetaSource?.["nonPublicMetrics"] as XPostRecord["nonPublicMetrics"]);
+        const organicMetrics =
+          item.organicMetrics ?? (prevMetaSource?.["organicMetrics"] as XPostRecord["organicMetrics"]);
+
+        const fullPost: XPostRecord = {
+          ...item,
+          ...(media ? { media } : {}),
+          ...(publicMetrics ? { publicMetrics } : {}),
+          ...(nonPublicMetrics ? { nonPublicMetrics } : {}),
+          ...(organicMetrics ? { organicMetrics } : {}),
+        };
+
+        if (layout.metadataDir) {
+          const { publicMetrics: pm, nonPublicMetrics: npm, organicMetrics: om, media: md, ...corePost } = fullPost;
+          return {
+            postObject: corePost as Record<string, unknown>,
+            metaObject: {
+              id: fullPost.id,
+              ...(pm ? { publicMetrics: pm } : {}),
+              ...(npm ? { nonPublicMetrics: npm } : {}),
+              ...(om ? { organicMetrics: om } : {}),
+              ...(md ? { media: md } : {}),
+            },
+            mediaDownloaded,
+            mediaSkipped,
+            mediaUnavailable,
+            itemErrors,
+          };
+        }
+
+        return {
+          postObject: fullPost as unknown as Record<string, unknown>,
+          mediaDownloaded,
+          mediaSkipped,
+          mediaUnavailable,
+          itemErrors,
+        };
+      },
+    });
+  }
+
   async refreshMetrics(
     storageInput: StorageLayout,
     options: XRefreshMetricsOptions = {},
   ): Promise<XRefreshMetricsResult> {
     const layout = resolveStorageLayout(storageInput);
-    const existingState = await readSyncState(layout.stateFile, "x");
-    const targetIds = options.ids && options.ids.length > 0 ? options.ids : (existingState?.knownIds ?? []);
+    const existingState = await readSyncState(layout.stateFile, {
+      platform: "x",
+      accountId: this.credentials.account?.userId,
+    });
+    const rawIds = options.ids && options.ids.length > 0 ? options.ids : (existingState?.knownIds ?? []);
+    if (rawIds.length === 0) {
+      return { checked: 0, updated: 0, unchanged: 0, notFoundIds: [], errors: [] };
+    }
+
+    // Filter by `--recent-days` BEFORE calling X API to prevent unnecessary PPU billing (P7).
+    const targetIds = filterRecentIdsBeforeFetch(
+      rawIds,
+      options.recentDays,
+      this.now(),
+      existingState?.knownTimestamps,
+      deriveXSnowflakeTimestampMs,
+    );
     if (targetIds.length === 0) {
-      return { checked: 0, updated: 0, unchanged: 0, notFoundIds: [] };
+      return { checked: 0, updated: 0, unchanged: 0, notFoundIds: [], errors: [] };
+    }
+
+    const createdAtMap = new Map<string, string | null>();
+    if (existingState?.knownTimestamps) {
+      for (const [k, v] of Object.entries(existingState.knownTimestamps)) {
+        createdAtMap.set(k, v);
+      }
     }
 
     const batch = await this.getTweets(targetIds, {
       includePrivateMetrics: options.includePrivateMetrics ?? true,
+      tweetCreatedAtById: createdAtMap,
       signal: options.signal,
     });
+
     const byId = new Map(batch.items.map((t) => [t.id, t]));
     const notFoundIds = targetIds.filter((id) => !byId.has(id));
+    const cutoffMs = options.recentDays !== undefined ? this.now() - options.recentDays * 24 * 60 * 60 * 1000 : null;
 
+    let checked = 0;
     let updated = 0;
     let unchanged = 0;
-    const cutoffMs = options.recentDays !== undefined ? this.now() - options.recentDays * 24 * 60 * 60 * 1000 : null;
 
     for (const fresh of batch.items) {
       if (cutoffMs !== null && fresh.createdAt) {
         const ms = Date.parse(fresh.createdAt);
         if (Number.isFinite(ms) && ms < cutoffMs) continue;
       }
-      const postPath = resolvePostFilePath(layout, { id: fresh.id, createdAt: fresh.createdAt });
-      const metaPath = resolveMetadataFilePath(layout, { id: fresh.id, createdAt: fresh.createdAt });
+      checked += 1;
 
-      if (metaPath) {
-        let prevMeta: Record<string, unknown> = {};
-        try {
-          prevMeta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
-        } catch {
-          // New meta file
-        }
-        const nextMeta = {
-          ...prevMeta,
-          id: fresh.id,
-          ...(fresh.publicMetrics ? { publicMetrics: fresh.publicMetrics } : {}),
-          ...(fresh.nonPublicMetrics ? { nonPublicMetrics: fresh.nonPublicMetrics } : {}),
-          ...(fresh.organicMetrics ? { organicMetrics: fresh.organicMetrics } : {}),
-        };
-        const res = await writeCanonicalJsonIfChanged(metaPath, nextMeta);
-        if (res.written) updated += 1;
-        else unchanged += 1;
-      } else {
-        let prevPost: Record<string, unknown> = {};
-        try {
-          prevPost = JSON.parse(await readFile(postPath, "utf8")) as Record<string, unknown>;
-        } catch {
-          // Fallback to fresh object
-        }
-        const merged = {
-          ...fresh,
-          ...prevPost,
-          ...(fresh.publicMetrics ? { publicMetrics: fresh.publicMetrics } : {}),
-          ...(fresh.nonPublicMetrics ? { nonPublicMetrics: fresh.nonPublicMetrics } : {}),
-          ...(fresh.organicMetrics ? { organicMetrics: fresh.organicMetrics } : {}),
-        };
-        const res = await writeCanonicalJsonIfChanged(postPath, merged);
-        if (res.written) updated += 1;
-        else unchanged += 1;
-      }
+      const patch: Record<string, unknown> = {
+        ...(fresh.publicMetrics ? { publicMetrics: fresh.publicMetrics } : {}),
+        ...(fresh.nonPublicMetrics ? { nonPublicMetrics: fresh.nonPublicMetrics } : {}),
+        ...(fresh.organicMetrics ? { organicMetrics: fresh.organicMetrics } : {}),
+      };
+
+      const wrote = await persistRefreshedMetrics({
+        layout,
+        id: fresh.id,
+        createdAt: fresh.createdAt,
+        metaPatch: { id: fresh.id, ...patch },
+        inlinePatch: patch,
+        fallbackInlineBase: fresh as unknown as Record<string, unknown>,
+      });
+      if (wrote) updated += 1;
+      else unchanged += 1;
     }
 
-    return { checked: batch.items.length, updated, unchanged, notFoundIds };
+    return { checked, updated, unchanged, notFoundIds, errors: batch.errors };
   }
 }
 

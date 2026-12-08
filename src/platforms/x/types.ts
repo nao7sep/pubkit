@@ -7,14 +7,11 @@ import type {
   DeltaCursor,
   DiagnosticLogger,
   FetchLike,
+  GenericArchiveSyncResult,
   RateLimitInfo,
   SessionStore,
-  StorageLayout,
-  SyncState,
   XCredentials,
 } from "../../core/index.ts";
-
-export type XAuthMethod = "oauth1" | "oauth2" | "bearer";
 
 export type XReplySettings = "following" | "mentionedUsers" | "verified" | "subscribers";
 
@@ -170,6 +167,7 @@ export interface XActivityOptions extends DeltaCursor, BudgetCap {
 
 export interface XActivityResult {
   items: XPostRecord[];
+  errors: XPartialApiError[];
   newestId: string | null;
   nextCursor: string | null;
   hasMore: boolean;
@@ -184,7 +182,7 @@ export interface XSearchOptions extends DeltaCursor, BudgetCap {
   signal?: AbortSignal;
 }
 
-export interface XSyncOptions extends BudgetCap {
+export interface XSyncOptions extends DeltaCursor, BudgetCap {
   userId?: string;
   fullSync?: boolean;
   refreshExisting?: boolean;
@@ -193,18 +191,7 @@ export interface XSyncOptions extends BudgetCap {
   signal?: AbortSignal;
 }
 
-export interface XSyncResult {
-  postsDir: string;
-  stateFile: string;
-  pagesFetched: number;
-  discovered: number;
-  written: number;
-  unchanged: number;
-  skippedKnown: number;
-  mediaDownloaded: number;
-  mediaSkipped: number;
-  state: SyncState;
-}
+export type XSyncResult = GenericArchiveSyncResult;
 
 export interface XRefreshMetricsOptions {
   ids?: string[];
@@ -218,6 +205,7 @@ export interface XRefreshMetricsResult {
   updated: number;
   unchanged: number;
   notFoundIds: string[];
+  errors: XPartialApiError[];
 }
 
 export interface XClientOptions {

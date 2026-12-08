@@ -7,22 +7,40 @@ import type { BlueskyFacet } from "./types.ts";
 
 const UTF8 = new TextEncoder();
 
-// Explicit URLs, @mentions, and #hashtags (including full-width ＃)
-const URL_RE = /(^|[\s(])((?:https?:\/\/)[^\s\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF<>[\]()"']+)/gu;
-const MENTION_RE = /(^|[^\w.-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)/gu;
-const HASHTAG_RE = /(^|[\s\u3000])([#＃]([^\s\u3000#＃]+))/gu;
+// Match http(s):// URLs even immediately after CJK characters or CJK quotes (`詳細はhttps://…`, `「https://…」`),
+// stopping cleanly before CJK, Hangul, astral emoji, whitespace, and closing delimiters.
+const URL_RE =
+  /(https?:\/\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]+)/giu;
+const MENTION_RE =
+  /(^|[^\w.-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)/gu;
+const HASHTAG_RE = /(^|[\s\u3000「『（(【\[])([#＃]([^\s\u3000#＃]+))/gu;
 
-const TRAILING_URL_PUNCT_RE = /[.,;:!?)'"\]}]+$/;
-const TRAILING_TAG_PUNCT_RE = /[.,;:!?)'"\]}。、！？）」』]+$/;
-const DIGITS_ONLY_RE = /^\d+$/;
+const TRAILING_URL_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】…：]+$/;
+const TRAILING_TAG_PUNCT_RE = /[.,;:!?)'"\]}。、！？）」』】…：]+$/;
+const DIGITS_OR_PUNCT_ONLY_RE = /^[\d\p{P}\p{S}\uFE0F\u20E3]+$/u;
 
 function utf8OffsetAt(text: string, charIndex: number): number {
   return UTF8.encode(text.slice(0, charIndex)).byteLength;
 }
 
+function trimBalancedUrl(raw: string): string {
+  let s = raw.replace(TRAILING_URL_PUNCT_RE, "");
+  while (s.endsWith(")")) {
+    const opens = (s.match(/\(/g) ?? []).length;
+    const closes = (s.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      s = s.slice(0, -1).replace(TRAILING_URL_PUNCT_RE, "");
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
 /**
  * Detects URL, mention, and hashtag facets on already-normalized (NFC, LF) text.
- * Mentions are resolved via `resolveHandle`; unresolved handles are omitted per ATProto spec.
+ * Mentions are resolved via `resolveHandle`; `null` omits the mention, whereas transport/rate-limit
+ * errors propagate cleanly so transient outages never silently publish broken mentions.
  */
 export async function detectBlueskyFacets(
   normalizedText: string,
@@ -44,12 +62,13 @@ export async function detectBlueskyFacets(
   URL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = URL_RE.exec(normalizedText)) !== null) {
-    const prefixLen = m[1]!.length;
-    const rawUrl = m[2]!;
-    const cleanUrl = rawUrl.replace(TRAILING_URL_PUNCT_RE, "");
+    // Skip URLs glued inside ASCII words (e.g., foohttps://bar)
+    if (m.index > 0 && /[A-Za-z0-9]/.test(normalizedText[m.index - 1]!)) {
+      continue;
+    }
+    const cleanUrl = trimBalancedUrl(m[1]!);
     if (!cleanUrl) continue;
-    const startIdx = m.index + prefixLen;
-    const byteStart = utf8OffsetAt(normalizedText, startIdx);
+    const byteStart = utf8OffsetAt(normalizedText, m.index);
     const byteEnd = byteStart + UTF8.encode(cleanUrl).byteLength;
     pushFacet(byteStart, byteEnd, {
       index: { byteStart, byteEnd },
@@ -57,7 +76,7 @@ export async function detectBlueskyFacets(
     });
   }
 
-  // 2. Mentions (resolved asynchronously when resolver supplied)
+  // 2. Mentions
   if (resolveHandle) {
     MENTION_RE.lastIndex = 0;
     const mentionMatches: Array<{ startIdx: number; len: number; handle: string }> = [];
@@ -78,14 +97,14 @@ export async function detectBlueskyFacets(
     }
   }
 
-  // 3. Hashtags (reject digits-only tags like #123; enforce <=64 graphemes & <=640 bytes)
+  // 3. Hashtags (reject digits/punctuation-only & keycap #️⃣; enforce <=64 graphemes & <=640 bytes)
   HASHTAG_RE.lastIndex = 0;
   while ((m = HASHTAG_RE.exec(normalizedText)) !== null) {
     const prefixLen = m[1]!.length;
     const rawToken = m[2]!;
     const cleanToken = rawToken.replace(TRAILING_TAG_PUNCT_RE, "");
     const tag = cleanToken.replace(/^[#＃]/, "");
-    if (!tag || DIGITS_ONLY_RE.test(tag)) continue;
+    if (!tag || DIGITS_OR_PUNCT_ONLY_RE.test(tag)) continue;
     if (countGraphemes(tag) > 64 || utf8ByteLength(tag) > 640) continue;
     const startIdx = m.index + prefixLen;
     const byteStart = utf8OffsetAt(normalizedText, startIdx);

@@ -84,6 +84,7 @@ function optionalSecret(
   fieldPath: string,
 ): string | undefined {
   if (!obj || obj[key] === undefined || obj[key] === null) return undefined;
+  if (typeof obj[key] === "string" && obj[key].trim() === "") return undefined;
   const decoded = decodeStoredSecret(obj[key]);
   if (decoded === null) {
     throw new PubKitError("store.invalid", `Malformed secret at "${fieldPath}" in ${filePath}`, {
@@ -143,9 +144,9 @@ async function readCredentialJson(
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (cause) {
+  } catch {
+    // Do NOT attach raw V8 SyntaxError cause, which quotes raw file fragments (potential secrets).
     throw new PubKitError("store.invalid", `Credentials file is not valid JSON: ${filePath}`, {
-      cause,
       details: { path: filePath },
     });
   }
@@ -212,13 +213,12 @@ export async function loadXCredentials(
     const accessTokenSecret = optionalSecret(o1Raw, "accessTokenSecret", filePath, "oauth1.accessTokenSecret");
     if (consumerKey || consumerSecret || accessToken || accessTokenSecret) {
       if (!consumerKey || !consumerSecret || !accessToken || !accessTokenSecret) {
-        throw new PubKitError(
-          "store.invalid",
-          `Incomplete "oauth1" block in ${filePath}: all four keys (consumerKey, consumerSecret, accessToken, accessTokenSecret) are required when oauth1 is present.`,
-          { details: { path: filePath } },
+        onWarn?.(
+          `Incomplete "oauth1" block in ${filePath}: ignoring oauth1 (all four keys are required).`,
         );
+      } else {
+        oauth1 = { consumerKey, consumerSecret, accessToken, accessTokenSecret };
       }
-      oauth1 = { consumerKey, consumerSecret, accessToken, accessTokenSecret };
     }
   }
 

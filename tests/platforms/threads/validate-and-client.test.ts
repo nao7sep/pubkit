@@ -8,7 +8,6 @@ import {
   countThreadsTextLength,
   createThreadsClient,
   runThreadsCli,
-  stripThreadsOAuthFragment,
   validateThreadsPost,
 } from "../../../src/platforms/threads/index.ts";
 
@@ -39,11 +38,11 @@ function makeCreds(overrides?: Partial<ThreadsCredentials>): ThreadsCredentials 
 }
 
 describe("Threads validator", () => {
-  it("counts emojis as UTF-8 bytes toward the 500 limit, enforces 5-unique-links and topic_tag rules, and strips #_ OAuth suffix", () => {
+  it("counts emojis as UTF-8 bytes toward the 500 limit, enforces 5-unique-links and topic_tag rules", () => {
     expect(countThreadsTextLength("😀")).toBe(4);
     expect(countThreadsTextLength("🇯🇵")).toBe(8);
     expect(countThreadsTextLength("👨‍👩‍👧‍👦")).toBe(25);
-    expect(stripThreadsOAuthFragment("AQB123xyz#_")).toBe("AQB123xyz");
+    expect(countThreadsTextLength("©")).toBe(1);
 
     // 21 family emojis = 525 units > 500
     const emojiOverflow = validateThreadsPost({ text: "👨‍👩‍👧‍👦".repeat(21) });

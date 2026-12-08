@@ -6,11 +6,11 @@
 import type {
   DiagnosticLogger,
   FetchLike,
+  GenericArchiveSyncResult,
   InstagramAuthMode,
   InstagramCredentials,
   RateLimitInfo,
   SessionStore,
-  SyncState,
 } from "../../core/index.ts";
 
 export type InstagramPostKind = "photo" | "carousel" | "reel" | "trial-reel" | "story";
@@ -99,6 +99,11 @@ export interface InstagramPostRecord {
   media?: InstagramMediaRecord[];
   metrics?: InstagramMetrics;
   firstCommentId?: string;
+  /** Present when media published live but the optional post-publish firstComment failed (prevents duplicate retries). */
+  firstCommentError?: {
+    code: string;
+    message: string;
+  };
 }
 
 export interface InstagramCommentRecord {
@@ -139,19 +144,7 @@ export interface InstagramSyncOptions extends InstagramActivityOptions {
   hydrateMetrics?: boolean;
 }
 
-export interface InstagramSyncResult {
-  postsDir: string;
-  stateFile: string;
-  pagesFetched: number;
-  discovered: number;
-  written: number;
-  unchanged: number;
-  skippedKnown: number;
-  mediaDownloaded: number;
-  mediaSkipped: number;
-  mediaUnavailable: number;
-  state: SyncState;
-}
+export type InstagramSyncResult = GenericArchiveSyncResult;
 
 export interface InstagramRefreshMetricsOptions {
   ids?: string[];

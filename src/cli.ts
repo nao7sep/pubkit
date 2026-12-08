@@ -22,8 +22,6 @@ import { runXCli } from "./platforms/x/cli.ts";
 
 export interface PlatformCliContext {
   args: string[];
-  compact: boolean;
-  logFile?: string;
   logger: DiagnosticLogger;
   signal: AbortSignal;
   writeStdout: (payload: unknown) => void;
@@ -79,11 +77,22 @@ function extractGlobalFlags(argv: readonly string[]): {
       i += 1;
       continue;
     }
+    if (arg.startsWith("--log-file=")) {
+      const val = arg.slice("--log-file=".length);
+      if (!val) {
+        throw new PubKitError("args.invalid", "--log-file requires a non-empty file path.");
+      }
+      logFile = val;
+      continue;
+    }
     if (!platform && (arg === "-h" || arg === "--help")) {
       help = true;
       continue;
     }
-    if (!platform && !arg.startsWith("-")) {
+    if (!platform) {
+      if (arg.startsWith("-")) {
+        throw new PubKitError("args.invalid", `Unknown global option "${arg}". Run "pubkit --help".`);
+      }
       platform = arg;
       continue;
     }
@@ -122,7 +131,7 @@ export async function runCli(
 
   if (parsed.help || !parsed.platform) {
     writeRawStdout(HELP);
-    return CLI_EXIT_CODES.SUCCESS;
+    return parsed.help ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
   if (!PLATFORMS.has(parsed.platform as PlatformId)) {
@@ -158,8 +167,6 @@ export async function runCli(
   try {
     return await handler({
       args: parsed.rest,
-      compact: parsed.compact,
-      logFile: parsed.logFile,
       logger,
       signal,
       writeStdout,
@@ -167,14 +174,25 @@ export async function runCli(
     });
   } catch (err) {
     const code = isPubKitError(err) ? err.code : "runtime.error";
-    const safeMsg = redactString(err instanceof Error ? err.message : String(err));
+    const secrets = logger.getSecrets();
+    const rawMsg = err instanceof SyntaxError ? "Invalid JSON syntax" : (err instanceof Error ? err.message : String(err));
+    const safeMsg = redactString(rawMsg, secrets);
+    const rateHint =
+      isPubKitError(err) && err.rateLimit
+        ? [
+            err.rateLimit.retryAfterMs !== undefined ? `retryAfterMs=${err.rateLimit.retryAfterMs}` : "",
+            err.rateLimit.resetAt ? `resetAt=${err.rateLimit.resetAt}` : "",
+          ]
+            .filter(Boolean)
+            .join(", ")
+        : "";
     logger.error("cli.failed", `CLI command failed for ${platform}`, { platform, code }, err);
-    writeStderr(`Error [${code}]: ${safeMsg}`);
+    writeStderr(`Error [${code}]: ${safeMsg}${rateHint ? ` (${rateHint})` : ""}`);
     return exitCodeForError(err);
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
-    await logger.flush(2000);
+    await logger.flush();
   }
 }
 
@@ -189,6 +207,9 @@ function isDirectInvocation(): boolean {
 }
 
 if (isDirectInvocation()) {
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit(0);
+  });
   runCli(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

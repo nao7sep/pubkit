@@ -3,7 +3,7 @@
  * Never throws into primary callers, never logs user post content, and redacts credentials.
  */
 
-import { appendFile, mkdir } from "node:fs/promises";
+import { appendFile, chmod, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { isPubKitError } from "./errors.ts";
 import { redactString, sanitizeDiagnosticValue } from "./redact.ts";
@@ -14,7 +14,6 @@ export interface LoggerOptions {
   onLog?: (entry: DiagnosticLogEntry) => void;
   secrets?: readonly string[];
   now?: () => number;
-  debugEnabled?: boolean;
   stderr?: (line: string) => void;
 }
 
@@ -23,14 +22,16 @@ function serializeError(err: unknown, secrets: readonly string[], depth = 0): Di
     return { name: "Error", message: "[Cause chain truncated]" };
   }
   if (err instanceof Error) {
+    // Strip raw V8 SyntaxError snippets so malformed credential/draft JSON never leaks into logs.
+    const rawMsg = err instanceof SyntaxError ? "Invalid JSON syntax" : err.message;
     const payload: DiagnosticErrorPayload = {
       name: err.name || "Error",
-      message: redactString(err.message, secrets),
+      message: redactString(rawMsg, secrets),
     };
     if (isPubKitError(err)) {
       payload.code = err.code;
     }
-    if (err.stack) {
+    if (err.stack && !(err instanceof SyntaxError)) {
       payload.stack = redactString(err.stack, secrets);
     }
     if ("cause" in err && err.cause !== undefined) {
@@ -52,17 +53,15 @@ export class JsonlLogger implements DiagnosticLogger {
   private readonly onLog?: (entry: DiagnosticLogEntry) => void;
   private readonly secrets: string[];
   private readonly now: () => number;
-  private readonly debugEnabled: boolean;
   private readonly stderr: (line: string) => void;
   private writeChain: Promise<void> = Promise.resolve();
-  private dirPrepared = false;
+  private filePrepared = false;
 
   constructor(options: LoggerOptions = {}) {
     this.logFile = options.logFile;
     this.onLog = options.onLog;
     this.secrets = options.secrets ? [...options.secrets] : [];
     this.now = options.now ?? (() => Date.now());
-    this.debugEnabled = options.debugEnabled ?? process.env["PUBKIT_DEBUG"] === "1";
     this.stderr = options.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
   }
 
@@ -74,6 +73,10 @@ export class JsonlLogger implements DiagnosticLogger {
     }
   }
 
+  getSecrets(): readonly string[] {
+    return this.secrets;
+  }
+
   log(
     level: LogLevel,
     event: string,
@@ -81,10 +84,6 @@ export class JsonlLogger implements DiagnosticLogger {
     data?: Record<string, unknown>,
     err?: unknown,
   ): void {
-    if (level === "debug" && !this.debugEnabled) {
-      return;
-    }
-
     const entry: DiagnosticLogEntry = {
       time: new Date(this.now()).toISOString(),
       level,
@@ -102,7 +101,7 @@ export class JsonlLogger implements DiagnosticLogger {
         entry.level = "warn";
         entry.data = {
           originalEvent: event,
-          serializationError: serErr instanceof Error ? serErr.message : String(serErr),
+          serializationError: redactString(serErr instanceof Error ? serErr.message : String(serErr), this.secrets),
         };
       }
     }
@@ -116,44 +115,32 @@ export class JsonlLogger implements DiagnosticLogger {
         this.onLog(entry);
       } catch (cbErr) {
         this.stderr(
-          `pubkit: log callback failed for ${event}: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+          `pubkit: log callback failed for ${event}: ${redactString(cbErr instanceof Error ? cbErr.message : String(cbErr), this.secrets)}`,
         );
       }
     }
 
     if (this.logFile) {
-      let line: string;
-      try {
-        line = `${JSON.stringify(entry)}\n`;
-      } catch (serErr) {
-        const fallback: DiagnosticLogEntry = {
-          time: entry.time,
-          level: "warn",
-          event: "log.serialization_failed",
-          message: `Failed to serialize log entry for ${event}`,
-          data: { reason: serErr instanceof Error ? serErr.message : String(serErr) },
-        };
-        line = `${JSON.stringify(fallback)}\n`;
-      }
-
+      const line = `${JSON.stringify(entry)}\n`;
       const targetFile = this.logFile;
       this.writeChain = this.writeChain.then(async () => {
         try {
-          if (!this.dirPrepared) {
+          if (!this.filePrepared) {
             await mkdir(path.dirname(targetFile), { recursive: true });
-            this.dirPrepared = true;
+            await appendFile(targetFile, line, { encoding: "utf8", mode: 0o600 });
+            if (process.platform !== "win32") {
+              await chmod(targetFile, 0o600).catch(() => {});
+            }
+            this.filePrepared = true;
+          } else {
+            await appendFile(targetFile, line, "utf8");
           }
-          await appendFile(targetFile, line, "utf8");
         } catch (ioErr) {
-          const reason = ioErr instanceof Error ? ioErr.message : String(ioErr);
+          const reason = redactString(ioErr instanceof Error ? ioErr.message : String(ioErr), this.secrets);
           this.stderr(`pubkit: failed to write log file (${reason}): ${line.trimEnd()}`);
         }
       });
     }
-  }
-
-  debug(event: string, message: string, data?: Record<string, unknown>): void {
-    this.log("debug", event, message, data);
   }
 
   info(event: string, message: string, data?: Record<string, unknown>): void {
@@ -168,23 +155,8 @@ export class JsonlLogger implements DiagnosticLogger {
     this.log("error", event, message, data, err);
   }
 
-  async flush(deadlineMs = 2000): Promise<void> {
-    if (deadlineMs <= 0) {
-      await this.writeChain;
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        this.writeChain,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, deadlineMs);
-          timer.unref?.();
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+  async flush(): Promise<void> {
+    await this.writeChain;
   }
 }
 

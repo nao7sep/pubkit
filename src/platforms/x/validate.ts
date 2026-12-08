@@ -23,10 +23,31 @@ export const X_PPU_POST_WITH_URL_USD = 0.2;
 export const X_PPU_MEDIA_METADATA_USD = 0.005;
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const EMOJI_GRAPHEME_RE = /\p{Extended_Pictographic}/u;
-// Matches explicit http(s) URLs without bleeding into CJK / whitespace / brackets
-const EXPLICIT_URL_RE = /https?:\/\/[^\s\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF<>[\]()"'`]+/gu;
-const TRAILING_PUNCT_RE = /[.,;:!?)'"\]}]+$/;
+// Matches actual emoji graphemes (pictographs, regional flags, keycap sequences) while excluding
+// plain Latin/BMP text symbols like © (U+00A9) and ® (U+00AE) unless paired with U+FE0F.
+const EMOJI_GRAPHEME_RE = /(?:\p{Emoji_Presentation}|[\u{1F1E6}-\u{1F1FF}]|\u20E3|(?:\p{Extended_Pictographic}\uFE0F))/u;
+
+// Matches explicit http(s):// URLs (case-insensitive) and common bare domains (e.g. example.com/a, a.co),
+// stopping cleanly before CJK, Hangul, astral emoji, whitespace, and quote/bracket delimiters.
+const URL_SPAN_RE =
+  /(^|[\s「『（(【\[])((?:https?:\/\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]+)|(?:(?<![@\w.])(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|co|jp|dev|app|ai|edu|gov|me|tv|gg|xyz|news|info)(?:\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]*)?))/giu;
+
+const TRAILING_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】]+$/;
+
+function trimUrlTrailingPunct(raw: string): string {
+  let s = raw.replace(TRAILING_PUNCT_RE, "");
+  // Keep balanced parentheses inside URLs like Wikipedia `.../Foo_(bar)`, trim unmatched trailing `)`.
+  while (s.endsWith(")")) {
+    const opens = (s.match(/\(/g) ?? []).length;
+    const closes = (s.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      s = s.slice(0, -1).replace(TRAILING_PUNCT_RE, "");
+    } else {
+      break;
+    }
+  }
+  return s;
+}
 
 export interface XWeightedLengthResult {
   weightedLength: number;
@@ -46,26 +67,27 @@ function isWeightOneCodePoint(cp: number): boolean {
 /**
  * Computes X `twitter-text` v3 weighted character length:
  * - Normalizes CRLF/bare CR -> LF, Unicode NFC, and trims trailing whitespace.
- * - Counts every URL as a flat 23 weighted characters (`t.co`).
- * - Counts every emoji grapheme cluster (including ZWJ / flags) as 2 weighted characters.
+ * - Counts every explicit or bare-domain URL as a flat 23 weighted characters (`t.co`).
+ * - Counts every emoji grapheme cluster (including ZWJ / flags / keycaps) as 2 weighted characters.
  * - Counts weight 1 for Latin/general punctuation ranges and weight 2 for CJK/other code points.
  */
 export function computeXWeightedLength(rawText: string): XWeightedLengthResult {
   const normalizedText = normalizeText(rawText, { trimTrailingWhitespace: true });
   const urls: string[] = [];
 
-  // Identify URL spans and replace them with sentinel placeholders so they count as flat 23.
   let remaining = "";
   let lastIndex = 0;
-  EXPLICIT_URL_RE.lastIndex = 0;
+  URL_SPAN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = EXPLICIT_URL_RE.exec(normalizedText)) !== null) {
-    const rawMatch = match[0];
-    const cleanUrl = rawMatch.replace(TRAILING_PUNCT_RE, "");
-    const trailingLen = rawMatch.length - cleanUrl.length;
-    remaining += normalizedText.slice(lastIndex, match.index);
+  while ((match = URL_SPAN_RE.exec(normalizedText)) !== null) {
+    const prefix = match[1]!;
+    const rawUrl = match[2]!;
+    const cleanUrl = trimUrlTrailingPunct(rawUrl);
+    if (!cleanUrl) continue;
+    const urlStart = match.index + prefix.length;
+    remaining += normalizedText.slice(lastIndex, urlStart);
     urls.push(cleanUrl);
-    lastIndex = match.index + rawMatch.length - trailingLen;
+    lastIndex = urlStart + cleanUrl.length;
   }
   remaining += normalizedText.slice(lastIndex);
 
@@ -124,7 +146,7 @@ export function validateXPost(
     });
   }
 
-  if (rawDiffersFromNormalized(input.text ?? "", normalizedText)) {
+  if ((input.text ?? "") !== normalizedText) {
     issues.push({
       severity: "warning",
       code: "x.text.normalized",
@@ -151,7 +173,6 @@ export function validateXPost(
     });
   }
 
-  // Poll validation & mutual exclusivity
   if (input.poll) {
     if (hasMedia || input.quoteTweetId) {
       issues.push({
@@ -194,7 +215,6 @@ export function validateXPost(
     }
   }
 
-  // Media validation
   let altCount = 0;
   if (input.media && input.media.length > 0) {
     validateMediaList(input.media, checkFiles, issues);
@@ -306,10 +326,6 @@ function validateMediaList(
       message: "At most 1 GIF or 1 video may be attached to one post.",
     });
   }
-}
-
-function rawDiffersFromNormalized(raw: string, normalized: string): boolean {
-  return raw !== normalized;
 }
 
 const UNSUPPORTED_V2_SEARCH_OP_RE = /\b(min_faves|min_retweets|min_replies):/i;

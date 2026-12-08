@@ -5,14 +5,19 @@
 import type {
   DiagnosticLogger,
   FetchLike,
+  GenericArchiveSyncResult,
   RateLimitInfo,
   SessionStore,
-  SyncState,
   ThreadsCredentials,
 } from "../../core/index.ts";
 
 export type ThreadsMediaType = "TEXT" | "IMAGE" | "VIDEO" | "CAROUSEL";
-export type ThreadsReplyControl = "everyone" | "accounts_you_follow" | "mentioned_only" | "parent_post_author_only" | "followers_only";
+export type ThreadsReplyControl =
+  | "everyone"
+  | "accounts_you_follow"
+  | "mentioned_only"
+  | "parent_post_author_only"
+  | "followers_only";
 
 export interface ThreadsStylingRange {
   offset: number;
@@ -109,6 +114,11 @@ export interface ThreadsPostRecord {
   altText?: string;
   rootPostId?: string;
   repliedToId?: string;
+  quotedPostId?: string;
+  repostedPostId?: string;
+  linkAttachmentUrl?: string;
+  textAttachment?: Record<string, unknown>;
+  pollAttachment?: Record<string, unknown>;
   media?: ThreadsMediaRecord[];
   metrics?: ThreadsMetrics;
 }
@@ -158,18 +168,7 @@ export interface ThreadsSyncOptions extends ThreadsActivityOptions {
   hydrateMetrics?: boolean;
 }
 
-export interface ThreadsSyncResult {
-  postsDir: string;
-  stateFile: string;
-  pagesFetched: number;
-  discovered: number;
-  written: number;
-  unchanged: number;
-  skippedKnown: number;
-  mediaDownloaded: number;
-  mediaSkipped: number;
-  state: SyncState;
-}
+export type ThreadsSyncResult = GenericArchiveSyncResult;
 
 export interface ThreadsRefreshMetricsOptions {
   ids?: string[];

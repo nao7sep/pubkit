@@ -1,38 +1,38 @@
 /**
- * Meta Threads API client (`graph.threads.net/v1.0`):
- * proactive >=24h/<60d token refresh, auto_publish_text shortcut, 2-step container + status poll
- * (including Meta's literal `INVALID_ASPEC_RATIO` error), carousels (`is_made_with_ai` parent-only),
- * pre-validated serial threads with partial receipts, disjoint threads+replies+ghost_posts activity
- * & Git-friendly sync with expiring signed-URL media archival, and insights (`saves: null`).
+ * Meta Threads API client (`graph.threads.net/v1.0`) using shared Meta Graph helpers and SoC archive sync.
  */
 
-import { access, readFile } from "node:fs/promises";
-import path from "node:path";
 import {
   HttpTransport,
   PubKitError,
-  SESSION_FORMAT,
-  SYNC_STATE_FORMAT,
   SessionStore,
+  archiveMediaList,
   collectCredentialSecrets,
+  filterRecentIdsBeforeFetch,
+  isFatalSyncError,
+  isPubKitError,
+  normalizeText,
   normalizeUtcTimestamp,
-  orderOldestFirst,
+  persistRefreshedMetrics,
   readSyncState,
-  resolveMediaFilePath,
-  resolveMetadataFilePath,
-  resolvePostFilePath,
   resolveStorageLayout,
+  runArchiveSync,
+  sleep as defaultSleep,
   stripVolatileUrlQuery,
   throwIfAborted,
-  updateUtcWatermark,
-  writeCanonicalJsonIfChanged,
-  writeSyncState,
   type StorageLayout,
   type StoredSessionRecord,
-  type SyncState,
+  type SyncItemError,
   type ThreadReceipt,
   type ValidationResult,
 } from "../../core/index.ts";
+import {
+  extFromMediaUrl,
+  parseMetaInsightsMap,
+  refreshMetaLongLivedToken,
+  requestMetaGraph,
+  resolveMetaAccessToken,
+} from "../meta/graph.ts";
 import type {
   ThreadsActivityOptions,
   ThreadsClientOptions,
@@ -53,8 +53,6 @@ import type {
 import { inferThreadsMediaType, validateThreadsPost } from "./validate.ts";
 
 const DEFAULT_THREADS_BASE_URL = "https://graph.threads.net/v1.0";
-const MIN_REFRESH_AGE_MS = 24 * 60 * 60 * 1000; // Meta requires >= 24h age before th_refresh_token
-const REFRESH_BEFORE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // Proactively refresh within 7 days of 60d expiry
 
 const THREAD_FIELDS = [
   "id",
@@ -74,73 +72,14 @@ const THREAD_FIELDS = [
   "is_reply_owned_by_me",
   "root_post",
   "replied_to",
+  "quoted_post",
+  "reposted_post",
+  "link_attachment_url",
+  "text_attachment",
+  "poll_attachment",
   "topic_tag",
   "alt_text",
 ].join(",");
-
-async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return;
-  throwIfAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new PubKitError("cancelled", "Operation cancelled during wait.", { cause: signal?.reason }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function classifyThreadsError(
-  status: number,
-  data: unknown,
-  rateLimit?: ThreadsFeedResult["rateLimit"],
-): PubKitError {
-  const errObj =
-    data && typeof data === "object" && "error" in data && typeof (data as Record<string, unknown>)["error"] === "object"
-      ? ((data as Record<string, unknown>)["error"] as Record<string, unknown>)
-      : undefined;
-  const msg = typeof errObj?.["message"] === "string" ? errObj["message"] : `HTTP ${status}`;
-  const code = typeof errObj?.["code"] === "number" ? errObj["code"] : undefined;
-  const subcode = typeof errObj?.["error_subcode"] === "number" ? errObj["error_subcode"] : undefined;
-
-  if (status === 401 || code === 190) {
-    return new PubKitError("auth.failed", `Threads auth failed (${status}, code ${code ?? "?"}): ${msg}`, {
-      httpStatus: status,
-      rateLimit,
-      details: { code, subcode },
-    });
-  }
-  if (status === 403 || code === 10 || code === 200) {
-    return new PubKitError("auth.scopeMissing", `Threads permission/scope error (${status}, code ${code ?? "?"}): ${msg}`, {
-      httpStatus: status,
-      rateLimit,
-      details: { code, subcode },
-    });
-  }
-  if (status === 429 || code === 4 || code === 17 || code === 32 || code === 613) {
-    return new PubKitError("api.rateLimited", `Threads rate limit reached (${status}, code ${code ?? "?"}): ${msg}`, {
-      httpStatus: status,
-      rateLimit,
-      details: { code, subcode },
-    });
-  }
-  if (status === 404 || code === 100) {
-    return new PubKitError("api.notFound", `Threads resource or parameter invalid (${status}, code ${code ?? "?"}): ${msg}`, {
-      httpStatus: status,
-      rateLimit,
-      details: { code, subcode },
-    });
-  }
-  return new PubKitError("api.http", `Threads API error (${status}, code ${code ?? "?"}): ${msg}`, {
-    httpStatus: status,
-    rateLimit,
-    details: { code, subcode },
-  });
-}
 
 function classifyContainerStatusError(errorMessage: string): PubKitError {
   const upper = errorMessage.toUpperCase();
@@ -162,21 +101,9 @@ function classifyContainerStatusError(errorMessage: string): PubKitError {
   if (upper.includes("THREADS_API__LINK_LIMIT_EXCEEDED")) {
     return new PubKitError("validation.failed", `Threads link limit exceeded: ${errorMessage}`);
   }
-  return new PubKitError("media.processingFailed", `Threads container processing failed: ${errorMessage}`);
-}
-
-function extFromMedia(kind: "image" | "video", url?: string): string {
-  if (url) {
-    try {
-      const ext = path.extname(new URL(url).pathname).toLowerCase().replace(/^\./, "");
-      if (["jpg", "jpeg", "png", "webp", "gif", "mp4", "mov"].includes(ext)) {
-        return ext === "jpeg" ? "jpg" : ext;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return kind === "video" ? "mp4" : "jpg";
+  return new PubKitError("media.processingFailed", `Threads container processing failed: ${errorMessage}`, {
+    details: { errorMessage },
+  });
 }
 
 function normalizeThreadsMedia(raw: Record<string, unknown>): ThreadsMediaRecord[] {
@@ -218,6 +145,8 @@ function normalizeThreadsPost(raw: Record<string, unknown>, isGhostPost?: boolea
   const media = normalizeThreadsMedia(raw);
   const rootPost = raw["root_post"] as { id?: string } | undefined;
   const repliedTo = raw["replied_to"] as { id?: string } | undefined;
+  const quotedPost = raw["quoted_post"] as { id?: string } | undefined;
+  const repostedPost = raw["reposted_post"] as { id?: string } | undefined;
 
   return {
     id: String(raw["id"] ?? ""),
@@ -235,13 +164,17 @@ function normalizeThreadsPost(raw: Record<string, unknown>, isGhostPost?: boolea
     ...(typeof raw["alt_text"] === "string" ? { altText: raw["alt_text"] } : {}),
     ...(rootPost?.id ? { rootPostId: rootPost.id } : {}),
     ...(repliedTo?.id ? { repliedToId: repliedTo.id } : {}),
+    ...(quotedPost?.id ? { quotedPostId: quotedPost.id } : {}),
+    ...(repostedPost?.id ? { repostedPostId: repostedPost.id } : {}),
+    ...(typeof raw["link_attachment_url"] === "string" ? { linkAttachmentUrl: raw["link_attachment_url"] } : {}),
+    ...(raw["text_attachment"] && typeof raw["text_attachment"] === "object"
+      ? { textAttachment: raw["text_attachment"] as Record<string, unknown> }
+      : {}),
+    ...(raw["poll_attachment"] && typeof raw["poll_attachment"] === "object"
+      ? { pollAttachment: raw["poll_attachment"] as Record<string, unknown> }
+      : {}),
     ...(media.length > 0 ? { media } : {}),
   };
-}
-
-function stripDownloadUrls(media?: ThreadsMediaRecord[]): ThreadsMediaRecord[] | undefined {
-  if (!media || media.length === 0) return undefined;
-  return media.map(({ downloadUrl: _drop, ...rest }) => rest);
 }
 
 export class ThreadsClient {
@@ -261,18 +194,18 @@ export class ThreadsClient {
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
     this.cachedUserId = options.credentials.account?.userId ?? null;
+    const secrets = collectCredentialSecrets(options.credentials);
+    options.logger?.addSecrets(secrets);
     this.http = new HttpTransport({
       fetch: options.fetch,
       defaultTimeoutMs: options.timeoutMs,
       logger: options.logger,
-      secrets: collectCredentialSecrets(options.credentials),
+      secrets,
       now: this.now,
     });
     this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "threads", now: this.now });
-  }
-
-  close(): void {
-    // Pooled HTTP connections managed by Node's fetch dispatcher.
+    const acct = this.credentials.account?.userId ?? this.credentials.account?.username;
+    if (acct) this.sessionStore.setBinding({ accountId: acct });
   }
 
   validatePost(input: ThreadsPostInput): ValidationResult {
@@ -283,72 +216,69 @@ export class ThreadsClient {
     if (items.length === 0) {
       throw new PubKitError("args.invalid", "Thread requires at least one post item.");
     }
-    const results = items.map((item) => validateThreadsPost(item));
+    // Validate reply items >= 1 WITH synthetic replyToId and reject ghost posts on multi-item chains (P3).
+    const results = items.map((item, idx) => {
+      const check = validateThreadsPost(idx === 0 ? item : { ...item, replyToId: item.replyToId ?? "placeholder" });
+      if (idx === 0 && items.length > 1 && item.isGhostPost) {
+        return {
+          ...check,
+          valid: false,
+          issues: [
+            ...check.issues,
+            {
+              severity: "error" as const,
+              code: "threads.ghostPost.noReplies",
+              field: "isGhostPost",
+              message: "Ghost posts cannot be the root of a multi-post reply chain.",
+            },
+          ],
+        };
+      }
+      return check;
+    });
     return { valid: results.every((r) => r.valid), results };
   }
 
-  private needsProactiveRefresh(session: StoredSessionRecord | null): boolean {
-    if (!session?.accessToken) return true;
-    const nowMs = this.now();
-    const expMs = session.expiresAt ? Date.parse(session.expiresAt) : NaN;
-    const issuedMs = session.issuedAt ? Date.parse(session.issuedAt) : NaN;
-    if (!Number.isFinite(expMs)) return false;
-    if (nowMs >= expMs) return false; // Already expired; Meta th_refresh_token cannot refresh expired tokens
-    if (Number.isFinite(issuedMs) && nowMs - issuedMs < MIN_REFRESH_AGE_MS) {
-      return false; // Meta rejects refresh if token is < 24h old
-    }
-    return expMs - nowMs <= REFRESH_BEFORE_EXPIRY_MS;
+  private async getAccessToken(signal?: AbortSignal): Promise<string> {
+    return resolveMetaAccessToken({
+      platform: "threads",
+      platformLabel: "Threads",
+      grantType: "th_refresh_token",
+      allowRefresh: true,
+      accountId: this.cachedUserId ?? this.credentials.account?.username ?? "",
+      credentialsAuth: this.credentials.auth,
+      graphBaseUrl: this.baseUrl,
+      http: this.http,
+      sessionStore: this.sessionStore,
+      now: this.now,
+      onProactiveRefreshFailure: (err) => {
+        this.logger?.warn("threads.token.refresh_fallback", "Proactive Threads token refresh failed; continuing with unexpired token", {}, err);
+      },
+      signal,
+    });
   }
 
-  private async getAccessToken(signal?: AbortSignal): Promise<string> {
-    const existing = await this.sessionStore.load();
-    const baseSession: StoredSessionRecord = existing ?? {
-      format: SESSION_FORMAT,
-      platform: "threads",
-      accountId: this.cachedUserId ?? this.credentials.account?.username ?? "me",
-      accessToken: this.credentials.auth.accessToken,
-      issuedAt: this.credentials.auth.issuedAt ?? new Date(this.now()).toISOString(),
-      ...(this.credentials.auth.expiresAt ? { expiresAt: this.credentials.auth.expiresAt } : {}),
-    };
-
-    if (!this.needsProactiveRefresh(baseSession)) {
-      return baseSession.accessToken;
-    }
-
-    const refreshed = await this.sessionStore.ensureSession(
-      (s) => Boolean(s?.accessToken) && !this.needsProactiveRefresh(s),
+  async refreshLongLivedToken(signal?: AbortSignal): Promise<StoredSessionRecord> {
+    const accountId = this.cachedUserId ?? this.credentials.account?.username ?? "";
+    return this.sessionStore.ensureSession(
+      () => false,
       async (current) => {
-        const tokenToRefresh = current?.accessToken ?? baseSession.accessToken;
-        return this.refreshLongLivedToken(tokenToRefresh, signal);
+        const next = await refreshMetaLongLivedToken({
+          platform: "threads",
+          platformLabel: "Threads",
+          grantType: "th_refresh_token",
+          accountId,
+          graphBaseUrl: this.baseUrl,
+          currentToken: current?.accessToken ?? this.credentials.auth.accessToken,
+          http: this.http,
+          now: this.now,
+          signal,
+        });
+        this.http.addSecrets([next.accessToken]);
+        return next;
       },
       signal,
     );
-    return refreshed.accessToken;
-  }
-
-  async refreshLongLivedToken(currentToken?: string, signal?: AbortSignal): Promise<StoredSessionRecord> {
-    const token = currentToken ?? this.credentials.auth.accessToken;
-    const params = new URLSearchParams({
-      grant_type: "th_refresh_token",
-      access_token: token,
-    });
-    const res = await this.http.requestJson<{ access_token?: string; expires_in?: number }>(
-      `${this.baseUrl}/refresh_access_token?${params.toString()}`,
-      { method: "GET", signal },
-    );
-    if (res.status < 200 || res.status >= 300 || !res.data?.access_token) {
-      throw classifyThreadsError(res.status, res.data, res.rateLimit);
-    }
-    const nowMs = this.now();
-    const expiresInSec = res.data.expires_in ?? 60 * 24 * 60 * 60;
-    return {
-      format: SESSION_FORMAT,
-      platform: "threads",
-      accountId: this.cachedUserId ?? this.credentials.account?.username ?? "me",
-      accessToken: res.data.access_token,
-      issuedAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(nowMs + expiresInSec * 1000).toISOString(),
-    };
   }
 
   private async requestGraph<T>(
@@ -358,28 +288,16 @@ export class ThreadsClient {
     signal?: AbortSignal,
   ): Promise<{ data: T; rateLimit?: ThreadsFeedResult["rateLimit"] }> {
     const token = await this.getAccessToken(signal);
-    const cleanPath = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-    };
-    let url = `${this.baseUrl}${cleanPath}`;
-    let body: string | undefined;
-
-    if (params && Object.keys(params).length > 0) {
-      const sp = new URLSearchParams(params);
-      if (method === "GET" || method === "DELETE") {
-        url += (url.includes("?") ? "&" : "?") + sp.toString();
-      } else {
-        headers["Content-Type"] = "application/x-www-form-urlencoded";
-        body = sp.toString();
-      }
-    }
-
-    const res = await this.http.requestJson<T>(url, { method, headers, body, signal });
-    if (res.status < 200 || res.status >= 300) {
-      throw classifyThreadsError(res.status, res.data, res.rateLimit);
-    }
-    return { data: res.data, rateLimit: res.rateLimit };
+    return requestMetaGraph<T>({
+      platformLabel: "Threads",
+      graphBaseUrl: this.baseUrl,
+      method,
+      endpoint,
+      token,
+      queryOrBody: params,
+      http: this.http,
+      signal,
+    });
   }
 
   async getMe(signal?: AbortSignal): Promise<ThreadsProfile> {
@@ -392,6 +310,7 @@ export class ThreadsClient {
     const id = String(data["id"] ?? "");
     if (!id) throw new PubKitError("api.http", "Threads /me response missing id.");
     this.cachedUserId = id;
+    this.sessionStore.setBinding({ accountId: id });
     return {
       id,
       username: String(data["username"] ?? ""),
@@ -410,22 +329,34 @@ export class ThreadsClient {
   }
 
   private async pollContainer(creationId: string, signal?: AbortSignal): Promise<void> {
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      const { data } = await this.requestGraph<Record<string, unknown>>(
-        "GET",
-        `/${encodeURIComponent(creationId)}`,
-        { fields: "id,status,error_message" },
-        signal,
-      );
-      const status = String(data["status"] ?? "").toUpperCase();
-      if (status === "FINISHED" || status === "PUBLISHED") return;
-      if (status === "ERROR" || status === "EXPIRED") {
-        const errMsg = String(data["error_message"] ?? status);
-        throw classifyContainerStatusError(errMsg);
+    let consecutiveTransient = 0;
+    for (let attempt = 0; attempt < 150; attempt += 1) {
+      try {
+        const { data } = await this.requestGraph<Record<string, unknown>>(
+          "GET",
+          `/${encodeURIComponent(creationId)}`,
+          { fields: "id,status,error_message" },
+          signal,
+        );
+        consecutiveTransient = 0;
+        const status = String(data["status"] ?? "").toUpperCase();
+        if (status === "FINISHED" || status === "PUBLISHED") return;
+        if (status === "ERROR" || status === "EXPIRED") {
+          const errMsg = String(data["error_message"] ?? status);
+          throw classifyContainerStatusError(errMsg);
+        }
+      } catch (err) {
+        const transient =
+          isPubKitError(err) &&
+          (err.code === "api.network" || (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+        if (!transient || consecutiveTransient >= 2) throw err;
+        consecutiveTransient += 1;
       }
       await this.sleep(2_000, signal);
     }
-    throw new PubKitError("api.timeout", `Timed out waiting for Threads container ${creationId}.`);
+    throw new PubKitError("api.timeout", `Timed out waiting for Threads container ${creationId}.`, {
+      details: { creationId },
+    });
   }
 
   async post(input: ThreadsPostInput, signal?: AbortSignal): Promise<ThreadsPostRecord> {
@@ -455,7 +386,7 @@ export class ThreadsClient {
     if (input.isMadeWithAi) baseParams["is_made_with_ai"] = "true";
     if (input.textAttachment) {
       baseParams["text_attachment"] = JSON.stringify({
-        plaintext: input.textAttachment.plaintext,
+        plaintext: normalizeText(input.textAttachment.plaintext),
         ...(input.textAttachment.linkAttachmentUrl
           ? { link_attachment_url: input.textAttachment.linkAttachmentUrl }
           : {}),
@@ -472,10 +403,10 @@ export class ThreadsClient {
     }
     if (input.pollAttachment) {
       baseParams["poll_attachment"] = JSON.stringify({
-        option_a: input.pollAttachment.optionA,
-        option_b: input.pollAttachment.optionB,
-        ...(input.pollAttachment.optionC ? { option_c: input.pollAttachment.optionC } : {}),
-        ...(input.pollAttachment.optionD ? { option_d: input.pollAttachment.optionD } : {}),
+        option_a: input.pollAttachment.optionA.trim(),
+        option_b: input.pollAttachment.optionB.trim(),
+        ...(input.pollAttachment.optionC ? { option_c: input.pollAttachment.optionC.trim() } : {}),
+        ...(input.pollAttachment.optionD ? { option_d: input.pollAttachment.optionD.trim() } : {}),
       });
     }
     if (input.textEntities && input.textEntities.length > 0) {
@@ -488,8 +419,18 @@ export class ThreadsClient {
       );
     }
 
-    // Fast path: 1-step `auto_publish_text=true` for TEXT posts
-    if (mediaType === "TEXT" && (input.autoPublishText ?? true)) {
+    // Use 1-step `auto_publish_text=true` ONLY for plain TEXT posts (not polls, attachments, spoilers, or ghost posts, P21).
+    const isPlainText =
+      mediaType === "TEXT" &&
+      !input.pollAttachment &&
+      !input.textAttachment &&
+      !input.linkAttachment &&
+      !input.quotePostId &&
+      !input.replyToId &&
+      !input.textEntities?.length &&
+      !input.isGhostPost;
+
+    if (isPlainText && (input.autoPublishText ?? true)) {
       baseParams["auto_publish_text"] = "true";
       const { data } = await this.requestGraph<{ id?: string }>(
         "POST",
@@ -505,12 +446,9 @@ export class ThreadsClient {
         text,
         timestamp: new Date(this.now()).toISOString(),
         ...(input.topicTag ? { topicTag: input.topicTag.trim() } : {}),
-        ...(input.isGhostPost ? { isGhostPost: true } : {}),
-        ...(input.replyToId ? { repliedToId: input.replyToId, isReply: true } : {}),
       };
     }
 
-    // Carousel path: create children (NEVER passing is_made_with_ai on children) -> parent -> poll -> publish
     if (mediaType === "CAROUSEL") {
       const childIds: string[] = [];
       for (const child of input.carouselItems!) {
@@ -533,6 +471,7 @@ export class ThreadsClient {
         childIds.push(childData.id);
       }
       baseParams["children"] = childIds.join(",");
+      if (input.isSpoilerMedia) baseParams["is_spoiler_media"] = "true";
     } else if (mediaType === "IMAGE") {
       baseParams["image_url"] = input.imageUrl!;
       if (input.altText) baseParams["alt_text"] = input.altText;
@@ -552,13 +491,30 @@ export class ThreadsClient {
     if (!container?.id) throw new PubKitError("api.http", "Threads container creation response missing id.");
     await this.pollContainer(container.id, signal);
 
-    const { data: pub } = await this.requestGraph<{ id?: string }>(
-      "POST",
-      `/${encodeURIComponent(userId)}/threads_publish`,
-      { creation_id: container.id },
-      signal,
-    );
-    if (!pub?.id) throw new PubKitError("api.http", "Threads threads_publish response missing id.");
+    let pub: { id?: string };
+    try {
+      const res = await this.requestGraph<{ id?: string }>(
+        "POST",
+        `/${encodeURIComponent(userId)}/threads_publish`,
+        { creation_id: container.id },
+        signal,
+      );
+      pub = res.data;
+    } catch (err) {
+      if (isPubKitError(err)) {
+        throw new PubKitError(err.code, `${err.message} (creationId=${container.id})`, {
+          httpStatus: err.httpStatus,
+          rateLimit: err.rateLimit,
+          details: { ...(err.details ?? {}), creationId: container.id },
+        });
+      }
+      throw err;
+    }
+    if (!pub?.id) {
+      throw new PubKitError("api.http", `Threads threads_publish response missing id (creationId=${container.id}).`, {
+        details: { creationId: container.id },
+      });
+    }
     this.logger?.info("threads.post.created", "Published Threads container", { id: pub.id, media_type: mediaType });
     return {
       id: pub.id,
@@ -566,14 +522,11 @@ export class ThreadsClient {
       text,
       timestamp: new Date(this.now()).toISOString(),
       ...(input.topicTag ? { topicTag: input.topicTag.trim() } : {}),
+      ...(input.isGhostPost ? { isGhostPost: true } : {}),
       ...(input.replyToId ? { repliedToId: input.replyToId, isReply: true } : {}),
     };
   }
 
-  /**
-   * Publishes a multi-post Threads reply chain serially after pre-validating ALL items.
-   * Returns a structured ThreadReceipt so partial failures never hide published IDs.
-   */
   async thread(
     items: readonly ThreadsPostInput[],
     options: ThreadsThreadOptions = {},
@@ -605,7 +558,7 @@ export class ThreadsClient {
         completed.push({ index: i, result: created });
         replyToId = created.id;
       } catch (err) {
-        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err), { cause: err });
+        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
         this.logger?.error(
           "threads.thread.failed",
           `Threads chain failed at item ${i} (${completed.length} published)`,
@@ -713,7 +666,7 @@ export class ThreadsClient {
       }
 
       const nextAfter = data?.paging?.cursors?.after;
-      if (!nextAfter || !data?.paging?.next || rows.length === 0) {
+      if (!nextAfter || !data?.paging?.next || nextAfter === after) {
         after = undefined;
         hasMore = false;
         break;
@@ -725,10 +678,6 @@ export class ThreadsClient {
     return { items, nextCursor: after ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
   }
 
-  /**
-   * Disjoint own-activity audit combining `/{userId}/threads` (posts + REPOST_FACADE),
-   * `/{userId}/replies` (own replies), and optional `/{userId}/ghost_posts`.
-   */
   async getActivity(options: ThreadsActivityOptions = {}): Promise<ThreadsFeedResult> {
     const userId = await this.resolveUserId(options.signal);
     const maxPages = options.maxPages ?? 5;
@@ -737,8 +686,7 @@ export class ThreadsClient {
     if (options.since) rangeParams["since"] = options.since;
     if (options.until) rangeParams["until"] = options.until;
 
-    const merged: ThreadsPostRecord[] = [];
-    const seen = new Set<string>();
+    const byId = new Map<string, ThreadsPostRecord>();
     let totalPages = 0;
     let hasMore = false;
     let lastRateLimit: ThreadsFeedResult["rateLimit"];
@@ -748,9 +696,13 @@ export class ThreadsClient {
       hasMore = hasMore || res.hasMore;
       lastRateLimit = res.rateLimit ?? lastRateLimit;
       for (const item of res.items) {
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        merged.push(item);
+        const prev = byId.get(item.id);
+        if (!prev) {
+          byId.set(item.id, item);
+        } else if (item.isGhostPost && !prev.isGhostPost) {
+          // Preserve ghost post flag when an item overlaps /threads and /ghost_posts (M20).
+          byId.set(item.id, { ...prev, isGhostPost: true });
+        }
       }
     };
 
@@ -784,7 +736,7 @@ export class ThreadsClient {
     }
 
     return {
-      items: merged,
+      items: [...byId.values()],
       nextCursor: null,
       hasMore,
       pagesFetched: totalPages,
@@ -792,28 +744,14 @@ export class ThreadsClient {
     };
   }
 
-  /**
-   * Fetches Threads post insights; explicitly sets `saves: null` because the Threads API
-   * does not expose saves on insights endpoints.
-   */
   async getInsights(mediaId: string, signal?: AbortSignal): Promise<ThreadsMetrics> {
-    const { data } = await this.requestGraph<{
-      data?: Array<{ name?: string; values?: Array<{ value?: number }>; total_value?: { value?: number } }>;
-    }>(
+    const { data } = await this.requestGraph<Record<string, unknown>>(
       "GET",
       `/${encodeURIComponent(mediaId)}/insights`,
       { metric: "views,likes,replies,reposts,quotes,shares" },
       signal,
     );
-
-    const values = new Map<string, number>();
-    for (const entry of data?.data ?? []) {
-      const name = entry.name;
-      if (!name) continue;
-      const val = entry.total_value?.value ?? entry.values?.[0]?.value;
-      if (typeof val === "number") values.set(name, val);
-    }
-
+    const values = parseMetaInsightsMap(data);
     return {
       views: values.get("views") ?? null,
       likes: values.get("likes") ?? null,
@@ -844,154 +782,126 @@ export class ThreadsClient {
   }
 
   async sync(storageInput: StorageLayout, options: ThreadsSyncOptions = {}): Promise<ThreadsSyncResult> {
-    const layout = resolveStorageLayout(storageInput);
     const userId = await this.resolveUserId(options.signal);
-    const existingState = await readSyncState(layout.stateFile, "threads");
-    const knownIds = new Set<string>(existingState?.knownIds ?? []);
-    let watermark = {
-      newestId: existingState?.newestId ?? null,
-      newestCreatedAt: existingState?.newestCreatedAt ?? null,
-    };
-
     const fullSync = options.fullSync ?? false;
     const refreshExisting = options.refreshExisting ?? false;
 
-    const activity = await this.getActivity({
-      includeReplies: options.includeReplies ?? true,
-      includeGhostPosts: options.includeGhostPosts ?? false,
-      since: options.since,
-      until: options.until,
-      maxPages: options.maxPages ?? 5,
-      maxItems: options.maxItems ?? 250,
+    return runArchiveSync<ThreadsPostRecord>({
+      platform: "threads",
+      accountId: userId,
+      storageInput,
+      fullSync,
+      refreshExisting,
+      downloadMedia: options.downloadMedia,
+      now: this.now,
       signal: options.signal,
-    });
+      fetchItems: async () => {
+        const activity = await this.getActivity({
+          includeReplies: options.includeReplies ?? true,
+          includeGhostPosts: options.includeGhostPosts ?? false,
+          since: options.since,
+          until: options.until,
+          maxPages: options.maxPages ?? (fullSync ? 50 : 5),
+          maxItems: options.maxItems ?? (fullSync ? 2_500 : 250),
+          signal: options.signal,
+        });
+        return {
+          items: activity.items,
+          pagesFetched: activity.pagesFetched,
+          hasMore: activity.hasMore,
+          nextCursor: activity.nextCursor,
+        };
+      },
+      getId: (item) => item.id,
+      getCreatedAt: (item) => item.timestamp,
+      prepareItem: async ({ item, existingPost, existingMeta, layout, wantMedia }) => {
+        const existingMedia = (existingMeta?.["media"] ?? existingPost?.["media"]) as
+          | Record<string, unknown>[]
+          | undefined;
+        const itemErrors: SyncItemError[] = [];
 
-    const targets: ThreadsPostRecord[] = [];
-    let skippedKnown = 0;
-    for (const item of activity.items) {
-      if (!fullSync && !refreshExisting && knownIds.has(item.id)) {
-        skippedKnown += 1;
-        continue;
-      }
-      targets.push(item);
-    }
-
-    const ordered = orderOldestFirst(targets.map((t) => ({ ...t, createdAt: t.timestamp })));
-    const wantMedia = options.downloadMedia ?? Boolean(layout.mediaDir || layout.imagesDir || layout.videosDir);
-    let written = 0;
-    let unchanged = 0;
-    let mediaDownloaded = 0;
-    let mediaSkipped = 0;
-
-    const persistState = async (updateSyncAt: boolean): Promise<SyncState> => {
-      const next: SyncState = {
-        format: SYNC_STATE_FORMAT,
-        platform: "threads",
-        accountId: userId,
-        newestId: watermark.newestId,
-        newestCreatedAt: watermark.newestCreatedAt,
-        lastSyncAt: updateSyncAt ? new Date(this.now()).toISOString() : (existingState?.lastSyncAt ?? null),
-        knownIds: [...knownIds],
-      };
-      await writeSyncState(layout.stateFile, next);
-      return next;
-    };
-
-    try {
-      for (const wrapped of ordered) {
-        throwIfAborted(options.signal);
-        const { createdAt: _createdAt, ...post } = wrapped;
-        const postToSave: ThreadsPostRecord = { ...post };
-
+        let metrics: ThreadsMetrics | undefined =
+          item.metrics ?? ((existingMeta ?? existingPost)?.["metrics"] as ThreadsMetrics | undefined);
         if (options.hydrateMetrics) {
-          postToSave.metrics = await this.getInsights(postToSave.id, options.signal);
-        }
-
-        if (wantMedia && postToSave.media && postToSave.media.length > 0) {
-          const updatedMedia: ThreadsMediaRecord[] = [];
-          for (const m of postToSave.media) {
-            const destPath = resolveMediaFilePath(layout, {
-              postId: postToSave.id,
-              mediaId: m.id,
-              kind: m.kind,
-              ext: extFromMedia(m.kind, m.downloadUrl ?? m.canonicalUrl),
-              createdAt: postToSave.timestamp,
-            });
-            if (!destPath) {
-              updatedMedia.push(m);
-              continue;
-            }
-            let exists = false;
-            try {
-              await access(destPath);
-              exists = true;
-            } catch {
-              exists = false;
-            }
-            if (exists) {
-              mediaSkipped += 1;
-              updatedMedia.push({ ...m, localPath: path.relative(layout.postsDir, destPath) });
-            } else if (m.downloadUrl) {
-              const dl = await this.http.downloadBinaryAtomic(m.downloadUrl, destPath, { signal: options.signal });
-              mediaDownloaded += 1;
-              updatedMedia.push({
-                ...m,
-                localPath: path.relative(layout.postsDir, destPath),
-                sha256: dl.sha256,
-                bytes: dl.bytes,
-              });
-            } else {
-              updatedMedia.push(m);
-            }
+          try {
+            metrics = await this.getInsights(item.id, options.signal);
+          } catch (err) {
+            if (isFatalSyncError(err)) throw err;
+            const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
+            itemErrors.push({ id: item.id, stage: "metrics", code: pk.code, message: pk.message });
           }
-          postToSave.media = updatedMedia;
         }
 
-        // Strip volatile signed query URLs before writing Canonical JSON
-        postToSave.media = stripDownloadUrls(postToSave.media);
+        let media = item.media;
+        let mediaDownloaded = 0;
+        let mediaSkipped = 0;
+        let mediaUnavailable = 0;
 
-        const postPath = resolvePostFilePath(layout, { id: postToSave.id, createdAt: postToSave.timestamp });
-        const metaPath = resolveMetadataFilePath(layout, { id: postToSave.id, createdAt: postToSave.timestamp });
-
-        if (metaPath) {
-          const { metrics, media, ...corePost } = postToSave;
-          const pRes = await writeCanonicalJsonIfChanged(postPath, corePost);
-          const mRes = await writeCanonicalJsonIfChanged(metaPath, {
-            id: postToSave.id,
-            ...(metrics ? { metrics } : {}),
-            ...(media ? { media } : {}),
-          });
-          if (pRes.written || mRes.written) written += 1;
-          else unchanged += 1;
-        } else {
-          const res = await writeCanonicalJsonIfChanged(postPath, postToSave);
-          if (res.written) written += 1;
-          else unchanged += 1;
+        if (media && media.length > 0) {
+          if (wantMedia) {
+            const archived = await archiveMediaList({
+              postId: item.id,
+              createdAt: item.timestamp,
+              items: media as unknown as Record<string, unknown>[],
+              existingItems: existingMedia,
+              layout,
+              http: this.http,
+              getDescriptor: (raw) => {
+                const m = raw as unknown as ThreadsMediaRecord;
+                return {
+                  id: m.id,
+                  kind: m.kind,
+                  ext: extFromMediaUrl(m.kind, m.downloadUrl ?? m.canonicalUrl),
+                  downloadUrl: m.downloadUrl,
+                };
+              },
+              stripVolatile: (raw) => {
+                const { downloadUrl: _drop, ...rest } = raw;
+                return rest;
+              },
+              signal: options.signal,
+            });
+            media = archived.media as unknown as ThreadsMediaRecord[];
+            mediaDownloaded = archived.downloaded;
+            mediaSkipped = archived.skipped;
+            mediaUnavailable = archived.unavailable;
+            itemErrors.push(...archived.errors);
+          } else {
+            media = media.map(({ downloadUrl: _drop, ...rest }) => rest);
+          }
         }
 
-        knownIds.add(postToSave.id);
-        watermark = updateUtcWatermark(watermark, { id: postToSave.id, createdAt: postToSave.timestamp });
-      }
+        const fullPost: ThreadsPostRecord = {
+          ...item,
+          ...(metrics ? { metrics } : {}),
+          ...(media ? { media } : {}),
+        };
 
-      const finalState = await persistState(true);
-      return {
-        postsDir: layout.postsDir,
-        stateFile: layout.stateFile,
-        pagesFetched: activity.pagesFetched,
-        discovered: activity.items.length,
-        written,
-        unchanged,
-        skippedKnown,
-        mediaDownloaded,
-        mediaSkipped,
-        state: finalState,
-      };
-    } catch (err) {
-      if (written > 0 || unchanged > 0) {
-        await persistState(false).catch(() => {});
-      }
-      throw err;
-    }
+        if (layout.metadataDir) {
+          const { metrics: mStats, media: md, ...corePost } = fullPost;
+          return {
+            postObject: corePost as Record<string, unknown>,
+            metaObject: {
+              id: fullPost.id,
+              ...(mStats ? { metrics: mStats } : {}),
+              ...(md ? { media: md } : {}),
+            },
+            mediaDownloaded,
+            mediaSkipped,
+            mediaUnavailable,
+            itemErrors,
+          };
+        }
+
+        return {
+          postObject: fullPost as unknown as Record<string, unknown>,
+          mediaDownloaded,
+          mediaSkipped,
+          mediaUnavailable,
+          itemErrors,
+        };
+      },
+    });
   }
 
   async refreshMetrics(
@@ -999,8 +909,18 @@ export class ThreadsClient {
     options: ThreadsRefreshMetricsOptions = {},
   ): Promise<ThreadsRefreshMetricsResult> {
     const layout = resolveStorageLayout(storageInput);
-    const existingState = await readSyncState(layout.stateFile, "threads");
-    const ids = options.ids && options.ids.length > 0 ? options.ids : (existingState?.knownIds ?? []);
+    const userId = await this.resolveUserId(options.signal);
+    const existingState = await readSyncState(layout.stateFile, {
+      platform: "threads",
+      accountId: userId,
+    });
+    const rawIds = options.ids && options.ids.length > 0 ? options.ids : (existingState?.knownIds ?? []);
+    const ids = filterRecentIdsBeforeFetch(
+      rawIds,
+      options.recentDays,
+      this.now(),
+      existingState?.knownTimestamps,
+    );
     if (ids.length === 0) {
       return { checked: 0, updated: 0, unchanged: 0, failedIds: [] };
     }
@@ -1013,47 +933,40 @@ export class ThreadsClient {
 
     for (const id of ids) {
       throwIfAborted(options.signal);
-      // Locate post to read its timestamp for year/month routing
+      let ts: string | null = existingState?.knownTimestamps?.[id] ?? null;
+      let metrics: ThreadsMetrics;
       try {
-        const { data: postRaw } = await this.requestGraph<Record<string, unknown>>(
-          "GET",
-          `/${encodeURIComponent(id)}`,
-          { fields: "id,timestamp" },
-          options.signal,
-        );
-        const ts = normalizeUtcTimestamp(postRaw["timestamp"]);
-        if (cutoffMs !== null && ts && Date.parse(ts) < cutoffMs) continue;
-
-        const metrics = await this.getInsights(id, options.signal);
-        checked += 1;
-
-        const postPath = resolvePostFilePath(layout, { id, createdAt: ts });
-        const metaPath = resolveMetadataFilePath(layout, { id, createdAt: ts });
-
-        if (metaPath) {
-          let prevMeta: Record<string, unknown> = {};
-          try {
-            prevMeta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
-          } catch {
-            // new meta file
-          }
-          const res = await writeCanonicalJsonIfChanged(metaPath, { ...prevMeta, id, metrics });
-          if (res.written) updated += 1;
-          else unchanged += 1;
-        } else {
-          let prevPost: Record<string, unknown> = {};
-          try {
-            prevPost = JSON.parse(await readFile(postPath, "utf8")) as Record<string, unknown>;
-          } catch {
-            prevPost = { id, timestamp: ts };
-          }
-          const res = await writeCanonicalJsonIfChanged(postPath, { ...prevPost, metrics });
-          if (res.written) updated += 1;
-          else unchanged += 1;
+        if (!ts) {
+          const { data: postRaw } = await this.requestGraph<Record<string, unknown>>(
+            "GET",
+            `/${encodeURIComponent(id)}`,
+            { fields: "id,timestamp" },
+            options.signal,
+          );
+          ts = normalizeUtcTimestamp(postRaw["timestamp"]);
         }
-      } catch {
-        failedIds.push(id);
+        if (cutoffMs !== null && ts && Date.parse(ts) < cutoffMs) continue;
+        metrics = await this.getInsights(id, options.signal);
+      } catch (err) {
+        // Only treat notFound as per-item missing; propagate auth/rate-limit/cancel/disk errors (P6).
+        if (isPubKitError(err) && err.code === "api.notFound") {
+          failedIds.push(id);
+          continue;
+        }
+        throw err;
       }
+
+      checked += 1;
+      const wrote = await persistRefreshedMetrics({
+        layout,
+        id,
+        createdAt: ts,
+        metaPatch: { id, metrics },
+        inlinePatch: { metrics },
+        fallbackInlineBase: { id, timestamp: ts },
+      });
+      if (wrote) updated += 1;
+      else unchanged += 1;
     }
 
     return { checked, updated, unchanged, failedIds };
@@ -1092,18 +1005,6 @@ export class ThreadsClient {
       ...(typeof data["follower_count"] === "number" ? { followerCount: data["follower_count"] } : {}),
       ...(typeof data["is_verified"] === "boolean" ? { isVerified: data["is_verified"] } : {}),
     };
-  }
-
-  async getProfilePosts(
-    username: string,
-    options: { maxPages?: number; maxItems?: number; signal?: AbortSignal } = {},
-  ): Promise<ThreadsFeedResult> {
-    const clean = username.replace(/^@/, "").trim();
-    return this.paginateEdge(
-      "/profile_posts",
-      { username: clean },
-      { maxPages: options.maxPages ?? 3, maxItems: options.maxItems ?? 50, signal: options.signal },
-    );
   }
 
   async getReplies(

@@ -20,6 +20,11 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "apikey",
   "token",
   "secret",
+  "oh",
+  "oe",
+  "x-amz-signature",
+  "x-amz-security-token",
+  "signature",
 ]);
 
 const SENSITIVE_OBJECT_KEYS = new Set([
@@ -55,8 +60,12 @@ const EXCLUDED_USER_CONTENT_KEYS = new Set([
   "note_tweet",
 ]);
 
-const AUTH_SCHEME_RE = /\b(Bearer|OAuth|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const OAUTH_PARAM_RE = /(oauth_(?:signature|token|consumer_key)=")([^"]+)(")/gi;
+// Redact Bearer/Basic tokens (including percent-encoded X bearer tokens like %2B/%2F/%3D).
+// OAuth 1.0a headers use key="value" parameters handled by OAUTH_PARAM_RE so oauth_consumer_key is also redacted;
+// Meta rupload uses `OAuth <bare-token>` (not followed by `=` param syntax), handled separately below.
+const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=%-]{6,}/gi;
+const BARE_OAUTH_TOKEN_RE = /\b(OAuth)\s+(?!oauth_)[A-Za-z0-9._~+/=%-]{6,}/gi;
+const OAUTH_PARAM_RE = /(oauth_(?:signature|token|token_secret|consumer_key)=")([^"]+)(")/gi;
 
 export function maskUrlCredentials(rawUrl: string, secrets: readonly string[] = []): string {
   try {
@@ -83,10 +92,11 @@ export function redactString(input: string, secrets: readonly string[] = []): st
       out = out.split(secret).join(REDACTED);
     }
   }
-  out = out.replace(AUTH_SCHEME_RE, (_m, scheme: string) => `${scheme} ${REDACTED}`);
   out = out.replace(OAUTH_PARAM_RE, `$1${REDACTED}$3`);
+  out = out.replace(BEARER_OR_BASIC_RE, (_m, scheme: string) => `${scheme} ${REDACTED}`);
+  out = out.replace(BARE_OAUTH_TOKEN_RE, (_m, scheme: string) => `${scheme} ${REDACTED}`);
   out = out.replace(
-    /([?&](?:access_token|client_secret|fb_exchange_token|refresh_token|oauth_token|oauth_signature|password|api_key)=)([^&\s]+)/gi,
+    /([?&](?:access_token|client_secret|fb_exchange_token|ig_exchange_token|refresh_token|oauth_token|oauth_signature|password|api_key|oh|oe)=)([^&\s]+)/gi,
     `$1${REDACTED}`,
   );
   return out;

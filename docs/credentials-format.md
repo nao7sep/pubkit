@@ -54,8 +54,7 @@ At least one auth block (`app.bearerToken`, `oauth1`, or `oauth2`) must be prese
   "format": "pubkit/bluesky-credentials@1",
   "account": {
     "handle": "example.bsky.social",
-    "did": "did:plc:...",
-    "pdsEndpoint": "https://bsky.social"
+    "did": "did:plc:..."
   },
   "auth": {
     "appPassword": "obf:..."
@@ -65,7 +64,7 @@ At least one auth block (`app.bearerToken`, `oauth1`, or `oauth2`) must be prese
 
 - `account.handle` (required unless `account.did` is set): current Bluesky handle.
 - `account.did` (optional, recommended): permanent DID; preferred over `handle` during PDS discovery because handles can change.
-- `account.pdsEndpoint` (optional): explicit Personal Data Server base URL; auto-resolved from the DID document (`#atproto_pds`) when omitted.
+- `account.pdsEndpoint` (optional): explicit HTTPS Personal Data Server base URL for self-hosted/third-party PDS accounts only. Omit for Bluesky-hosted accounts so PubKit resolves your actual `*.host.bsky.network` shard PDS (required for video `getServiceAuth` audience matching).
 - `auth.appPassword` (required for authenticated calls): revocable Bluesky App Password (never use the account's main password).
 
 ## Threads (`pubkit/threads-credentials@1`)

@@ -4,7 +4,7 @@
 
 export type PlatformId = "x" | "bluesky" | "threads" | "instagram";
 
-export type MediaKind = "image" | "video" | "attachment";
+export type MediaKind = "image" | "video";
 
 export type StorageGrouping = "ym" | "flat";
 
@@ -68,6 +68,7 @@ export interface ThreadReceipt<T> {
 export interface StoragePathContext {
   id: string;
   createdAt: string | null;
+  scope?: string;
 }
 
 export interface MediaPathContext {
@@ -76,6 +77,7 @@ export interface MediaPathContext {
   kind: MediaKind;
   ext: string;
   createdAt: string | null;
+  scope?: string;
 }
 
 export interface StorageLayout {
@@ -85,11 +87,7 @@ export interface StorageLayout {
   mediaDir?: string;
   imagesDir?: string;
   videosDir?: string;
-  attachmentsDir?: string;
   grouping?: StorageGrouping;
-  resolvePostPath?: (ctx: StoragePathContext) => string;
-  resolveMetadataPath?: (ctx: StoragePathContext) => string;
-  resolveMediaPath?: (ctx: MediaPathContext) => string;
 }
 
 export interface ResolvedStorageLayout {
@@ -99,11 +97,7 @@ export interface ResolvedStorageLayout {
   mediaDir?: string;
   imagesDir?: string;
   videosDir?: string;
-  attachmentsDir?: string;
   grouping: StorageGrouping;
-  resolvePostPath?: (ctx: StoragePathContext) => string;
-  resolveMetadataPath?: (ctx: StoragePathContext) => string;
-  resolveMediaPath?: (ctx: MediaPathContext) => string;
 }
 
 export const SYNC_STATE_FORMAT = "pubkit/sync-state@1";
@@ -112,13 +106,24 @@ export interface SyncState {
   format: typeof SYNC_STATE_FORMAT;
   platform: PlatformId;
   accountId: string;
+  /** Optional scope discriminator (e.g. Bluesky collection NSID) so different collections never collide. */
+  scope?: string;
   newestId: string | null;
   newestCreatedAt: string | null;
   lastSyncAt: string | null;
   knownIds: string[];
+  /** Optional creation timestamps by ID for pre-fetch `--recent-days` / 30-day filtering without extra API calls. */
+  knownTimestamps?: Record<string, string>;
 }
 
-export type LogLevel = "debug" | "info" | "warn" | "error";
+export interface SyncItemError {
+  id: string;
+  stage: "media" | "metrics";
+  code: string;
+  message: string;
+}
+
+export type LogLevel = "info" | "warn" | "error";
 
 export interface DiagnosticErrorPayload {
   name: string;
@@ -138,10 +143,10 @@ export interface DiagnosticLogEntry {
 }
 
 export interface DiagnosticLogger {
+  addSecrets(secrets: readonly string[]): void;
   log(level: LogLevel, event: string, message: string, data?: Record<string, unknown>, err?: unknown): void;
-  debug(event: string, message: string, data?: Record<string, unknown>): void;
   info(event: string, message: string, data?: Record<string, unknown>): void;
   warn(event: string, message: string, data?: Record<string, unknown>, err?: unknown): void;
   error(event: string, message: string, data?: Record<string, unknown>, err?: unknown): void;
-  flush(deadlineMs?: number): Promise<void>;
+  flush(): Promise<void>;
 }

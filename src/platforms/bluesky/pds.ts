@@ -1,6 +1,6 @@
 /**
- * AT Protocol identity resolution, custom PDS discovery, AT-URI parsing, TID generation,
- * and local JWT expiry decoding. Never hardcodes `bsky.social` for third-party PDS accounts.
+ * AT Protocol identity resolution, HTTPS-enforced custom PDS discovery, AT-URI parsing,
+ * TID generation, and local JWT expiry decoding.
  */
 
 import { PubKitError, type HttpTransport } from "../../core/index.ts";
@@ -25,10 +25,34 @@ export function parseAtUri(uri: string): ParsedAtUri {
   };
 }
 
+export function assertHttpsPdsEndpoint(endpoint: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new PubKitError("args.invalid", `Invalid PDS endpoint URL: "${endpoint}"`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new PubKitError(
+      "auth.failed",
+      `Refusing to send Bluesky credentials to non-HTTPS PDS endpoint: "${endpoint}"`,
+    );
+  }
+  return endpoint.replace(/\/+$/, "");
+}
+
 export function isBlueskyHostedPds(pdsEndpoint: string): boolean {
   try {
     const host = new URL(pdsEndpoint).hostname.toLowerCase();
     return host === "bsky.social" || host.endsWith(".host.bsky.network");
+  } catch {
+    return false;
+  }
+}
+
+export function isBlueskyEntrywayHost(pdsEndpoint: string): boolean {
+  try {
+    return new URL(pdsEndpoint).hostname.toLowerCase() === "bsky.social";
   } catch {
     return false;
   }
@@ -49,8 +73,20 @@ export async function resolveHandleToDid(
   const clean = handle.replace(/^@/, "").trim();
   const url = `${publicApiUrl.replace(/\/+$/, "")}/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(clean)}`;
   const res = await http.requestJson<Record<string, unknown>>(url, { method: "GET", signal });
-  if (res.status < 200 || res.status >= 300 || typeof res.data?.["did"] !== "string") {
+  if (res.status === 400 || res.status === 404) {
     throw new PubKitError("api.notFound", `Failed to resolve Bluesky handle "${clean}" (HTTP ${res.status}).`, {
+      httpStatus: res.status,
+      rateLimit: res.rateLimit,
+    });
+  }
+  if (res.status === 429) {
+    throw new PubKitError("api.rateLimited", `Rate limited resolving Bluesky handle "${clean}" (429).`, {
+      httpStatus: 429,
+      rateLimit: res.rateLimit,
+    });
+  }
+  if (res.status < 200 || res.status >= 300 || typeof res.data?.["did"] !== "string") {
+    throw new PubKitError("api.http", `Failed to resolve Bluesky handle "${clean}" (HTTP ${res.status}).`, {
       httpStatus: res.status,
       rateLimit: res.rateLimit,
     });
@@ -63,7 +99,7 @@ export async function resolveDidDocument(
   http: HttpTransport,
   plcDirectoryUrl: string,
   signal?: AbortSignal,
-): Promise<{ pdsEndpoint: string; handle?: string }> {
+): Promise<{ pdsEndpoint: string; handle?: string; alsoKnownAs: string[] }> {
   let docUrl: string;
   if (did.startsWith("did:plc:")) {
     docUrl = `${plcDirectoryUrl.replace(/\/+$/, "")}/${encodeURIComponent(did)}`;
@@ -94,17 +130,18 @@ export async function resolveDidDocument(
     throw new PubKitError("api.notFound", `DID document for "${did}" has no #atproto_pds serviceEndpoint.`);
   }
 
-  const aka = Array.isArray(res.data["alsoKnownAs"]) ? (res.data["alsoKnownAs"] as unknown[]) : [];
-  const firstAt = aka.find((v): v is string => typeof v === "string" && v.startsWith("at://"));
+  const pdsEndpoint = assertHttpsPdsEndpoint(String(pds["serviceEndpoint"]));
+  const aka = Array.isArray(res.data["alsoKnownAs"])
+    ? (res.data["alsoKnownAs"] as unknown[]).filter((v): v is string => typeof v === "string")
+    : [];
+  const firstAt = aka.find((v) => v.startsWith("at://"));
   return {
-    pdsEndpoint: String(pds["serviceEndpoint"]).replace(/\/+$/, ""),
+    pdsEndpoint,
     handle: firstAt ? firstAt.slice("at://".length) : undefined,
+    alsoKnownAs: aka,
   };
 }
 
-/**
- * Decodes the `exp` claim (milliseconds) from a JWT payload without external dependencies.
- */
 export function decodeJwtExpMs(jwt: string): number | null {
   const parts = jwt.split(".");
   if (parts.length < 2) return null;
@@ -116,7 +153,6 @@ export function decodeJwtExpMs(jwt: string): number | null {
   }
 }
 
-// Base32-sortable alphabet defined by the AT Protocol TID specification.
 const S32_CHARS = "234567abcdefghijklmnopqrstuvwxyz";
 let lastTidTimestamp = 0;
 

@@ -1,11 +1,12 @@
 /**
- * Deterministic Canonical JSON serialization and atomic write-if-changed helpers.
+ * Deterministic Canonical JSON serialization, safe JSON reading, and durable write-flush-rename helpers.
+ * Preserves remote string bytes verbatim (no global NFC mutation on archived content).
  */
 
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fsError } from "./errors.ts";
+import { PubKitError, fsError } from "./errors.ts";
 
 export function codePointCompare(a: string, b: string): number {
   if (a < b) return -1;
@@ -14,9 +15,6 @@ export function codePointCompare(a: string, b: string): number {
 }
 
 function canonicalizeValue(value: unknown): unknown {
-  if (typeof value === "string") {
-    return value.normalize("NFC");
-  }
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -28,21 +26,34 @@ function canonicalizeValue(value: unknown): unknown {
   }
   const src = value as Record<string, unknown>;
   const sortedKeys = Object.keys(src).sort(codePointCompare);
-  const out: Record<string, unknown> = {};
+  // Null-prototype object avoids silently swallowing a literal "__proto__" key.
+  const out = Object.create(null) as Record<string, unknown>;
   for (const key of sortedKeys) {
     const v = src[key];
     if (v === undefined) continue;
-    out[key.normalize("NFC")] = canonicalizeValue(v);
+    out[key] = canonicalizeValue(v);
   }
   return out;
 }
 
 /**
- * Serializes any JSON-compatible value with recursively sorted keys (Unicode code-point order),
- * NFC-normalized keys and strings, 2-space indentation, LF line endings, and a trailing newline.
+ * Serializes any JSON-compatible value with recursively sorted keys,
+ * 2-space indentation, LF line endings, and a trailing newline.
  */
 export function canonicalJson(value: unknown): string {
   return `${JSON.stringify(canonicalizeValue(value), null, 2)}\n`;
+}
+
+/**
+ * Resolves an existing symlink target so atomic rename updates the target file instead of
+ * replacing the symlink itself; returns the original path if the file does not exist yet.
+ */
+export async function resolveSymlinkTarget(filePath: string): Promise<string> {
+  try {
+    return await realpath(filePath);
+  } catch {
+    return filePath;
+  }
 }
 
 export async function writeBytesAtomic(
@@ -50,18 +61,19 @@ export async function writeBytesAtomic(
   bytes: Uint8Array,
   mode?: number,
 ): Promise<void> {
-  const dir = path.dirname(filePath);
-  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const targetPath = await resolveSymlinkTarget(filePath);
+  const dir = path.dirname(targetPath);
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   try {
     await mkdir(dir, { recursive: true });
-    await writeFile(tmpPath, bytes, mode !== undefined ? { mode } : undefined);
+    await writeFile(tmpPath, bytes, mode !== undefined ? { mode, flush: true } : { flush: true });
     if (mode !== undefined && process.platform !== "win32") {
       await chmod(tmpPath, mode);
     }
-    await rename(tmpPath, filePath);
+    await rename(tmpPath, targetPath);
   } catch (cause) {
     await unlink(tmpPath).catch(() => {});
-    throw fsError(filePath, "writing file atomically", cause);
+    throw fsError(targetPath, "writing file atomically", cause);
   }
 }
 
@@ -96,4 +108,35 @@ export async function writeCanonicalJsonIfChanged(
 
   await writeBytesAtomic(filePath, targetBytes, mode);
   return { path: filePath, written: true, bytes: targetBytes.byteLength };
+}
+
+/**
+ * Reads a JSON object from disk, returning `null` ONLY on `ENOENT`.
+ * Corrupt JSON or I/O errors throw structured PubKitErrors rather than silently overwriting user data.
+ */
+export async function readJsonObjectOrNull(filePath: string): Promise<Record<string, unknown> | null> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw fsError(filePath, "reading JSON file", err);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new PubKitError("store.invalid", `File is not valid JSON: ${filePath}`, {
+      details: { path: filePath },
+    });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new PubKitError("store.invalid", `Expected a JSON object in ${filePath}`, {
+      details: { path: filePath },
+    });
+  }
+  return parsed as Record<string, unknown>;
 }

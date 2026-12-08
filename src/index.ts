@@ -1,4 +1,3 @@
-export * as core from "./core/index.ts";
 export * from "./core/index.ts";
 export * as x from "./platforms/x/index.ts";
 export * as bluesky from "./platforms/bluesky/index.ts";

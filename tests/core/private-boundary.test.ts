@@ -5,30 +5,27 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
 
-// Enforces one-way public repository boundary: no tracked file in pubkit may reference
-// private repositories or machine-local home paths.
+// Enforces public repository hygiene: no tracked file may embed machine-local home paths
+// or local file:// URIs. Keeps the denylist strictly generic so zero private names appear in OSS.
 const FORBIDDEN_PATTERNS: readonly RegExp[] = [
   /\/Users\/[a-zA-Z0-9._-]+\//,
-  /~\/code\/(company|personal|j-vila|tasks)\b/,
-  /\bpubkit-(x|bluesky|threads|instagram|note)-api-and-workflows\b/,
-  /\bsns-publishing-and-operations-ja\b/,
+  /\/home\/[a-zA-Z0-9._-]+\//,
+  /[A-Za-z]:\\Users\\[a-zA-Z0-9._-]+\\/,
+  /file:\/\/\//,
 ];
 
 describe("repository public boundary", () => {
-  it("contains no private repository paths or machine-local home paths", async () => {
-    let files: string[];
-    try {
-      const stdout = execFileSync("git", ["ls-files", "-co", "--exclude-standard"], {
-        cwd: REPO_ROOT,
-        encoding: "utf8",
-      });
-      files = stdout
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-    } catch {
-      files = [];
-    }
+  it("contains no machine-local home paths or file:// URIs", async () => {
+    const stdout = execFileSync("git", ["ls-files", "-co", "--exclude-standard"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    const files = stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    expect(files.length).toBeGreaterThan(0);
 
     const selfRel = path.relative(REPO_ROOT, import.meta.filename).replace(/\\/g, "/");
     const violations: string[] = [];

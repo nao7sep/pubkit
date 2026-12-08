@@ -1,40 +1,41 @@
 /**
- * Bluesky / AT Protocol client: DID/PDS discovery, lock-safe single-use JWT refresh,
- * rich-text facets, atomic post+gates via applyWrites, 3+ level self-reply threads,
+ * Bluesky / AT Protocol client: HTTPS-enforced DID/PDS discovery, lock-safe single-use JWT refresh,
+ * rich-text facets, atomic post+gates via applyWrites, 3+ level self-reply threads, streaming
  * 5-step video upload, authoritative PDS listRecords sync, lossless getBlob media archival,
  * and 25-URI batch metrics lookup.
  */
 
-import { access, readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import {
   HttpTransport,
   PubKitError,
   SESSION_FORMAT,
-  SYNC_STATE_FORMAT,
   SessionStore,
+  archiveMediaList,
   collectCredentialSecrets,
+  filterRecentIdsBeforeFetch,
+  isPubKitError,
   normalizeUtcTimestamp,
-  orderOldestFirst,
+  persistRefreshedMetrics,
   readSyncState,
-  resolveMediaFilePath,
-  resolveMetadataFilePath,
-  resolvePostFilePath,
+  redactString,
   resolveStorageLayout,
-  throwIfAborted,
-  updateUtcWatermark,
-  writeCanonicalJsonIfChanged,
-  writeSyncState,
+  runArchiveSync,
+  sleep as defaultSleep,
   type StorageLayout,
   type StoredSessionRecord,
-  type SyncState,
   type ThreadReceipt,
   type ValidationResult,
 } from "../../core/index.ts";
 import { detectBlueskyFacets } from "./facets.ts";
 import {
+  assertHttpsPdsEndpoint,
   decodeJwtExpMs,
   generateTid,
+  isBlueskyEntrywayHost,
   isBlueskyHostedPds,
   parseAtUri,
   resolveDidDocument,
@@ -64,22 +65,6 @@ const DEFAULT_PUBLIC_API = "https://public.api.bsky.app";
 const DEFAULT_VIDEO_SERVICE = "https://video.bsky.app";
 const DEFAULT_PLC_DIRECTORY = "https://plc.directory";
 
-async function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return;
-  throwIfAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new PubKitError("cancelled", "Operation cancelled during wait.", { cause: signal?.reason }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 function mimeForImagePath(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".png") return "image/png";
@@ -94,7 +79,6 @@ function extForMime(mime: string): string {
   if (clean === "image/webp") return "webp";
   if (clean === "image/gif") return "gif";
   if (clean === "video/mp4") return "mp4";
-  if (clean === "text/vtt") return "vtt";
   return "jpg";
 }
 
@@ -199,10 +183,16 @@ function normalizePostView(view: Record<string, unknown>): BlueskyPostRecord {
   return { ...base, metrics };
 }
 
-function classifyBskyError(status: number, data: unknown, rateLimit?: BlueskyFeedResult["rateLimit"]): PubKitError {
+function classifyBskyError(
+  status: number,
+  data: unknown,
+  secrets: readonly string[],
+  rateLimit?: BlueskyFeedResult["rateLimit"],
+): PubKitError {
   const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : undefined;
   const errName = typeof obj?.["error"] === "string" ? obj["error"] : "";
-  const msg = typeof obj?.["message"] === "string" ? obj["message"] : `HTTP ${status}`;
+  const rawMsg = typeof obj?.["message"] === "string" ? obj["message"] : `HTTP ${status}`;
+  const msg = redactString(rawMsg, secrets);
 
   if (status === 401 || errName === "AuthenticationRequired" || errName === "ExpiredToken" || errName === "InvalidToken") {
     return new PubKitError("auth.failed", `Bluesky auth failed (${status} ${errName}): ${msg}`, {
@@ -250,18 +240,16 @@ export class BlueskyClient {
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
+    const secrets = collectCredentialSecrets(options.credentials);
+    options.logger?.addSecrets(secrets);
     this.http = new HttpTransport({
       fetch: options.fetch,
       defaultTimeoutMs: options.timeoutMs,
       logger: options.logger,
-      secrets: collectCredentialSecrets(options.credentials),
+      secrets,
       now: this.now,
     });
     this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "bluesky", now: this.now });
-  }
-
-  close(): void {
-    // Pooled HTTP connections managed by Node's fetch dispatcher.
   }
 
   validatePost(input: BlueskyPostInput, options?: { checkFiles?: boolean }): ValidationResult {
@@ -275,7 +263,17 @@ export class BlueskyClient {
     if (items.length === 0) {
       throw new PubKitError("args.invalid", "Thread requires at least one post item.");
     }
-    const results = items.map((item) => validateBlueskyPost(item, options));
+    const placeholderRef: BlueskyStrongRef = {
+      uri: "at://did:plc:placeholder/app.bsky.feed.post/placeholder",
+      cid: "bafyplaceholder",
+    };
+    // Validate reply items >= 1 WITH synthetic reply so root-only `threadgate` fails preflight before item 0 posts (P3).
+    const results = items.map((item, idx) =>
+      validateBlueskyPost(
+        idx === 0 ? item : { ...item, reply: item.reply ?? { root: placeholderRef, parent: placeholderRef } },
+        options,
+      ),
+    );
     return { valid: results.every((r) => r.valid), results };
   }
 
@@ -284,23 +282,39 @@ export class BlueskyClient {
   }
 
   /**
-   * Resolves account DID + PDS endpoint, always preferring permanent `did` over `handle`
-   * when `did` is present so handle drift never breaks discovery.
+   * Resolves account DID + HTTPS PDS endpoint, preferring permanent `did` over `handle`.
+   * Cross-checks `alsoKnownAs` when resolving from an unpinned handle (S3) and resolves the
+   * real shard PDS even if credentials specified the `bsky.social` entryway (P18).
    */
   async resolveIdentity(signal?: AbortSignal): Promise<ResolvedIdentity> {
     if (this.resolvedIdentity) return this.resolvedIdentity;
 
     const acc = this.credentials.account;
-    const did = acc.did ?? (await resolveHandleToDid(acc.handle!, this.http, this.publicApiUrl, signal));
-    let pdsEndpoint = acc.pdsEndpoint?.replace(/\/+$/, "");
+    const pinnedDid = acc.did;
+    const did = pinnedDid ?? (await resolveHandleToDid(acc.handle!, this.http, this.publicApiUrl, signal));
+    let pdsEndpoint = acc.pdsEndpoint ? assertHttpsPdsEndpoint(acc.pdsEndpoint) : undefined;
     let handle = acc.handle ?? did;
 
-    if (!pdsEndpoint) {
+    const mustVerifyHandle = !pinnedDid && Boolean(acc.handle);
+    if (!pdsEndpoint || isBlueskyEntrywayHost(pdsEndpoint) || mustVerifyHandle) {
       const doc = await resolveDidDocument(did, this.http, this.plcDirectoryUrl, signal);
-      pdsEndpoint = doc.pdsEndpoint;
+      if (mustVerifyHandle) {
+        const expectedAka = `at://${acc.handle!.replace(/^@/, "").trim().toLowerCase()}`;
+        const matches = doc.alsoKnownAs.some((entry) => entry.toLowerCase() === expectedAka);
+        if (!matches) {
+          throw new PubKitError(
+            "auth.failed",
+            `Bluesky DID document for "${did}" does not confirm handle "${acc.handle}"; pin account.did in credentials to prevent credential phishing.`,
+          );
+        }
+      }
+      if (!pdsEndpoint || isBlueskyEntrywayHost(pdsEndpoint)) {
+        pdsEndpoint = doc.pdsEndpoint;
+      }
       if (doc.handle) handle = doc.handle;
     }
 
+    this.sessionStore.setBinding({ accountId: did, endpoint: pdsEndpoint });
     this.resolvedIdentity = { did, handle, pdsEndpoint };
     return this.resolvedIdentity;
   }
@@ -308,8 +322,8 @@ export class BlueskyClient {
   private isSessionFresh(session: StoredSessionRecord | null): boolean {
     if (!session?.accessToken) return false;
     const expMs = session.expiresAt ? Date.parse(session.expiresAt) : decodeJwtExpMs(session.accessToken);
+    if (session.expiresAt && !Number.isFinite(expMs)) return false;
     if (expMs === null || !Number.isFinite(expMs)) return true;
-    // Refresh proactively 2 minutes before ~2h accessJwt expiry.
     return expMs - this.now() > 120_000;
   }
 
@@ -317,10 +331,9 @@ export class BlueskyClient {
     const identity = await this.resolveIdentity(signal);
     const authHost = isBlueskyHostedPds(identity.pdsEndpoint) ? this.entrywayUrl : identity.pdsEndpoint;
 
-    return this.sessionStore.ensureSession(
+    const session = await this.sessionStore.ensureSession(
       (s) => this.isSessionFresh(s),
       async (current) => {
-        // 1. Try single-use refreshSession when we have a refreshToken
         if (current?.refreshToken) {
           const refHost = current.endpoint && !isBlueskyHostedPds(current.endpoint) ? current.endpoint : authHost;
           const refRes = await this.http.requestJson<Record<string, unknown>>(
@@ -328,7 +341,7 @@ export class BlueskyClient {
             {
               method: "POST",
               headers: { Authorization: `Bearer ${current.refreshToken}` },
-              signal,
+              // Do not cancel mid single-use refresh rotation.
             },
           );
           if (refRes.status >= 200 && refRes.status < 300 && typeof refRes.data?.["accessJwt"] === "string") {
@@ -336,6 +349,7 @@ export class BlueskyClient {
             const refreshJwt =
               typeof refRes.data["refreshJwt"] === "string" ? refRes.data["refreshJwt"] : current.refreshToken;
             const expMs = decodeJwtExpMs(accessJwt);
+            this.http.addSecrets([accessJwt, refreshJwt]);
             return {
               format: SESSION_FORMAT,
               platform: "bluesky",
@@ -345,13 +359,14 @@ export class BlueskyClient {
               issuedAt: new Date(this.now()).toISOString(),
               ...(expMs ? { expiresAt: new Date(expMs).toISOString() } : {}),
               endpoint: identity.pdsEndpoint,
-              extra: { handle: String(refRes.data["handle"] ?? identity.handle) },
             };
           }
-          // Fall through to createSession if refresh token expired/invalidated
+          // Only fall back to createSession on auth rejection (400/401); propagate 429/5xx without burning login quota (P11).
+          if (refRes.status === 429 || refRes.status >= 500) {
+            throw classifyBskyError(refRes.status, refRes.data, this.http.getSecrets(), refRes.rateLimit);
+          }
         }
 
-        // 2. Fallback to createSession using App Password
         const appPassword = this.credentials.auth?.appPassword;
         if (!appPassword) {
           throw new PubKitError(
@@ -373,12 +388,13 @@ export class BlueskyClient {
           },
         );
         if (createRes.status < 200 || createRes.status >= 300 || typeof createRes.data?.["accessJwt"] !== "string") {
-          throw classifyBskyError(createRes.status, createRes.data, createRes.rateLimit);
+          throw classifyBskyError(createRes.status, createRes.data, this.http.getSecrets(), createRes.rateLimit);
         }
 
         const accessJwt = createRes.data["accessJwt"];
         const refreshJwt = typeof createRes.data["refreshJwt"] === "string" ? createRes.data["refreshJwt"] : undefined;
         const expMs = decodeJwtExpMs(accessJwt);
+        this.http.addSecrets([accessJwt, ...(refreshJwt ? [refreshJwt] : [])]);
 
         return {
           format: SESSION_FORMAT,
@@ -389,37 +405,74 @@ export class BlueskyClient {
           issuedAt: new Date(this.now()).toISOString(),
           ...(expMs ? { expiresAt: new Date(expMs).toISOString() } : {}),
           endpoint: identity.pdsEndpoint,
-          extra: { handle: String(createRes.data["handle"] ?? identity.handle) },
         };
       },
       signal,
     );
+    this.http.addSecrets([session.accessToken, ...(session.refreshToken ? [session.refreshToken] : [])]);
+    return session;
   }
 
-  private async uploadBlob(bytes: Uint8Array, mimeType: string, signal?: AbortSignal): Promise<BlueskyBlobRef> {
+  private async xrpc<T>(
+    method: "GET" | "POST",
+    host: string,
+    nsid: string,
+    options: {
+      query?: URLSearchParams;
+      body?: Record<string, unknown> | Buffer | ReadableStream;
+      contentType?: string;
+      bearer?: string;
+      extraHeaders?: Record<string, string>;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ data: T; rateLimit?: BlueskyFeedResult["rateLimit"] }> {
+    const qs = options.query ? `?${options.query.toString()}` : "";
+    const url = `${host}/xrpc/${nsid}${qs}`;
+    const headers: Record<string, string> = { ...(options.extraHeaders ?? {}) };
+    if (options.bearer) headers["Authorization"] = `Bearer ${options.bearer}`;
+    let payload: RequestInit["body"];
+    if (options.body instanceof Buffer || options.body instanceof ReadableStream) {
+      payload = options.body;
+      if (options.contentType) headers["Content-Type"] = options.contentType;
+    } else if (options.body !== undefined) {
+      headers["Content-Type"] = options.contentType ?? "application/json";
+      payload = JSON.stringify(options.body);
+    }
+
+    const res = await this.http.requestJson<T>(url, {
+      method,
+      headers,
+      body: payload,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw classifyBskyError(res.status, res.data, this.http.getSecrets(), res.rateLimit);
+    }
+    return { data: res.data, rateLimit: res.rateLimit };
+  }
+
+  private async uploadBlob(bytes: Buffer, mimeType: string, signal?: AbortSignal): Promise<BlueskyBlobRef> {
     const identity = await this.resolveIdentity(signal);
     const session = await this.ensureSession(signal);
-    const res = await this.http.requestJson<{ blob?: BlueskyBlobRef }>(
-      `${identity.pdsEndpoint}/xrpc/com.atproto.repo.uploadBlob`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session.accessToken}`,
-          "Content-Type": mimeType,
-        },
-        body: Buffer.from(bytes),
-        signal,
-      },
-    );
-    if (res.status < 200 || res.status >= 300 || !res.data?.blob) {
-      throw classifyBskyError(res.status, res.data, res.rateLimit);
+    const { data } = await this.xrpc<{ blob?: BlueskyBlobRef }>("POST", identity.pdsEndpoint, "com.atproto.repo.uploadBlob", {
+      bearer: session.accessToken,
+      contentType: mimeType,
+      body: bytes,
+      signal,
+    });
+    if (!data?.blob) {
+      throw new PubKitError("api.http", "Bluesky uploadBlob response missing blob.");
     }
-    return res.data.blob;
+    return data.blob;
   }
 
   /**
-   * 5-step Bluesky video upload chain via `video.bsky.app`, honoring the exact
-   * `getServiceAuth` quirk (`aud: did:web:<USER_PDS_HOST>`, `lxm: com.atproto.repo.uploadBlob`).
+   * 5-step Bluesky video upload chain via `video.bsky.app`:
+   * - Streams video from disk (no 300 MB RAM buffer, P4)
+   * - Handles HTTP 409 `already_exists` returning existing `jobId` (P4)
+   * - Uses exact `getServiceAuth` quirk (`aud: did:web:<USER_PDS_HOST>`, `lxm: com.atproto.repo.uploadBlob`)
    */
   private async uploadVideo(filePath: string, signal?: AbortSignal): Promise<BlueskyBlobRef> {
     const identity = await this.resolveIdentity(signal);
@@ -427,60 +480,75 @@ export class BlueskyClient {
     const pdsHost = new URL(identity.pdsEndpoint).hostname;
     const exp = Math.floor(this.now() / 1000) + 30 * 60;
 
-    // Step 1: Mint service auth JWT from user's PDS
-    const authUrl = `${identity.pdsEndpoint}/xrpc/com.atproto.server.getServiceAuth?aud=${encodeURIComponent(`did:web:${pdsHost}`)}&lxm=${encodeURIComponent("com.atproto.repo.uploadBlob")}&exp=${exp}`;
-    const authRes = await this.http.requestJson<{ token?: string }>(authUrl, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${session.accessToken}` },
-      signal,
+    const authQuery = new URLSearchParams({
+      aud: `did:web:${pdsHost}`,
+      lxm: "com.atproto.repo.uploadBlob",
+      exp: String(exp),
     });
-    if (authRes.status < 200 || authRes.status >= 300 || !authRes.data?.token) {
-      throw classifyBskyError(authRes.status, authRes.data, authRes.rateLimit);
+    const { data: authData } = await this.xrpc<{ token?: string }>(
+      "GET",
+      identity.pdsEndpoint,
+      "com.atproto.server.getServiceAuth",
+      { query: authQuery, bearer: session.accessToken, signal },
+    );
+    if (!authData?.token) {
+      throw new PubKitError("auth.failed", "Bluesky getServiceAuth response missing token.");
     }
 
-    // Step 2: Upload video bytes to video.bsky.app
-    const videoBytes = await readFile(filePath);
+    const fileInfo = await stat(filePath);
+    const streamBody = Readable.toWeb(createReadStream(filePath)) as ReadableStream;
     const uploadUrl = `${this.videoServiceUrl}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(identity.did)}&name=${encodeURIComponent(path.basename(filePath))}`;
     const upRes = await this.http.requestJson<Record<string, unknown>>(uploadUrl, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${authRes.data.token}`,
+        Authorization: `Bearer ${authData.token}`,
         "Content-Type": "video/mp4",
-        "Content-Length": String(videoBytes.byteLength),
+        "Content-Length": String(fileInfo.size),
       },
-      body: videoBytes,
-      timeoutMs: 180_000,
+      body: streamBody,
+      timeoutMs: 300_000,
       signal,
     });
-    if (upRes.status < 200 || upRes.status >= 300) {
-      throw classifyBskyError(upRes.status, upRes.data, upRes.rateLimit);
-    }
 
-    const jobId = String(upRes.data?.["jobId"] ?? (upRes.data?.["jobStatus"] as Record<string, unknown> | undefined)?.["jobId"] ?? "");
+    const jobId = String(
+      upRes.data?.["jobId"] ?? (upRes.data?.["jobStatus"] as Record<string, unknown> | undefined)?.["jobId"] ?? "",
+    );
+    const isAlreadyExists = upRes.status === 409 && jobId.length > 0;
+    if (!isAlreadyExists && (upRes.status < 200 || upRes.status >= 300)) {
+      throw classifyBskyError(upRes.status, upRes.data, this.http.getSecrets(), upRes.rateLimit);
+    }
     if (!jobId) {
       throw new PubKitError("media.processingFailed", "Bluesky uploadVideo response missing jobId.");
     }
 
-    // Step 3: Poll getJobStatus until JOB_STATE_COMPLETED
-    for (let poll = 0; poll < 90; poll += 1) {
-      const stUrl = `${this.videoServiceUrl}/xrpc/app.bsky.video.getJobStatus?jobId=${encodeURIComponent(jobId)}`;
-      const stRes = await this.http.requestJson<{ jobStatus?: Record<string, unknown> }>(stUrl, {
-        method: "GET",
-        signal,
-      });
-      if (stRes.status < 200 || stRes.status >= 300) {
-        throw classifyBskyError(stRes.status, stRes.data, stRes.rateLimit);
-      }
-      const js = stRes.data?.jobStatus;
-      const state = String(js?.["state"] ?? "");
-      if (state === "JOB_STATE_COMPLETED" && js?.["blob"]) {
-        return js["blob"] as BlueskyBlobRef;
-      }
-      if (state === "JOB_STATE_FAILED") {
-        throw new PubKitError(
-          "media.processingFailed",
-          `Bluesky video transcoding failed (${jobId}): ${String(js?.["message"] ?? js?.["error"] ?? "unknown")}`,
+    // Poll getJobStatus with tolerance for isolated transient 5xx/network blips (P25)
+    let consecutivePollErrors = 0;
+    for (let poll = 0; poll < 150; poll += 1) {
+      try {
+        const { data: stData } = await this.xrpc<{ jobStatus?: Record<string, unknown> }>(
+          "GET",
+          this.videoServiceUrl,
+          "app.bsky.video.getJobStatus",
+          { query: new URLSearchParams({ jobId }), signal },
         );
+        consecutivePollErrors = 0;
+        const js = stData?.jobStatus;
+        const state = String(js?.["state"] ?? "");
+        if (state === "JOB_STATE_COMPLETED" && js?.["blob"]) {
+          return js["blob"] as BlueskyBlobRef;
+        }
+        if (state === "JOB_STATE_FAILED") {
+          throw new PubKitError(
+            "media.processingFailed",
+            `Bluesky video transcoding failed (${jobId}): ${String(js?.["message"] ?? js?.["error"] ?? "unknown")}`,
+          );
+        }
+      } catch (err) {
+        const transient =
+          isPubKitError(err) &&
+          (err.code === "api.network" || (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+        if (!transient || consecutivePollErrors >= 2) throw err;
+        consecutivePollErrors += 1;
       }
       await this.sleep(2_000, signal);
     }
@@ -510,14 +578,15 @@ export class BlueskyClient {
       const detected = await detectBlueskyFacets(text, async (h) => {
         try {
           return await this.resolveHandle(h, signal);
-        } catch {
-          return null;
+        } catch (err) {
+          // Only skip genuinely non-existent handles; propagate transient 429/5xx/timeouts (P16).
+          if (isPubKitError(err) && err.code === "api.notFound") return null;
+          throw err;
         }
       });
       if (detected.length > 0) facets = detected;
     }
 
-    // Build media embed if any
     let mediaEmbed: Record<string, unknown> | undefined;
     if (input.images && input.images.length > 0) {
       const uploadedImages: Array<Record<string, unknown>> = [];
@@ -597,10 +666,10 @@ export class BlueskyClient {
       ...(embed ? { embed } : {}),
     };
 
-    // Use atomic `applyWrites` when threadgate or postgate is specified so there is zero unprotected window.
+    const rkey = generateTid(this.now());
+    const postUri = `at://${identity.did}/app.bsky.feed.post/${rkey}`;
+
     if (input.threadgate || input.postgate) {
-      const rkey = generateTid(this.now());
-      const postUri = `at://${identity.did}/app.bsky.feed.post/${rkey}`;
       const writes: Array<Record<string, unknown>> = [
         {
           $type: "com.atproto.repo.applyWrites#create",
@@ -642,55 +711,47 @@ export class BlueskyClient {
         });
       }
 
-      const res = await this.http.requestJson<{ results?: Array<{ uri?: string; cid?: string }> }>(
-        `${identity.pdsEndpoint}/xrpc/com.atproto.repo.applyWrites`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${session.accessToken}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ repo: identity.did, writes }),
-          signal,
-        },
+      const { data } = await this.xrpc<{ results?: Array<{ uri?: string; cid?: string }> }>(
+        "POST",
+        identity.pdsEndpoint,
+        "com.atproto.repo.applyWrites",
+        { bearer: session.accessToken, body: { repo: identity.did, writes }, signal },
       );
-      if (res.status < 200 || res.status >= 300) {
-        throw classifyBskyError(res.status, res.data, res.rateLimit);
-      }
-      const first = res.data?.results?.[0];
+      const first = data?.results?.[0];
       const uri = first?.uri ?? postUri;
-      const cid = first?.cid ?? "";
+      const cid = first?.cid;
+      if (!cid) {
+        throw new PubKitError("api.http", `Bluesky applyWrites response missing CID for created post ${uri}.`, {
+          details: { uri },
+        });
+      }
       this.logger?.info("bluesky.post.created", "Created Bluesky post atomically with gates", { uri });
       return normalizeRawRepoPost(uri, cid, postRecord, identity.handle);
     }
 
-    const res = await this.http.requestJson<{ uri?: string; cid?: string }>(
-      `${identity.pdsEndpoint}/xrpc/com.atproto.repo.createRecord`,
+    // Pass client-generated TID rkey so ambiguous timeout retries are idempotent/reconcilable (P25).
+    const { data } = await this.xrpc<{ uri?: string; cid?: string }>(
+      "POST",
+      identity.pdsEndpoint,
+      "com.atproto.repo.createRecord",
       {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session.accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
+        bearer: session.accessToken,
+        body: {
           repo: identity.did,
           collection: "app.bsky.feed.post",
+          rkey,
           record: postRecord,
-        }),
+        },
         signal,
       },
     );
-    if (res.status < 200 || res.status >= 300 || !res.data?.uri || !res.data?.cid) {
-      throw classifyBskyError(res.status, res.data, res.rateLimit);
+    if (!data?.uri || !data?.cid) {
+      throw new PubKitError("api.http", `Bluesky createRecord response missing uri/cid (expected ${postUri}).`);
     }
-    this.logger?.info("bluesky.post.created", "Created Bluesky post", { uri: res.data.uri });
-    return normalizeRawRepoPost(res.data.uri, res.data.cid, postRecord, identity.handle);
+    this.logger?.info("bluesky.post.created", "Created Bluesky post", { uri: data.uri });
+    return normalizeRawRepoPost(data.uri, data.cid, postRecord, identity.handle);
   }
 
-  /**
-   * Publishes a self-reply thread serially, preserving `reply.root = post[0]` across
-   * posts 2..N while advancing `reply.parent = post[i-1]`. Pre-validates ALL items first.
-   */
   async thread(
     items: readonly BlueskyPostInput[],
     options: BlueskyThreadOptions = {},
@@ -729,7 +790,7 @@ export class BlueskyClient {
         }
         parentRef = ref;
       } catch (err) {
-        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err), { cause: err });
+        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
         this.logger?.error(
           "bluesky.thread.failed",
           `Bluesky thread failed at item ${i} (${completed.length} already published)`,
@@ -757,15 +818,13 @@ export class BlueskyClient {
   async repost(subject: BlueskyStrongRef, signal?: AbortSignal): Promise<BlueskyStrongRef> {
     const identity = await this.resolveIdentity(signal);
     const session = await this.ensureSession(signal);
-    const res = await this.http.requestJson<{ uri?: string; cid?: string }>(
-      `${identity.pdsEndpoint}/xrpc/com.atproto.repo.createRecord`,
+    const { data } = await this.xrpc<{ uri?: string; cid?: string }>(
+      "POST",
+      identity.pdsEndpoint,
+      "com.atproto.repo.createRecord",
       {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session.accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
+        bearer: session.accessToken,
+        body: {
           repo: identity.did,
           collection: "app.bsky.feed.repost",
           record: {
@@ -773,14 +832,14 @@ export class BlueskyClient {
             subject,
             createdAt: new Date(this.now()).toISOString(),
           },
-        }),
+        },
         signal,
       },
     );
-    if (res.status < 200 || res.status >= 300 || !res.data?.uri || !res.data?.cid) {
-      throw classifyBskyError(res.status, res.data, res.rateLimit);
+    if (!data?.uri || !data?.cid) {
+      throw new PubKitError("api.http", "Bluesky repost response missing uri/cid.");
     }
-    return { uri: res.data.uri, cid: res.data.cid };
+    return { uri: data.uri, cid: data.cid };
   }
 
   async delete(
@@ -795,74 +854,58 @@ export class BlueskyClient {
     let rkey = uriOrRkey.trim();
     if (rkey.startsWith("at://")) {
       const parsed = parseAtUri(rkey);
+      if (parsed.repo !== identity.did) {
+        throw new PubKitError(
+          "args.invalid",
+          `Cannot delete AT-URI belonging to "${parsed.repo}" using account "${identity.did}".`,
+        );
+      }
       targetCollection = parsed.collection;
       rkey = parsed.rkey;
     }
 
-    const res = await this.http.requestJson(
-      `${identity.pdsEndpoint}/xrpc/com.atproto.repo.deleteRecord`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session.accessToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          repo: identity.did,
-          collection: targetCollection,
-          rkey,
-        }),
-        signal,
-      },
-    );
-    if (res.status < 200 || res.status >= 300) {
-      throw classifyBskyError(res.status, res.data, res.rateLimit);
-    }
+    await this.xrpc("POST", identity.pdsEndpoint, "com.atproto.repo.deleteRecord", {
+      bearer: session.accessToken,
+      body: { repo: identity.did, collection: targetCollection, rkey },
+      signal,
+    });
     this.logger?.info("bluesky.record.deleted", "Deleted Bluesky record", { collection: targetCollection, rkey });
     return { rkey, collection: targetCollection, deleted: true };
   }
 
-  /**
-   * Batch-fetches hydrated post views and engagement metrics in chunks of 25 AT-URIs.
-   */
   async getPosts(uris: readonly string[], signal?: AbortSignal): Promise<BlueskyPostRecord[]> {
     const clean = [...new Set(uris.map((u) => u.trim()).filter((u) => u.length > 0))];
     if (clean.length === 0) {
       throw new PubKitError("args.invalid", "At least one AT-URI is required.");
     }
 
-    const hasPassword = Boolean(this.credentials.auth?.appPassword);
-    const headers: Record<string, string> = {};
     let host = this.publicApiUrl;
-    if (hasPassword) {
+    let bearer: string | undefined;
+    if (this.credentials.auth?.appPassword) {
       const identity = await this.resolveIdentity(signal);
       const session = await this.ensureSession(signal);
       host = identity.pdsEndpoint;
-      headers["Authorization"] = `Bearer ${session.accessToken}`;
+      bearer = session.accessToken;
     }
 
     const out: BlueskyPostRecord[] = [];
     for (let i = 0; i < clean.length; i += 25) {
       const chunk = clean.slice(i, i + 25);
-      const qs = chunk.map((u) => `uris=${encodeURIComponent(u)}`).join("&");
-      const res = await this.http.requestJson<{ posts?: Array<Record<string, unknown>> }>(
-        `${host}/xrpc/app.bsky.feed.getPosts?${qs}`,
-        { method: "GET", headers, signal },
+      const q = new URLSearchParams();
+      for (const u of chunk) q.append("uris", u);
+      const { data } = await this.xrpc<{ posts?: Array<Record<string, unknown>> }>(
+        "GET",
+        host,
+        "app.bsky.feed.getPosts",
+        { query: q, bearer, signal },
       );
-      if (res.status < 200 || res.status >= 300) {
-        throw classifyBskyError(res.status, res.data, res.rateLimit);
-      }
-      if (Array.isArray(res.data?.posts)) {
-        for (const view of res.data.posts) out.push(normalizePostView(view));
+      if (Array.isArray(data?.posts)) {
+        for (const view of data.posts) out.push(normalizePostView(view));
       }
     }
     return out;
   }
 
-  /**
-   * Authoritative repo listing via `com.atproto.repo.listRecords` on the user's PDS
-   * (zero 3,200 cap, zero AppView filtering).
-   */
   async listRepoRecords(
     collection = "app.bsky.feed.post",
     options: { maxPages?: number; maxItems?: number; cursor?: string; reverse?: boolean; signal?: AbortSignal } = {},
@@ -870,10 +913,10 @@ export class BlueskyClient {
     const identity = await this.resolveIdentity(options.signal);
     const maxPages = options.maxPages ?? 10;
     const maxItems = options.maxItems ?? 500;
-    const headers: Record<string, string> = {};
+    let bearer: string | undefined;
     if (this.credentials.auth?.appPassword) {
       const session = await this.ensureSession(options.signal);
-      headers["Authorization"] = `Bearer ${session.accessToken}`;
+      bearer = session.accessToken;
     }
 
     const items: BlueskyPostRecord[] = [];
@@ -885,29 +928,19 @@ export class BlueskyClient {
 
     while (pagesFetched < maxPages && items.length < maxItems) {
       const limit = Math.min(100, maxItems - items.length);
-      const params = new URLSearchParams({
-        repo: identity.did,
-        collection,
-        limit: String(limit),
-      });
-      if (cursor) params.set("cursor", cursor);
-      if (options.reverse) params.set("reverse", "true");
+      const q = new URLSearchParams({ repo: identity.did, collection, limit: String(limit) });
+      if (cursor) q.set("cursor", cursor);
+      if (options.reverse) q.set("reverse", "true");
 
-      const res = await this.http.requestJson<{
+      const { data, rateLimit } = await this.xrpc<{
         records?: Array<{ uri: string; cid: string; value: Record<string, unknown> }>;
         cursor?: string;
-      }>(`${identity.pdsEndpoint}/xrpc/com.atproto.repo.listRecords?${params.toString()}`, {
-        method: "GET",
-        headers,
-        signal: options.signal,
-      });
-      if (res.status < 200 || res.status >= 300) {
-        throw classifyBskyError(res.status, res.data, res.rateLimit);
-      }
-      pagesFetched += 1;
-      lastRateLimit = res.rateLimit;
+      }>("GET", identity.pdsEndpoint, "com.atproto.repo.listRecords", { query: q, bearer, signal: options.signal });
 
-      const recs = res.data?.records ?? [];
+      pagesFetched += 1;
+      lastRateLimit = rateLimit;
+
+      const recs = data?.records ?? [];
       for (const r of recs) {
         if (seen.has(r.uri)) continue;
         seen.add(r.uri);
@@ -915,12 +948,12 @@ export class BlueskyClient {
         if (items.length >= maxItems) break;
       }
 
-      if (!res.data?.cursor || recs.length === 0) {
+      if (!data?.cursor || recs.length === 0) {
         cursor = undefined;
         hasMore = false;
         break;
       }
-      cursor = res.data.cursor;
+      cursor = data.cursor;
       hasMore = true;
     }
 
@@ -931,14 +964,13 @@ export class BlueskyClient {
     const clean = query.trim();
     if (!clean) throw new PubKitError("args.invalid", "Bluesky search query cannot be empty.");
 
-    // Route search through authenticated session when available because public.api.bsky.app often returns 403.
-    const headers: Record<string, string> = {};
     let host = this.publicApiUrl;
+    let bearer: string | undefined;
     if (this.credentials.auth?.appPassword) {
       const identity = await this.resolveIdentity(options.signal);
       const session = await this.ensureSession(options.signal);
       host = identity.pdsEndpoint;
-      headers["Authorization"] = `Bearer ${session.accessToken}`;
+      bearer = session.accessToken;
     }
 
     const maxPages = options.maxPages ?? 3;
@@ -952,28 +984,27 @@ export class BlueskyClient {
 
     while (pagesFetched < maxPages && items.length < maxItems) {
       const limit = Math.min(100, maxItems - items.length);
-      const params = new URLSearchParams({ q: clean, limit: String(limit) });
-      if (options.sort) params.set("sort", options.sort);
-      if (options.since) params.set("since", options.since);
-      if (options.until) params.set("until", options.until);
-      if (options.author) params.set("author", options.author);
-      if (options.lang) params.set("lang", options.lang);
-      if (options.domain) params.set("domain", options.domain);
+      const q = new URLSearchParams({ q: clean, limit: String(limit) });
+      if (options.sort) q.set("sort", options.sort);
+      if (options.since) q.set("since", options.since);
+      if (options.until) q.set("until", options.until);
+      if (options.author) q.set("author", options.author);
+      if (options.lang) q.set("lang", options.lang);
+      if (options.domain) q.set("domain", options.domain);
       if (options.tags) {
-        for (const t of options.tags) params.append("tag", t.replace(/^#/, ""));
+        for (const t of options.tags) q.append("tag", t.replace(/^#/, ""));
       }
-      if (cursor) params.set("cursor", cursor);
+      if (cursor) q.set("cursor", cursor);
 
-      const res = await this.http.requestJson<{ posts?: Array<Record<string, unknown>>; cursor?: string }>(
-        `${host}/xrpc/app.bsky.feed.searchPosts?${params.toString()}`,
-        { method: "GET", headers, signal: options.signal },
+      const { data, rateLimit } = await this.xrpc<{ posts?: Array<Record<string, unknown>>; cursor?: string }>(
+        "GET",
+        host,
+        "app.bsky.feed.searchPosts",
+        { query: q, bearer, signal: options.signal },
       );
-      if (res.status < 200 || res.status >= 300) {
-        throw classifyBskyError(res.status, res.data, res.rateLimit);
-      }
       pagesFetched += 1;
-      lastRateLimit = res.rateLimit;
-      const posts = res.data?.posts ?? [];
+      lastRateLimit = rateLimit;
+      const posts = data?.posts ?? [];
       for (const p of posts) {
         const rec = normalizePostView(p);
         if (seen.has(rec.uri)) continue;
@@ -981,12 +1012,12 @@ export class BlueskyClient {
         items.push(rec);
         if (items.length >= maxItems) break;
       }
-      if (!res.data?.cursor || posts.length === 0) {
+      if (!data?.cursor || posts.length === 0) {
         cursor = undefined;
         hasMore = false;
         break;
       }
-      cursor = res.data.cursor;
+      cursor = data.cursor;
       hasMore = true;
     }
 
@@ -1000,8 +1031,8 @@ export class BlueskyClient {
     let feedUri = feedUrlOrAtUri.trim();
     const webMatch = /^https?:\/\/bsky\.app\/profile\/([^/]+)\/feed\/([^/?#]+)/i.exec(feedUri);
     if (webMatch) {
-      const actor = webMatch[1]!;
-      const rkey = webMatch[2]!;
+      const actor = decodeURIComponent(webMatch[1]!);
+      const rkey = decodeURIComponent(webMatch[2]!);
       const did = actor.startsWith("did:") ? actor : await this.resolveHandle(actor, options.signal);
       feedUri = `at://${did}/app.bsky.feed.generator/${rkey}`;
     }
@@ -1021,6 +1052,15 @@ export class BlueskyClient {
     paramValue: string,
     options: { maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal },
   ): Promise<BlueskyFeedResult> {
+    let host = this.publicApiUrl;
+    let bearer: string | undefined;
+    if (this.credentials.auth?.appPassword) {
+      const identity = await this.resolveIdentity(options.signal);
+      const session = await this.ensureSession(options.signal);
+      host = identity.pdsEndpoint;
+      bearer = session.accessToken;
+    }
+
     const maxPages = options.maxPages ?? 3;
     const maxItems = options.maxItems ?? 50;
     const items: BlueskyPostRecord[] = [];
@@ -1032,21 +1072,15 @@ export class BlueskyClient {
 
     while (pagesFetched < maxPages && items.length < maxItems) {
       const limit = Math.min(100, maxItems - items.length);
-      const params = new URLSearchParams({ [paramName]: paramValue, limit: String(limit) });
-      if (cursor) params.set("cursor", cursor);
-      const res = await this.http.requestJson<{
+      const q = new URLSearchParams({ [paramName]: paramValue, limit: String(limit) });
+      if (cursor) q.set("cursor", cursor);
+      const { data, rateLimit } = await this.xrpc<{
         feed?: Array<{ post: Record<string, unknown> }>;
         cursor?: string;
-      }>(`${this.publicApiUrl}/xrpc/${nsid}?${params.toString()}`, {
-        method: "GET",
-        signal: options.signal,
-      });
-      if (res.status < 200 || res.status >= 300) {
-        throw classifyBskyError(res.status, res.data, res.rateLimit);
-      }
+      }>("GET", host, nsid, { query: q, bearer, signal: options.signal });
       pagesFetched += 1;
-      lastRateLimit = res.rateLimit;
-      const feed = res.data?.feed ?? [];
+      lastRateLimit = rateLimit;
+      const feed = data?.feed ?? [];
       for (const entry of feed) {
         if (!entry.post) continue;
         const rec = normalizePostView(entry.post);
@@ -1055,178 +1089,141 @@ export class BlueskyClient {
         items.push(rec);
         if (items.length >= maxItems) break;
       }
-      if (!res.data?.cursor || feed.length === 0) {
+      if (!data?.cursor || feed.length === 0) {
         cursor = undefined;
         hasMore = false;
         break;
       }
-      cursor = res.data.cursor;
+      cursor = data.cursor;
       hasMore = true;
     }
 
     return { items, nextCursor: cursor ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
   }
 
-  /**
-   * Authoritative PDS sync using `listRecords`, oldest-to-newest gap-free hydration,
-   * configurable StorageLayout, and zero-HTTP-request content-addressed `cid` media dedup
-   * via `com.atproto.sync.getBlob`.
-   */
   async sync(storageInput: StorageLayout, options: BlueskySyncOptions = {}): Promise<BlueskySyncResult> {
-    const layout = resolveStorageLayout(storageInput);
     const identity = await this.resolveIdentity(options.signal);
-    const existingState = await readSyncState(layout.stateFile, "bluesky");
-    const knownIds = new Set<string>(existingState?.knownIds ?? []);
-    let watermark = {
-      newestId: existingState?.newestId ?? null,
-      newestCreatedAt: existingState?.newestCreatedAt ?? null,
-    };
-
+    const collection = options.collection ?? "app.bsky.feed.post";
+    const scope = collection === "app.bsky.feed.post" ? undefined : collection;
     const fullSync = options.fullSync ?? false;
     const refreshExisting = options.refreshExisting ?? false;
 
-    const listed = await this.listRepoRecords(options.collection ?? "app.bsky.feed.post", {
-      maxPages: options.maxPages ?? 10,
-      maxItems: options.maxItems ?? 500,
-      signal: options.signal,
-    });
-
-    const targets: BlueskyPostRecord[] = [];
-    let skippedKnown = 0;
-    for (const item of listed.items) {
-      if (!fullSync && !refreshExisting && knownIds.has(item.rkey)) {
-        skippedKnown += 1;
-        continue;
-      }
-      targets.push(item);
-    }
-
-    // Optional batch metrics hydration (25 URIs per call)
     const metricsByUri = new Map<string, BlueskyMetrics>();
-    if ((options.hydrateMetrics ?? false) && targets.length > 0) {
-      const views = await this.getPosts(
-        targets.map((t) => t.uri),
-        options.signal,
-      );
-      for (const v of views) {
-        if (v.metrics) metricsByUri.set(v.uri, v.metrics);
-      }
-    }
 
-    const ordered = orderOldestFirst(targets);
-    let written = 0;
-    let unchanged = 0;
-    let mediaDownloaded = 0;
-    let mediaSkipped = 0;
+    return runArchiveSync<BlueskyPostRecord>({
+      platform: "bluesky",
+      accountId: identity.did,
+      scope,
+      storageInput,
+      fullSync,
+      refreshExisting,
+      downloadMedia: options.downloadMedia,
+      now: this.now,
+      signal: options.signal,
+      fetchItems: async ({ existingState }) => {
+        const listed = await this.listRepoRecords(collection, {
+          maxPages: options.maxPages ?? (fullSync ? 100 : 10),
+          maxItems: options.maxItems ?? (fullSync ? 10_000 : 500),
+          signal: options.signal,
+        });
 
-    const persistState = async (updateSyncAt: boolean): Promise<SyncState> => {
-      const next: SyncState = {
-        format: SYNC_STATE_FORMAT,
-        platform: "bluesky",
-        accountId: identity.did,
-        newestId: watermark.newestId,
-        newestCreatedAt: watermark.newestCreatedAt,
-        lastSyncAt: updateSyncAt ? new Date(this.now()).toISOString() : (existingState?.lastSyncAt ?? null),
-        knownIds: [...knownIds],
-      };
-      await writeSyncState(layout.stateFile, next);
-      return next;
-    };
-
-    try {
-      for (const item of ordered) {
-        throwIfAborted(options.signal);
-        const metrics = metricsByUri.get(item.uri) ?? item.metrics;
-        const postToSave: BlueskyPostRecord = metrics ? { ...item, metrics } : { ...item };
-
-        if (
-          postToSave.media &&
-          postToSave.media.length > 0 &&
-          (options.downloadMedia ?? Boolean(layout.mediaDir || layout.imagesDir || layout.videosDir))
-        ) {
-          const updatedMedia: BlueskyMediaRecord[] = [];
-          for (const m of postToSave.media) {
-            const destPath = resolveMediaFilePath(layout, {
-              postId: postToSave.rkey,
-              mediaId: m.cid,
-              kind: m.kind,
-              ext: extForMime(m.mimeType),
-              createdAt: postToSave.createdAt,
-            });
-            if (!destPath) {
-              updatedMedia.push(m);
-              continue;
-            }
-            // Content-addressed CID: if file exists locally, skip with zero HTTP requests!
-            let exists = false;
-            try {
-              await access(destPath);
-              exists = true;
-            } catch {
-              exists = false;
-            }
-            if (exists) {
-              mediaSkipped += 1;
-              updatedMedia.push({ ...m, localPath: path.relative(layout.postsDir, destPath) });
-            } else {
-              const blobUrl = `${identity.pdsEndpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(identity.did)}&cid=${encodeURIComponent(m.cid)}`;
-              const dl = await this.http.downloadBinaryAtomic(blobUrl, destPath, { signal: options.signal });
-              mediaDownloaded += 1;
-              updatedMedia.push({
-                ...m,
-                localPath: path.relative(layout.postsDir, destPath),
-                sha256: dl.sha256,
-                bytes: dl.bytes,
-              });
+        if ((options.hydrateMetrics ?? false) && collection === "app.bsky.feed.post") {
+          const targets = listed.items.filter((t) => refreshExisting || !existingState?.knownIds.includes(t.rkey));
+          if (targets.length > 0) {
+            const views = await this.getPosts(
+              targets.map((t) => t.uri),
+              options.signal,
+            );
+            for (const v of views) {
+              if (v.metrics) metricsByUri.set(v.uri, v.metrics);
             }
           }
-          postToSave.media = updatedMedia;
         }
 
-        const postPath = resolvePostFilePath(layout, { id: postToSave.rkey, createdAt: postToSave.createdAt });
-        const metaPath = resolveMetadataFilePath(layout, { id: postToSave.rkey, createdAt: postToSave.createdAt });
+        return {
+          items: listed.items,
+          pagesFetched: listed.pagesFetched,
+          hasMore: listed.hasMore,
+          nextCursor: listed.nextCursor,
+        };
+      },
+      getId: (item) => item.rkey,
+      getCreatedAt: (item) => item.createdAt,
+      prepareItem: async ({ item, existingPost, existingMeta, layout, wantMedia }) => {
+        const existingMedia = (existingMeta?.["media"] ?? existingPost?.["media"]) as
+          | Record<string, unknown>[]
+          | undefined;
+        let media = item.media;
+        let mediaDownloaded = 0;
+        let mediaSkipped = 0;
+        let mediaUnavailable = 0;
+        let itemErrors: BlueskySyncResult["itemErrors"] = [];
 
-        if (metaPath) {
-          const { metrics: mStats, media, ...corePost } = postToSave;
-          const pRes = await writeCanonicalJsonIfChanged(postPath, corePost);
-          const mRes = await writeCanonicalJsonIfChanged(metaPath, {
-            rkey: postToSave.rkey,
-            uri: postToSave.uri,
-            cid: postToSave.cid,
-            ...(mStats ? { metrics: mStats } : {}),
-            ...(media ? { media } : {}),
+        if (wantMedia && media && media.length > 0) {
+          const archived = await archiveMediaList({
+            postId: item.rkey,
+            createdAt: item.createdAt,
+            scope,
+            items: media as unknown as Record<string, unknown>[],
+            existingItems: existingMedia,
+            layout,
+            http: this.http,
+            getDescriptor: (raw) => {
+              const m = raw as unknown as BlueskyMediaRecord;
+              return {
+                id: m.cid,
+                kind: m.kind,
+                ext: extForMime(m.mimeType),
+                downloadUrl: `${identity.pdsEndpoint}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(identity.did)}&cid=${encodeURIComponent(m.cid)}`,
+                expectedBytes: m.size > 0 ? m.size : undefined,
+              };
+            },
+            signal: options.signal,
           });
-          if (pRes.written || mRes.written) written += 1;
-          else unchanged += 1;
-        } else {
-          const res = await writeCanonicalJsonIfChanged(postPath, postToSave);
-          if (res.written) written += 1;
-          else unchanged += 1;
+          media = archived.media as unknown as BlueskyMediaRecord[];
+          mediaDownloaded = archived.downloaded;
+          mediaSkipped = archived.skipped;
+          mediaUnavailable = archived.unavailable;
+          itemErrors = archived.errors;
         }
 
-        knownIds.add(postToSave.rkey);
-        watermark = updateUtcWatermark(watermark, { id: postToSave.rkey, createdAt: postToSave.createdAt });
-      }
+        const prevMetaSource = existingMeta ?? existingPost;
+        const metrics =
+          metricsByUri.get(item.uri) ?? item.metrics ?? (prevMetaSource?.["metrics"] as BlueskyMetrics | undefined);
 
-      const finalState = await persistState(true);
-      return {
-        postsDir: layout.postsDir,
-        stateFile: layout.stateFile,
-        pagesFetched: listed.pagesFetched,
-        discovered: listed.items.length,
-        written,
-        unchanged,
-        skippedKnown,
-        mediaDownloaded,
-        mediaSkipped,
-        state: finalState,
-      };
-    } catch (err) {
-      if (written > 0 || unchanged > 0) {
-        await persistState(false).catch(() => {});
-      }
-      throw err;
-    }
+        const fullPost: BlueskyPostRecord = {
+          ...item,
+          ...(metrics ? { metrics } : {}),
+          ...(media ? { media } : {}),
+        };
+
+        if (layout.metadataDir) {
+          const { metrics: mStats, media: md, ...corePost } = fullPost;
+          return {
+            postObject: corePost as Record<string, unknown>,
+            metaObject: {
+              rkey: fullPost.rkey,
+              uri: fullPost.uri,
+              cid: fullPost.cid,
+              ...(mStats ? { metrics: mStats } : {}),
+              ...(md ? { media: md } : {}),
+            },
+            mediaDownloaded,
+            mediaSkipped,
+            mediaUnavailable,
+            itemErrors,
+          };
+        }
+
+        return {
+          postObject: fullPost as unknown as Record<string, unknown>,
+          mediaDownloaded,
+          mediaSkipped,
+          mediaUnavailable,
+          itemErrors,
+        };
+      },
+    });
   }
 
   async refreshMetrics(
@@ -1235,11 +1232,23 @@ export class BlueskyClient {
   ): Promise<BlueskyRefreshMetricsResult> {
     const layout = resolveStorageLayout(storageInput);
     const identity = await this.resolveIdentity(options.signal);
-    const existingState = await readSyncState(layout.stateFile, "bluesky");
-    const targetUris =
-      options.uris && options.uris.length > 0
-        ? options.uris
-        : (existingState?.knownIds ?? []).map((rkey) => `at://${identity.did}/app.bsky.feed.post/${rkey}`);
+    const existingState = await readSyncState(layout.stateFile, {
+      platform: "bluesky",
+      accountId: identity.did,
+    });
+
+    let targetUris: string[];
+    if (options.uris && options.uris.length > 0) {
+      targetUris = options.uris;
+    } else {
+      const rkeys = filterRecentIdsBeforeFetch(
+        existingState?.knownIds ?? [],
+        options.recentDays,
+        this.now(),
+        existingState?.knownTimestamps,
+      );
+      targetUris = rkeys.map((rkey) => `at://${identity.did}/app.bsky.feed.post/${rkey}`);
+    }
 
     if (targetUris.length === 0) {
       return { checked: 0, updated: 0, unchanged: 0, notFoundUris: [] };
@@ -1250,6 +1259,7 @@ export class BlueskyClient {
     const notFoundUris = targetUris.filter((u) => !byUri.has(u));
     const cutoffMs = options.recentDays !== undefined ? this.now() - options.recentDays * 24 * 60 * 60 * 1000 : null;
 
+    let checked = 0;
     let updated = 0;
     let unchanged = 0;
 
@@ -1258,45 +1268,26 @@ export class BlueskyClient {
         const ms = Date.parse(fresh.createdAt);
         if (Number.isFinite(ms) && ms < cutoffMs) continue;
       }
-      const postPath = resolvePostFilePath(layout, { id: fresh.rkey, createdAt: fresh.createdAt });
-      const metaPath = resolveMetadataFilePath(layout, { id: fresh.rkey, createdAt: fresh.createdAt });
+      checked += 1;
 
-      if (metaPath) {
-        let prevMeta: Record<string, unknown> = {};
-        try {
-          prevMeta = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
-        } catch {
-          // New meta file
-        }
-        const nextMeta = {
-          ...prevMeta,
+      const wrote = await persistRefreshedMetrics({
+        layout,
+        id: fresh.rkey,
+        createdAt: fresh.createdAt,
+        metaPatch: {
           rkey: fresh.rkey,
           uri: fresh.uri,
           cid: fresh.cid,
           ...(fresh.metrics ? { metrics: fresh.metrics } : {}),
-        };
-        const res = await writeCanonicalJsonIfChanged(metaPath, nextMeta);
-        if (res.written) updated += 1;
-        else unchanged += 1;
-      } else {
-        let prevPost: Record<string, unknown> = {};
-        try {
-          prevPost = JSON.parse(await readFile(postPath, "utf8")) as Record<string, unknown>;
-        } catch {
-          // Fallback to fresh
-        }
-        const merged = {
-          ...fresh,
-          ...prevPost,
-          ...(fresh.metrics ? { metrics: fresh.metrics } : {}),
-        };
-        const res = await writeCanonicalJsonIfChanged(postPath, merged);
-        if (res.written) updated += 1;
-        else unchanged += 1;
-      }
+        },
+        inlinePatch: fresh.metrics ? { metrics: fresh.metrics } : {},
+        fallbackInlineBase: fresh as unknown as Record<string, unknown>,
+      });
+      if (wrote) updated += 1;
+      else unchanged += 1;
     }
 
-    return { checked: views.length, updated, unchanged, notFoundUris };
+    return { checked, updated, unchanged, notFoundUris };
   }
 }
 

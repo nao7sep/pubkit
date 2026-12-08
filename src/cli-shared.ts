@@ -1,0 +1,223 @@
+/**
+ * Shared CLI option parsing, validation, stdin reading, JSON loading, storage flags,
+ * and thread-receipt exit-code mapping across all four platform CLIs (SoC).
+ */
+
+import { readFile } from "node:fs/promises";
+import { parseArgs, type ParseArgsConfig } from "node:util";
+import {
+  CLI_EXIT_CODES,
+  PubKitError,
+  exitCodeForError,
+  fsError,
+  type StorageGrouping,
+  type StorageLayout,
+  type ThreadReceipt,
+} from "./core/index.ts";
+
+export const SHARED_STORAGE_OPTIONS = {
+  "posts-dir": { type: "string" as const },
+  "metadata-dir": { type: "string" as const },
+  "state-file": { type: "string" as const },
+  "media-dir": { type: "string" as const },
+  "images-dir": { type: "string" as const },
+  "videos-dir": { type: "string" as const },
+  grouping: { type: "string" as const },
+};
+
+export function parseCommandArgs<T extends NonNullable<ParseArgsConfig["options"]>>(
+  args: string[],
+  options: T,
+  allowPositionals = true,
+): ReturnType<typeof parseArgs<{ options: T; strict: true; allowPositionals: boolean }>> {
+  try {
+    return parseArgs({
+      args,
+      options,
+      strict: true,
+      allowPositionals,
+    });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code ?? "";
+    if (code.startsWith("ERR_PARSE_ARGS")) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new PubKitError("args.invalid", msg);
+    }
+    throw err;
+  }
+}
+
+export function rejectExtraPositionals(
+  positionals: readonly string[],
+  maxAllowed: number,
+  command: string,
+): void {
+  if (positionals.length > maxAllowed) {
+    throw new PubKitError(
+      "args.invalid",
+      `Command "${command}" received unexpected extra positional argument(s): ${positionals.slice(maxAllowed).join(" ")}`,
+    );
+  }
+}
+
+export function rejectUnsupportedFlags(
+  values: Record<string, unknown>,
+  allowedFlags: ReadonlySet<string>,
+  command: string,
+): void {
+  for (const [key, val] of Object.entries(values)) {
+    if (val === undefined) continue;
+    if (!allowedFlags.has(key)) {
+      throw new PubKitError(
+        "args.invalid",
+        `Option "--${key}" is not supported by command "${command}".`,
+      );
+    }
+  }
+}
+
+export function intOpt(
+  val: string | undefined,
+  name: string,
+  bounds: { min?: number; max?: number } = {},
+): number | undefined {
+  if (val === undefined) return undefined;
+  const trimmed = val.trim();
+  if (!trimmed || !/^-?\d+$/.test(trimmed)) {
+    throw new PubKitError("args.invalid", `--${name} must be an integer (got "${val}").`);
+  }
+  const n = Number(trimmed);
+  const min = bounds.min ?? 0;
+  if (!Number.isSafeInteger(n) || n < min) {
+    throw new PubKitError("args.invalid", `--${name} must be an integer >= ${min} (got "${val}").`);
+  }
+  if (bounds.max !== undefined && n > bounds.max) {
+    throw new PubKitError("args.invalid", `--${name} must be <= ${bounds.max} (got "${val}").`);
+  }
+  return n;
+}
+
+export function enumOpt<const T extends readonly string[]>(
+  val: string | undefined,
+  name: string,
+  allowed: T,
+): T[number] | undefined {
+  if (val === undefined) return undefined;
+  if (!allowed.includes(val)) {
+    throw new PubKitError(
+      "args.invalid",
+      `--${name} must be one of: ${allowed.join(", ")} (got "${val}").`,
+    );
+  }
+  return val as T[number];
+}
+
+async function readStdinAbortable(signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) {
+    throw new PubKitError("cancelled", "Operation cancelled while reading stdin.");
+  }
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const cleanup = () => {
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onData = (chunk: Buffer | string) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    const onError = (err: unknown) => {
+      cleanup();
+      reject(fsError("stdin", "reading standard input", err));
+    };
+    const onAbort = () => {
+      cleanup();
+      process.stdin.pause();
+      reject(new PubKitError("cancelled", "Operation cancelled while reading stdin."));
+    };
+    process.stdin.on("data", onData);
+    process.stdin.once("end", onEnd);
+    process.stdin.once("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    process.stdin.resume();
+  });
+}
+
+export async function readTextOption(
+  textOpt: string | undefined,
+  textFileOpt: string | undefined,
+  signal?: AbortSignal,
+  names: { textFlag: string; fileFlag: string } = { textFlag: "--text", fileFlag: "--text-file" },
+): Promise<string> {
+  if (textOpt !== undefined && textFileOpt !== undefined) {
+    throw new PubKitError("args.invalid", `Specify either ${names.textFlag} or ${names.fileFlag}, not both.`);
+  }
+  if (textOpt !== undefined) return textOpt;
+  if (textFileOpt !== undefined) {
+    if (textFileOpt.trim().length === 0) {
+      throw new PubKitError("args.invalid", `${names.fileFlag} path cannot be empty.`);
+    }
+    if (textFileOpt === "-") {
+      return readStdinAbortable(signal);
+    }
+    try {
+      return await readFile(textFileOpt, "utf8");
+    } catch (cause) {
+      throw fsError(textFileOpt, `reading ${names.fileFlag}`, cause);
+    }
+  }
+  return "";
+}
+
+export async function loadJsonFile(filePath: string): Promise<unknown> {
+  if (!filePath.trim()) {
+    throw new PubKitError("args.invalid", "--file path cannot be empty.");
+  }
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (cause) {
+    throw fsError(filePath, "reading JSON input file", cause);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // Never leak raw V8 SyntaxError draft text snippets into stderr/logs.
+    throw new PubKitError("args.invalid", `Input file is not valid JSON: ${filePath}`);
+  }
+}
+
+export function parseStorage(values: Record<string, unknown>): StorageLayout {
+  const postsDir = typeof values["posts-dir"] === "string" ? values["posts-dir"].trim() : "";
+  if (!postsDir) {
+    throw new PubKitError("args.invalid", "--posts-dir is required.");
+  }
+  const grouping = enumOpt(
+    typeof values["grouping"] === "string" ? values["grouping"] : undefined,
+    "grouping",
+    ["ym", "flat"] as const,
+  );
+  return {
+    postsDir,
+    metadataDir: typeof values["metadata-dir"] === "string" ? values["metadata-dir"] : undefined,
+    stateFile: typeof values["state-file"] === "string" ? values["state-file"] : undefined,
+    mediaDir: typeof values["media-dir"] === "string" ? values["media-dir"] : undefined,
+    imagesDir: typeof values["images-dir"] === "string" ? values["images-dir"] : undefined,
+    videosDir: typeof values["videos-dir"] === "string" ? values["videos-dir"] : undefined,
+    grouping: (grouping ?? "ym") as StorageGrouping,
+  };
+}
+
+export function exitCodeForThreadReceipt<T>(receipt: ThreadReceipt<T>): number {
+  if (receipt.ok) return CLI_EXIT_CODES.SUCCESS;
+  if (receipt.partial) return CLI_EXIT_CODES.PARTIAL_FAILURE;
+  if (receipt.error?.code) {
+    return exitCodeForError(new PubKitError(receipt.error.code as never, receipt.error.message));
+  }
+  return CLI_EXIT_CODES.RUNTIME_ERROR;
+}

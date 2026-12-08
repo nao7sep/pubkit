@@ -1,19 +1,20 @@
 /**
- * X API v2 authentication: OAuth 1.0a HMAC-SHA1 signing, OAuth 2.0 PKCE session refresh
- * with single-use rotation lock, and capability-based auth selection.
+ * X API v2 authentication: OAuth 1.0a HMAC-SHA1 signing, lock-protected OAuth 2.0 PKCE
+ * single-use refresh rotation, and capability-based auth selection.
  */
 
 import { createHmac, randomBytes } from "node:crypto";
 import {
   PubKitError,
   SESSION_FORMAT,
+  redactString,
   type HttpTransport,
   type SessionStore,
   type StoredSessionRecord,
   type XCredentials,
 } from "../../core/index.ts";
 
-export type XAuthCapability = "user-any" | "oauth2-only" | "read-any";
+export type XAuthCapability = "user-any" | "oauth2-only" | "read-any" | "app-or-read-any";
 
 function pctEncode(value: string): string {
   return encodeURIComponent(value).replace(
@@ -33,7 +34,7 @@ export function buildOAuth1Header(
   method: string,
   urlStr: string,
   creds: OAuth1SigningCredentials,
-  options: { timestampSec?: number; nonce?: string; extraParams?: Record<string, string> } = {},
+  options: { timestampSec?: number; nonce?: string } = {},
 ): string {
   const url = new URL(urlStr);
   const oauth: Record<string, string> = {
@@ -48,11 +49,6 @@ export function buildOAuth1Header(
   const pairs: Array<[string, string]> = [];
   for (const [k, v] of url.searchParams.entries()) {
     pairs.push([pctEncode(k), pctEncode(v)]);
-  }
-  if (options.extraParams) {
-    for (const [k, v] of Object.entries(options.extraParams)) {
-      pairs.push([pctEncode(k), pctEncode(v)]);
-    }
   }
   for (const [k, v] of Object.entries(oauth)) {
     pairs.push([pctEncode(k), pctEncode(v)]);
@@ -91,6 +87,10 @@ export class XAuthProvider {
     this.http = options.http;
     this.sessionStore = options.sessionStore;
     this.now = options.now ?? (() => Date.now());
+    const acct = this.credentials.account?.userId ?? this.credentials.account?.username;
+    if (acct && this.sessionStore) {
+      this.sessionStore.setBinding({ accountId: acct });
+    }
   }
 
   async resolveAuthHeader(
@@ -102,6 +102,25 @@ export class XAuthProvider {
     if (capability === "oauth2-only") {
       const token = await this.getOAuth2AccessToken(signal);
       return `Bearer ${token}`;
+    }
+
+    if (capability === "app-or-read-any") {
+      if (this.credentials.app?.bearerToken) {
+        return `Bearer ${this.credentials.app.bearerToken}`;
+      }
+      if (this.credentials.oauth2?.accessToken || this.credentials.oauth2?.refreshToken) {
+        const token = await this.getOAuth2AccessToken(signal);
+        return `Bearer ${token}`;
+      }
+      if (this.credentials.oauth1) {
+        return buildOAuth1Header(method, urlStr, this.credentials.oauth1, {
+          timestampSec: Math.floor(this.now() / 1000),
+        });
+      }
+      throw new PubKitError(
+        "auth.missing",
+        "X credentials lack usable search authentication (app.bearerToken, oauth2, or oauth1).",
+      );
     }
 
     if (capability === "read-any") {
@@ -143,7 +162,7 @@ export class XAuthProvider {
     if (!session?.accessToken) return false;
     if (!session.expiresAt) return true;
     const expMs = Date.parse(session.expiresAt);
-    if (!Number.isFinite(expMs)) return true;
+    if (!Number.isFinite(expMs)) return false;
     // Refresh proactively 2 minutes before expiry.
     return expMs - this.now() > 120_000;
   }
@@ -157,45 +176,62 @@ export class XAuthProvider {
       );
     }
 
+    const accountId = this.credentials.account?.userId ?? this.credentials.account?.username ?? "";
     const seedFromCreds = (): StoredSessionRecord | null =>
       o2.accessToken
         ? {
             format: SESSION_FORMAT,
             platform: "x",
-            accountId: this.credentials.account?.userId ?? this.credentials.account?.username ?? "x",
+            accountId,
             accessToken: o2.accessToken,
             refreshToken: o2.refreshToken,
             expiresAt: o2.expiresAt,
           }
         : null;
 
-    if (!this.sessionStore) {
+    if (!this.sessionStore || !this.sessionStore.hasFile()) {
       const seeded = seedFromCreds();
       if (seeded && this.isSessionFresh(seeded)) {
         return seeded.accessToken;
       }
-      const refreshed = await this.refreshOAuth2Token(o2.refreshToken, signal);
-      return refreshed.accessToken;
+      // Refuse to burn a single-use refresh token without a durable --session-file (S1).
+      throw new PubKitError(
+        "auth.missing",
+        "X OAuth 2.0 access token needs refresh, which consumes a single-use refresh token; pass --session-file <path> (or a file-backed SessionStore) so the rotated refresh token is persisted safely.",
+      );
     }
 
     const session = await this.sessionStore.ensureSession(
-      (s) => this.isSessionFresh(s),
-      async (current) => {
-        const candidate = current ?? seedFromCreds();
-        if (candidate && this.isSessionFresh(candidate)) {
-          return candidate;
+      (s) => {
+        const credSeed = seedFromCreds();
+        // If credentials have a fresher unexpired access token than the stored session, use it.
+        if (credSeed && this.isSessionFresh(credSeed) && (!s || !this.isSessionFresh(s))) {
+          return false;
         }
-        const refreshTok = candidate?.refreshToken ?? o2.refreshToken;
-        return this.refreshOAuth2Token(refreshTok, signal);
+        return this.isSessionFresh(s);
+      },
+      async (current) => {
+        const credSeed = seedFromCreds();
+        if (credSeed && this.isSessionFresh(credSeed) && (!current || !this.isSessionFresh(current))) {
+          this.http.addSecrets([credSeed.accessToken, ...(credSeed.refreshToken ? [credSeed.refreshToken] : [])]);
+          return credSeed;
+        }
+        const refreshTok = current?.refreshToken ?? o2.refreshToken;
+        return this.refreshOAuth2Token(refreshTok, accountId);
       },
       signal,
     );
+    this.http.addSecrets([session.accessToken, ...(session.refreshToken ? [session.refreshToken] : [])]);
     return session.accessToken;
   }
 
+  /**
+   * Executes the non-repeatable single-use OAuth 2.0 token rotation WITHOUT forwarding caller
+   * AbortSignal so Ctrl-C mid-flight cannot discard the newly rotated refresh token (S1).
+   */
   private async refreshOAuth2Token(
     refreshToken: string | undefined,
-    signal?: AbortSignal,
+    accountId: string,
   ): Promise<StoredSessionRecord> {
     const o2 = this.credentials.oauth2;
     if (!refreshToken || !o2?.clientId) {
@@ -222,11 +258,25 @@ export class XAuthProvider {
       method: "POST",
       headers,
       body: body.toString(),
-      signal,
     });
 
     if (res.status < 200 || res.status >= 300) {
-      throw new PubKitError("auth.failed", `X OAuth 2.0 token refresh failed (HTTP ${res.status}).`, {
+      const rawDesc =
+        typeof res.data?.["error_description"] === "string" ? `: ${res.data["error_description"]}` : "";
+      const safeDesc = redactString(rawDesc, this.http.getSecrets());
+      if (res.status === 429) {
+        throw new PubKitError("api.rateLimited", `X OAuth 2.0 token refresh rate-limited (429)${safeDesc}`, {
+          httpStatus: 429,
+          rateLimit: res.rateLimit,
+        });
+      }
+      if (res.status >= 500) {
+        throw new PubKitError("api.http", `X OAuth 2.0 token refresh server error (HTTP ${res.status})${safeDesc}`, {
+          httpStatus: res.status,
+          rateLimit: res.rateLimit,
+        });
+      }
+      throw new PubKitError("auth.failed", `X OAuth 2.0 token refresh failed (HTTP ${res.status})${safeDesc}`, {
         httpStatus: res.status,
         rateLimit: res.rateLimit,
       });
@@ -239,10 +289,12 @@ export class XAuthProvider {
       throw new PubKitError("auth.failed", "X OAuth 2.0 refresh response did not contain access_token.");
     }
 
+    this.http.addSecrets([accessToken, nextRefresh]);
+
     return {
       format: SESSION_FORMAT,
       platform: "x",
-      accountId: this.credentials.account?.userId ?? this.credentials.account?.username ?? "x",
+      accountId,
       accessToken,
       refreshToken: nextRefresh,
       issuedAt: new Date(this.now()).toISOString(),

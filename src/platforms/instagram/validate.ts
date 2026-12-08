@@ -36,8 +36,9 @@ export const IG_MAX_STORY_CAROUSEL_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
 export const IG_MAX_STORY_CAROUSEL_VIDEO_DURATION_SEC = 60;
 export const IG_MIN_VIDEO_DURATION_SEC = 3;
 
-const HASHTAG_RE = /(?:^|[\s\u3000])#([^\s\u3000#]+)/gu;
-const MENTION_RE = /(?:^|[^\w.])@([a-zA-Z0-9._]{1,30})/gu;
+const VALID_KINDS = new Set(["photo", "carousel", "reel", "trial-reel", "story"]);
+const HASHTAG_RE = /#([^\s\u3000#]+)/gu;
+const MENTION_RE = /(?<![A-Za-z0-9._])@([a-zA-Z0-9._]{1,30})/gu;
 
 function isValidHttpsUrl(url: string): boolean {
   try {
@@ -60,6 +61,7 @@ function validateImageMetrics(
   dim: InstagramMediaDimensions | undefined,
   fieldPrefix: string,
   issues: ValidationIssue[],
+  checkAspectRatio = true,
 ): number | null {
   if (!dim) return null;
   if (dim.bytes !== undefined && dim.bytes > IG_MAX_IMAGE_BYTES) {
@@ -70,7 +72,7 @@ function validateImageMetrics(
       message: `Image (${dim.bytes} bytes) exceeds Instagram 8 MB limit.`,
     });
   }
-  if (dim.colorSpace && dim.colorSpace.toLowerCase() !== "srgb") {
+  if (dim.colorSpace && !dim.colorSpace.toLowerCase().includes("srgb")) {
     issues.push({
       severity: "error",
       code: "instagram.image.colorSpace",
@@ -78,7 +80,7 @@ function validateImageMetrics(
       message: `Instagram requires sRGB JPEG images (got "${dim.colorSpace}").`,
     });
   }
-  if (dim.width > 0 && dim.height > 0) {
+  if (checkAspectRatio && dim.width > 0 && dim.height > 0) {
     const ratio = dim.width / dim.height;
     if (ratio < IG_MIN_ASPECT_RATIO || ratio > IG_MAX_ASPECT_RATIO) {
       issues.push({
@@ -123,6 +125,14 @@ function validateVideoConstraints(
       message: "Video post requires either a public https:// videoUrl or a local videoPath (facebook-login only).",
     });
     return;
+  }
+  if (opts.videoUrl && opts.videoPath) {
+    issues.push({
+      severity: "error",
+      code: "instagram.video.conflictingSources",
+      field: opts.fieldPrefix,
+      message: "Specify either videoUrl or videoPath, not both.",
+    });
   }
   if (opts.videoUrl && !isValidHttpsUrl(opts.videoUrl)) {
     issues.push({
@@ -203,6 +213,15 @@ export function validateInstagramPost(
   const hashtags = [...normalizedCaption.matchAll(HASHTAG_RE)].map((m) => m[1]!);
   const mentions = [...normalizedCaption.matchAll(MENTION_RE)].map((m) => m[1]!);
 
+  if (!VALID_KINDS.has(input.kind)) {
+    issues.push({
+      severity: "error",
+      code: "instagram.kind.invalid",
+      field: "kind",
+      message: `Invalid Instagram post kind "${String(input.kind)}" (expected photo, carousel, reel, trial-reel, or story).`,
+    });
+  }
+
   if (normalizedCaption !== (input.caption ?? "")) {
     issues.push({
       severity: "warning",
@@ -246,6 +265,33 @@ export function validateInstagramPost(
     });
   }
 
+  if (input.firstComment !== undefined) {
+    if (input.kind === "story") {
+      issues.push({
+        severity: "error",
+        code: "instagram.firstComment.notSupportedOnStory",
+        field: "firstComment",
+        message: "firstComment is not supported on Stories.",
+      });
+    } else if (input.firstComment.trim().length === 0) {
+      issues.push({
+        severity: "error",
+        code: "instagram.firstComment.empty",
+        field: "firstComment",
+        message: "firstComment cannot be empty when specified.",
+      });
+    }
+  }
+
+  if (input.trialGraduationStrategy !== undefined && input.kind !== "trial-reel") {
+    issues.push({
+      severity: "error",
+      code: "instagram.trialReel.kindMismatch",
+      field: "trialGraduationStrategy",
+      message: 'trialGraduationStrategy is only valid with kind "trial-reel".',
+    });
+  }
+
   if (input.altText !== undefined) {
     if (input.kind !== "photo") {
       issues.push({
@@ -265,6 +311,14 @@ export function validateInstagramPost(
   }
 
   if (input.kind === "photo") {
+    if (input.videoUrl || input.videoPath || (input.carouselItems?.length ?? 0) > 0) {
+      issues.push({
+        severity: "error",
+        code: "instagram.media.conflictingInputs",
+        field: "kind",
+        message: 'Photo post cannot specify videoUrl, videoPath, or carouselItems.',
+      });
+    }
     if (!input.imageUrl || !isValidHttpsUrl(input.imageUrl)) {
       issues.push({
         severity: "error",
@@ -282,6 +336,14 @@ export function validateInstagramPost(
     }
     validateImageMetrics(input.dimensions, "dimensions", issues);
   } else if (input.kind === "reel" || input.kind === "trial-reel") {
+    if (input.imageUrl || (input.carouselItems?.length ?? 0) > 0) {
+      issues.push({
+        severity: "error",
+        code: "instagram.media.conflictingInputs",
+        field: "kind",
+        message: `${input.kind} post cannot specify imageUrl or carouselItems (use coverUrl for a Reel cover).`,
+      });
+    }
     validateVideoConstraints(
       {
         videoUrl: input.videoUrl,
@@ -308,6 +370,14 @@ export function validateInstagramPost(
       }
     }
   } else if (input.kind === "story") {
+    if (normalizedCaption.trim().length > 0) {
+      issues.push({
+        severity: "warning",
+        code: "instagram.story.captionIgnored",
+        field: "caption",
+        message: "Instagram Stories API ignores captions.",
+      });
+    }
     const hasImage = Boolean(input.imageUrl);
     const hasVideo = Boolean(input.videoUrl || input.videoPath);
     if (hasImage === hasVideo) {
@@ -333,6 +403,7 @@ export function validateInstagramPost(
           message: "Instagram Story image API accepts JPEG images only.",
         });
       }
+      validateImageMetrics(input.dimensions, "dimensions", issues, false);
     } else {
       validateVideoConstraints(
         {
@@ -348,6 +419,14 @@ export function validateInstagramPost(
       );
     }
   } else if (input.kind === "carousel") {
+    if (input.userTags && input.userTags.length > 0) {
+      issues.push({
+        severity: "error",
+        code: "instagram.carousel.userTagsUnsupported",
+        field: "userTags",
+        message: "Top-level userTags are not supported on carousel parent containers.",
+      });
+    }
     const items = input.carouselItems ?? [];
     if (items.length < IG_MIN_CAROUSEL_ITEMS || items.length > IG_MAX_CAROUSEL_ITEMS) {
       issues.push({

@@ -1,12 +1,11 @@
 /**
- * Caller-configurable StorageLayout, deterministic UTC path resolution, sync-state persistence,
- * and shared oldest-to-newest gap-free / pin-safe watermark helpers.
+ * Caller-configurable StorageLayout, deterministic UTC path resolution, account/scope-bound sync-state
+ * persistence, and shared oldest-to-newest gap-free / pin-safe watermark helpers.
  */
 
-import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { codePointCompare, writeCanonicalJsonIfChanged } from "./canonical.ts";
-import { PubKitError, fsError } from "./errors.ts";
+import { codePointCompare, readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
+import { PubKitError } from "./errors.ts";
 import { normalizeUtcTimestamp } from "./text.ts";
 import {
   SYNC_STATE_FORMAT,
@@ -18,16 +17,24 @@ import {
   type SyncState,
 } from "./types.ts";
 
-const UNSAFE_SEGMENT_RE = /[/\\:\0]|\.\./;
+// Disallow directory separators, NUL, control characters, and traversal segments (`..` or `.`).
+const UNSAFE_CHAR_RE = /[/\\\0-\x1f]/;
 
 export function assertSafeSegment(name: string, value: string): string {
   const trimmed = value.trim();
-  if (!trimmed || UNSAFE_SEGMENT_RE.test(trimmed)) {
+  if (!trimmed || trimmed === "." || trimmed === ".." || UNSAFE_CHAR_RE.test(trimmed) || trimmed.includes("..")) {
     throw new PubKitError("args.invalid", `Unsafe path segment for ${name}: "${value}"`, {
       details: { field: name },
     });
   }
   return trimmed;
+}
+
+/**
+ * Converts a relative filesystem path to POSIX `/` separators so Canonical JSON is identical across OSes.
+ */
+export function toPosixRelativePath(fromDir: string, toPath: string): string {
+  return path.relative(fromDir, toPath).split(path.sep).join("/");
 }
 
 export function resolveStorageLayout(layout: StorageLayout): ResolvedStorageLayout {
@@ -40,7 +47,6 @@ export function resolveStorageLayout(layout: StorageLayout): ResolvedStorageLayo
   const mediaDir = layout.mediaDir?.trim() || undefined;
   const imagesDir = layout.imagesDir?.trim() || mediaDir;
   const videosDir = layout.videosDir?.trim() || mediaDir;
-  const attachmentsDir = layout.attachmentsDir?.trim() || mediaDir;
   const grouping = layout.grouping ?? "ym";
 
   return {
@@ -50,101 +56,84 @@ export function resolveStorageLayout(layout: StorageLayout): ResolvedStorageLayo
     mediaDir,
     imagesDir,
     videosDir,
-    attachmentsDir,
     grouping,
-    resolvePostPath: layout.resolvePostPath,
-    resolveMetadataPath: layout.resolveMetadataPath,
-    resolveMediaPath: layout.resolveMediaPath,
   };
+}
+
+export function hasConfiguredMediaDir(layout: ResolvedStorageLayout): boolean {
+  return Boolean(layout.mediaDir || layout.imagesDir || layout.videosDir);
 }
 
 function utcYearMonthSubdir(createdAt: string | null): string[] {
   const normalized = normalizeUtcTimestamp(createdAt);
   if (!normalized) return ["unknown"];
-  const year = normalized.slice(0, 4);
-  const month = normalized.slice(5, 7);
-  return [year, month];
+  return [normalized.slice(0, 4), normalized.slice(5, 7)];
+}
+
+function scopePrefix(scope?: string): string[] {
+  if (!scope) return [];
+  return [assertSafeSegment("scope", scope)];
 }
 
 export function resolvePostFilePath(layout: ResolvedStorageLayout, ctx: StoragePathContext): string {
-  if (layout.resolvePostPath) {
-    return layout.resolvePostPath(ctx);
-  }
   const id = assertSafeSegment("postId", ctx.id);
+  const sub = scopePrefix(ctx.scope);
   if (layout.grouping === "flat") {
-    return path.join(layout.postsDir, `${id}.json`);
+    return path.join(layout.postsDir, ...sub, `${id}.json`);
   }
-  return path.join(layout.postsDir, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
+  return path.join(layout.postsDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
 }
 
 export function resolveMetadataFilePath(
   layout: ResolvedStorageLayout,
   ctx: StoragePathContext,
 ): string | null {
-  if (!layout.metadataDir && !layout.resolveMetadataPath) {
+  if (!layout.metadataDir) {
     return null;
   }
-  if (layout.resolveMetadataPath) {
-    return layout.resolveMetadataPath(ctx);
-  }
   const id = assertSafeSegment("postId", ctx.id);
-  const base = layout.metadataDir!;
+  const sub = scopePrefix(ctx.scope);
   if (layout.grouping === "flat") {
-    return path.join(base, `${id}.meta.json`);
+    return path.join(layout.metadataDir, ...sub, `${id}.meta.json`);
   }
-  return path.join(base, ...utcYearMonthSubdir(ctx.createdAt), `${id}.meta.json`);
+  return path.join(layout.metadataDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), `${id}.meta.json`);
 }
 
 export function resolveMediaFilePath(
   layout: ResolvedStorageLayout,
   ctx: MediaPathContext,
 ): string | null {
-  if (layout.resolveMediaPath) {
-    return layout.resolveMediaPath(ctx);
-  }
-  const targetDir =
-    ctx.kind === "image"
-      ? layout.imagesDir
-      : ctx.kind === "video"
-        ? layout.videosDir
-        : layout.attachmentsDir;
+  const targetDir = ctx.kind === "image" ? layout.imagesDir : layout.videosDir;
   if (!targetDir) return null;
 
   const postId = assertSafeSegment("postId", ctx.postId);
   const mediaId = assertSafeSegment("mediaId", ctx.mediaId);
   const cleanExt = ctx.ext.replace(/^\.+/, "").trim() || "bin";
   assertSafeSegment("ext", cleanExt);
+  const sub = scopePrefix(ctx.scope);
 
   if (layout.grouping === "flat") {
-    return path.join(targetDir, `${postId}-${mediaId}.${cleanExt}`);
+    return path.join(targetDir, ...sub, `${postId}-${mediaId}.${cleanExt}`);
   }
-  return path.join(targetDir, ...utcYearMonthSubdir(ctx.createdAt), postId, `${mediaId}.${cleanExt}`);
+  return path.join(targetDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), postId, `${mediaId}.${cleanExt}`);
 }
 
-export async function readSyncState(stateFile: string, expectedPlatform?: PlatformId): Promise<SyncState | null> {
-  let raw: string;
-  try {
-    raw = await readFile(stateFile, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return null;
-    }
-    throw fsError(stateFile, "reading sync-state.json", err);
-  }
+export interface ReadSyncStateOptions {
+  platform?: PlatformId;
+  accountId?: string;
+  scope?: string;
+}
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (cause) {
-    throw new PubKitError("store.invalid", `Sync state file is not valid JSON: ${stateFile}`, {
-      cause,
-      details: { path: stateFile },
-    });
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new PubKitError("store.invalid", `Sync state file must be a JSON object: ${stateFile}`);
-  }
-  const obj = parsed as Record<string, unknown>;
+export async function readSyncState(
+  stateFile: string,
+  expected?: PlatformId | ReadSyncStateOptions,
+): Promise<SyncState | null> {
+  const opts: ReadSyncStateOptions =
+    typeof expected === "string" ? { platform: expected } : (expected ?? {});
+
+  const obj = await readJsonObjectOrNull(stateFile);
+  if (!obj) return null;
+
   const format = obj["format"];
   if (typeof format !== "string") {
     throw new PubKitError("store.invalid", `Sync state file is missing format header: ${stateFile}`);
@@ -156,34 +145,68 @@ export async function readSyncState(stateFile: string, expectedPlatform?: Platfo
   if (Number(match[1]) > 1) {
     throw new PubKitError("store.newerFormat", `Sync state uses newer format "${format}": ${stateFile}`);
   }
-  if (expectedPlatform && obj["platform"] !== expectedPlatform) {
+  if (opts.platform && obj["platform"] !== opts.platform) {
     throw new PubKitError(
       "store.invalid",
-      `Sync state platform mismatch: expected "${expectedPlatform}", got "${String(obj["platform"])}"`,
+      `Sync state platform mismatch: expected "${opts.platform}", got "${String(obj["platform"])}"`,
     );
   }
+  const storedAccountId = typeof obj["accountId"] === "string" ? obj["accountId"] : "";
+  if (opts.accountId && storedAccountId && storedAccountId !== opts.accountId) {
+    throw new PubKitError(
+      "store.invalid",
+      `Sync state account mismatch for ${stateFile}: expected "${opts.accountId}", got "${storedAccountId}". Use a separate --state-file per account.`,
+    );
+  }
+  const storedScope = typeof obj["scope"] === "string" ? obj["scope"] : undefined;
+  if (opts.scope !== undefined && storedScope !== undefined && storedScope !== opts.scope) {
+    throw new PubKitError(
+      "store.invalid",
+      `Sync state scope mismatch for ${stateFile}: expected "${opts.scope}", got "${storedScope}". Use a separate --state-file per collection.`,
+    );
+  }
+
   const knownIds = obj["knownIds"];
   if (!Array.isArray(knownIds) || !knownIds.every((id) => typeof id === "string")) {
     throw new PubKitError("store.invalid", `Sync state has invalid knownIds array: ${stateFile}`);
   }
 
+  let knownTimestamps: Record<string, string> | undefined;
+  if (obj["knownTimestamps"] && typeof obj["knownTimestamps"] === "object" && !Array.isArray(obj["knownTimestamps"])) {
+    knownTimestamps = {};
+    for (const [k, v] of Object.entries(obj["knownTimestamps"] as Record<string, unknown>)) {
+      const norm = normalizeUtcTimestamp(v);
+      if (norm) knownTimestamps[k] = norm;
+    }
+  }
+
   return {
     format: SYNC_STATE_FORMAT,
     platform: obj["platform"] as PlatformId,
-    accountId: typeof obj["accountId"] === "string" ? obj["accountId"] : "",
+    accountId: storedAccountId,
+    ...(storedScope ? { scope: storedScope } : {}),
     newestId: typeof obj["newestId"] === "string" ? obj["newestId"] : null,
     newestCreatedAt:
       typeof obj["newestCreatedAt"] === "string" ? normalizeUtcTimestamp(obj["newestCreatedAt"]) : null,
     lastSyncAt: typeof obj["lastSyncAt"] === "string" ? normalizeUtcTimestamp(obj["lastSyncAt"]) : null,
     knownIds: [...knownIds],
+    ...(knownTimestamps && Object.keys(knownTimestamps).length > 0 ? { knownTimestamps } : {}),
   };
 }
 
 export async function writeSyncState(stateFile: string, state: SyncState): Promise<void> {
   const normalized: SyncState = {
-    ...state,
     format: SYNC_STATE_FORMAT,
+    platform: state.platform,
+    accountId: state.accountId,
+    ...(state.scope ? { scope: state.scope } : {}),
+    newestId: state.newestId,
+    newestCreatedAt: state.newestCreatedAt,
+    lastSyncAt: state.lastSyncAt,
     knownIds: [...new Set(state.knownIds)].sort(codePointCompare),
+    ...(state.knownTimestamps && Object.keys(state.knownTimestamps).length > 0
+      ? { knownTimestamps: state.knownTimestamps }
+      : {}),
   };
   await writeCanonicalJsonIfChanged(stateFile, normalized);
 }
@@ -191,19 +214,20 @@ export async function writeSyncState(stateFile: string, state: SyncState): Promi
 /**
  * Orders discovered items oldest-to-newest by UTC creation time so interrupted hydration
  * leaves a contiguous archived suffix with zero missed posts on resume.
+ * Undated items (`createdAt === null`) sort last so they never jump ahead of older dated items.
  */
 export function orderOldestFirst<T extends { createdAt: string | null }>(items: readonly T[]): T[] {
   return items
     .map((item, index) => ({
       item,
       index,
-      ms: item.createdAt ? Date.parse(item.createdAt) : Number.NEGATIVE_INFINITY,
+      ms: item.createdAt ? Date.parse(item.createdAt) : Number.POSITIVE_INFINITY,
     }))
     .sort((a, b) => {
       const aValid = Number.isFinite(a.ms);
       const bValid = Number.isFinite(b.ms);
       if (aValid && bValid && a.ms !== b.ms) return a.ms - b.ms;
-      if (aValid !== bValid) return aValid ? 1 : -1;
+      if (aValid !== bValid) return aValid ? -1 : 1;
       return b.index - a.index;
     })
     .map((entry) => entry.item);

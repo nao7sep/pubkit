@@ -33,13 +33,13 @@ afterEach(async () => {
 });
 
 describe("canonicalJson and atomic write-if-changed", () => {
-  it("recursively sorts keys, normalizes NFC, uses 2-space LF with trailing newline", () => {
-    const nfd = "か\u3099";
+  it("recursively sorts keys verbatim without mutating archived strings (no global NFC), uses 2-space LF with trailing newline", () => {
+    const compatKanji = "神"; // U+FA19 must stay verbatim on disk (S15)
     const json = canonicalJson({
       z: 1,
-      a: { d: nfd, b: [3, 2, 1], c: undefined },
+      a: { d: compatKanji, b: [3, 2, 1], c: undefined },
     });
-    expect(json).toBe('{\n  "a": {\n    "b": [\n      3,\n      2,\n      1\n    ],\n    "d": "が"\n  },\n  "z": 1\n}\n');
+    expect(json).toBe('{\n  "a": {\n    "b": [\n      3,\n      2,\n      1\n    ],\n    "d": "神"\n  },\n  "z": 1\n}\n');
   });
 
   it("skips rewriting when serialized bytes match, preserving mtime", async () => {

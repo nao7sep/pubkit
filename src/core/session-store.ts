@@ -1,13 +1,15 @@
 /**
- * Single-owner session store with optional atomic `0600` disk persistence and
- * inter-process exclusive lockfile protection around single-use refresh token rotation.
+ * Atomic, POSIX-0600, ownership-verified lockfile-protected session persistence for rotating
+ * OAuth 2.0 / ATProto / Meta tokens, bound to platform + accountId + authMode + endpoint.
  */
 
-import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
-import { writeBytesAtomic } from "./canonical.ts";
+import { resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
 import { decodeStoredSecret, encodeObfSecret, warnIfLoosePosixPermissions } from "./credentials.ts";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
+import { sleep } from "./sleep.ts";
 import type { PlatformId } from "./types.ts";
 
 export const SESSION_FORMAT = "pubkit/session@1";
@@ -16,45 +18,57 @@ export interface StoredSessionRecord {
   format: typeof SESSION_FORMAT;
   platform: PlatformId;
   accountId: string;
+  authMode?: string;
   accessToken: string;
   refreshToken?: string;
   issuedAt?: string;
   expiresAt?: string;
   endpoint?: string;
-  extra?: Record<string, string>;
+}
+
+export interface SessionBinding {
+  accountId?: string;
+  authMode?: string;
+  endpoint?: string;
 }
 
 export interface SessionStoreOptions {
   platform: PlatformId;
   sessionFile?: string;
+  /** Expected account/mode/endpoint binding; prevents cross-account session mixups. */
+  binding?: SessionBinding;
   staleLockMs?: number;
   lockWaitTimeoutMs?: number;
   now?: () => number;
   onWarn?: (message: string) => void;
 }
 
-function encodeSessionForDisk(session: StoredSessionRecord): Uint8Array {
-  const diskObj = {
+function encodeSessionForDisk(session: StoredSessionRecord): Buffer {
+  const diskObj: Record<string, unknown> = {
     format: SESSION_FORMAT,
     platform: session.platform,
     accountId: session.accountId,
+    ...(session.authMode ? { authMode: session.authMode } : {}),
     accessToken: encodeObfSecret(session.accessToken),
     ...(session.refreshToken ? { refreshToken: encodeObfSecret(session.refreshToken) } : {}),
     ...(session.issuedAt ? { issuedAt: session.issuedAt } : {}),
     ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     ...(session.endpoint ? { endpoint: session.endpoint } : {}),
-    ...(session.extra ? { extra: session.extra } : {}),
   };
   return Buffer.from(`${JSON.stringify(diskObj, null, 2)}\n`, "utf8");
 }
 
-function decodeSessionFromDisk(raw: string, filePath: string, expectedPlatform: PlatformId): StoredSessionRecord {
+function decodeSessionFromDisk(
+  raw: string,
+  filePath: string,
+  expectedPlatform: PlatformId,
+  binding?: SessionBinding,
+): StoredSessionRecord {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (cause) {
+  } catch {
     throw new PubKitError("store.invalid", `Session file is not valid JSON: ${filePath}`, {
-      cause,
       details: { path: filePath },
     });
   }
@@ -79,47 +93,53 @@ function decodeSessionFromDisk(raw: string, filePath: string, expectedPlatform: 
       `Session file platform mismatch: expected "${expectedPlatform}", got "${String(obj["platform"])}"`,
     );
   }
+  const accountId = typeof obj["accountId"] === "string" ? obj["accountId"] : "";
+  const authMode = typeof obj["authMode"] === "string" ? obj["authMode"] : undefined;
+  const endpoint = typeof obj["endpoint"] === "string" ? obj["endpoint"] : undefined;
+
+  if (binding?.accountId && accountId && accountId !== binding.accountId) {
+    throw new PubKitError(
+      "store.invalid",
+      `Session file account mismatch (${filePath}): expected "${binding.accountId}", got "${accountId}". Use a separate --session-file per account.`,
+    );
+  }
+  if (binding?.authMode && authMode && authMode !== binding.authMode) {
+    throw new PubKitError(
+      "store.invalid",
+      `Session file authMode mismatch (${filePath}): expected "${binding.authMode}", got "${authMode}".`,
+    );
+  }
+  if (binding?.endpoint && endpoint && endpoint !== binding.endpoint) {
+    throw new PubKitError(
+      "store.invalid",
+      `Session file endpoint mismatch (${filePath}): expected "${binding.endpoint}", got "${endpoint}".`,
+    );
+  }
+
   const accessToken = decodeStoredSecret(obj["accessToken"]);
   if (!accessToken) {
     throw new PubKitError("store.invalid", `Session file has invalid accessToken: ${filePath}`);
   }
   const refreshToken =
     obj["refreshToken"] !== undefined ? decodeStoredSecret(obj["refreshToken"]) ?? undefined : undefined;
-  const accountId = typeof obj["accountId"] === "string" ? obj["accountId"] : "";
+
   return {
     format: SESSION_FORMAT,
     platform: expectedPlatform,
     accountId,
+    authMode,
     accessToken,
     refreshToken,
     issuedAt: typeof obj["issuedAt"] === "string" ? obj["issuedAt"] : undefined,
     expiresAt: typeof obj["expiresAt"] === "string" ? obj["expiresAt"] : undefined,
-    endpoint: typeof obj["endpoint"] === "string" ? obj["endpoint"] : undefined,
-    extra:
-      obj["extra"] && typeof obj["extra"] === "object" && !Array.isArray(obj["extra"])
-        ? (obj["extra"] as Record<string, string>)
-        : undefined,
+    endpoint,
   };
-}
-
-async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  throwIfAborted(signal);
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new PubKitError("cancelled", "Operation cancelled while waiting for session lock.", { cause: signal?.reason }));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 export class SessionStore {
   private readonly platform: PlatformId;
   private readonly sessionFile?: string;
+  private binding?: SessionBinding;
   private readonly staleLockMs: number;
   private readonly lockWaitTimeoutMs: number;
   private readonly now: () => number;
@@ -130,30 +150,61 @@ export class SessionStore {
   constructor(options: SessionStoreOptions) {
     this.platform = options.platform;
     this.sessionFile = options.sessionFile;
-    this.staleLockMs = options.staleLockMs ?? 30_000;
-    this.lockWaitTimeoutMs = options.lockWaitTimeoutMs ?? 15_000;
+    this.binding = options.binding;
+    // Ensure lock wait timeout exceeds staleLockMs so a waiter can always recover from a crashed holder.
+    this.staleLockMs = options.staleLockMs ?? 60_000;
+    this.lockWaitTimeoutMs = options.lockWaitTimeoutMs ?? Math.max(90_000, this.staleLockMs + 15_000);
     this.now = options.now ?? (() => Date.now());
     this.onWarn = options.onWarn;
   }
 
-  getCached(): StoredSessionRecord | null {
-    return this.cached;
+  hasFile(): boolean {
+    return Boolean(this.sessionFile);
+  }
+
+  setBinding(binding: SessionBinding): void {
+    this.binding = { ...this.binding, ...binding };
   }
 
   async load(): Promise<StoredSessionRecord | null> {
-    if (this.cached) return this.cached;
+    if (this.cached) {
+      this.assertMatchesBinding(this.cached);
+      return this.cached;
+    }
     if (!this.sessionFile) return null;
-    await warnIfLoosePosixPermissions(this.sessionFile, this.onWarn);
+    const targetFile = await resolveSymlinkTarget(this.sessionFile);
+    await warnIfLoosePosixPermissions(targetFile, this.onWarn);
     try {
-      const raw = await readFile(this.sessionFile, "utf8");
-      this.cached = decodeSessionFromDisk(raw, this.sessionFile, this.platform);
+      const raw = await readFile(targetFile, "utf8");
+      this.cached = decodeSessionFromDisk(raw, targetFile, this.platform, this.binding);
       return this.cached;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         return null;
       }
       if (err instanceof PubKitError) throw err;
-      throw fsError(this.sessionFile, "reading session file", err);
+      throw fsError(targetFile, "reading session file", err);
+    }
+  }
+
+  private assertMatchesBinding(session: StoredSessionRecord): void {
+    if (this.binding?.accountId && session.accountId && session.accountId !== this.binding.accountId) {
+      throw new PubKitError(
+        "store.invalid",
+        `Session account mismatch: expected "${this.binding.accountId}", got "${session.accountId}".`,
+      );
+    }
+    if (this.binding?.authMode && session.authMode && session.authMode !== this.binding.authMode) {
+      throw new PubKitError(
+        "store.invalid",
+        `Session authMode mismatch: expected "${this.binding.authMode}", got "${session.authMode}".`,
+      );
+    }
+    if (this.binding?.endpoint && session.endpoint && session.endpoint !== this.binding.endpoint) {
+      throw new PubKitError(
+        "store.invalid",
+        `Session endpoint mismatch: expected "${this.binding.endpoint}", got "${session.endpoint}".`,
+      );
     }
   }
 
@@ -165,8 +216,8 @@ export class SessionStore {
 
   /**
    * Serializes session acquisition/refresh in-process AND across processes sharing
-   * the same `--session-file` via an exclusive lockfile so single-use refresh tokens
-   * cannot race and invalidate each other.
+   * the same `--session-file` via an ownership-verified exclusive lockfile so single-use
+   * refresh tokens cannot race and invalidate each other.
    */
   async ensureSession(
     isFresh: (session: StoredSessionRecord | null) => boolean,
@@ -206,17 +257,20 @@ export class SessionStore {
   }
 
   private async withFileLock<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-    const lockPath = `${this.sessionFile}.lock`;
+    const resolvedSessionFile = await resolveSymlinkTarget(this.sessionFile!);
+    const lockPath = `${resolvedSessionFile}.lock`;
     await mkdir(path.dirname(lockPath), { recursive: true });
     const deadline = this.now() + this.lockWaitTimeoutMs;
+    const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
     let acquired = false;
+    let consecutiveStatErrors = 0;
 
     while (!acquired) {
       throwIfAborted(signal);
       try {
         const fh = await open(lockPath, "wx", 0o600);
         try {
-          await fh.writeFile(`${process.pid}:${this.now()}\n`, "utf8");
+          await fh.writeFile(`${ownerToken}\n`, "utf8");
         } finally {
           await fh.close();
         }
@@ -225,17 +279,33 @@ export class SessionStore {
         if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
           throw fsError(lockPath, "acquiring session lockfile", err);
         }
-        // Check for stale lock from a crashed process.
+
+        // Check for stale lock from a crashed process; use atomic rename-aside to avoid deleting a winner's fresh lock.
         try {
           const info = await stat(lockPath);
-          if (this.now() - info.mtimeMs > this.staleLockMs) {
-            await unlink(lockPath).catch(() => {});
-            continue;
+          consecutiveStatErrors = 0;
+          if (info.isDirectory()) {
+            throw new PubKitError("store.invalid", `Session lock path is a directory: ${lockPath}`);
           }
-        } catch {
-          // Lock vanished concurrently; retry immediately.
-          continue;
+          if (this.now() - info.mtimeMs > this.staleLockMs) {
+            const staleTrash = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
+            try {
+              await rename(lockPath, staleTrash);
+              await unlink(staleTrash).catch(() => {});
+            } catch {
+              // Another waiter won the stale takeover; fall through to deadline/sleep below.
+            }
+          }
+        } catch (statErr) {
+          if (statErr instanceof PubKitError) throw statErr;
+          if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            consecutiveStatErrors += 1;
+            if (consecutiveStatErrors >= 5) {
+              throw fsError(lockPath, "inspecting session lockfile", statErr);
+            }
+          }
         }
+
         if (this.now() >= deadline) {
           throw new PubKitError(
             "api.timeout",
@@ -243,14 +313,22 @@ export class SessionStore {
             { details: { lockPath } },
           );
         }
-        await sleepAbortable(25, signal);
+        await sleep(25, signal);
       }
     }
 
     try {
       return await fn();
     } finally {
-      await unlink(lockPath).catch(() => {});
+      // Only remove the lockfile if we still own it (never unlink a successor's lock).
+      try {
+        const currentOwner = (await readFile(lockPath, "utf8")).trim();
+        if (currentOwner === ownerToken) {
+          await unlink(lockPath).catch(() => {});
+        }
+      } catch {
+        // Lock already gone.
+      }
     }
   }
 }

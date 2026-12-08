@@ -3,6 +3,7 @@
  */
 
 import { statSync } from "node:fs";
+import path from "node:path";
 import {
   countGraphemes,
   normalizeText,
@@ -23,6 +24,8 @@ export const BSKY_MAX_CAPTION_BYTES = 20_000;
 export const BSKY_MAX_CAPTIONS = 20;
 export const BSKY_MAX_LANGS = 3;
 export const BSKY_MAX_TAGS = 8;
+
+const SUPPORTED_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif"]);
 
 export function validateBlueskyPost(
   input: BlueskyPostInput,
@@ -64,7 +67,8 @@ export function validateBlueskyPost(
       message: `Text byte length ${bytes} exceeds Bluesky limit of ${BSKY_MAX_UTF8_BYTES} UTF-8 bytes.`,
     });
   }
-  if ((input.text ?? "") !== normalizedText) {
+  const textChanged = (input.text ?? "") !== normalizedText;
+  if (textChanged) {
     issues.push({
       severity: "warning",
       code: "bluesky.text.normalized",
@@ -105,10 +109,17 @@ export function validateBlueskyPost(
   }
 
   if (input.facets && input.facets.length > 0) {
+    if (textChanged) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.facet.textRequiresPreNormalization",
+        field: "facets",
+        message: "Explicit facets require already-normalized (NFC + LF) text so byte offsets do not shift.",
+      });
+    }
     issues.push(...validateBlueskyFacets(normalizedText, input.facets));
   }
 
-  // Embed mutual exclusivity (quote may combine with one media embed via recordWithMedia)
   const mediaEmbedCount =
     ((input.images?.length ?? 0) > 0 ? 1 : 0) + (input.video ? 1 : 0) + (input.external ? 1 : 0);
   if (mediaEmbedCount > 1) {
@@ -131,36 +142,71 @@ export function validateBlueskyPost(
     }
     for (let i = 0; i < input.images.length; i += 1) {
       const img = input.images[i]!;
-      const altGraphemes = countGraphemes(img.alt ?? "");
-      if (altGraphemes > 2_000) {
+      if (typeof img.alt !== "string") {
         issues.push({
           severity: "error",
-          code: "bluesky.images.altTooLong",
+          code: "bluesky.images.altRequired",
           field: `images[${i}].alt`,
-          message: `Image alt text (${altGraphemes} graphemes) exceeds official client cap of 2,000 graphemes.`,
+          message: `images[${i}].alt must be a string (use "" for empty alt text).`,
         });
-      } else if (altGraphemes > 1_000) {
-        issues.push({
-          severity: "warning",
-          code: "bluesky.images.altLongWarning",
-          field: `images[${i}].alt`,
-          message: `Image alt text (${altGraphemes} graphemes) exceeds 1,000 graphemes.`,
-        });
+      } else {
+        const altGraphemes = countGraphemes(img.alt);
+        if (altGraphemes > 2_000) {
+          issues.push({
+            severity: "error",
+            code: "bluesky.images.altTooLong",
+            field: `images[${i}].alt`,
+            message: `Image alt text (${altGraphemes} graphemes) exceeds official client cap of 2,000 graphemes.`,
+          });
+        } else if (altGraphemes > 1_000) {
+          issues.push({
+            severity: "warning",
+            code: "bluesky.images.altLongWarning",
+            field: `images[${i}].alt`,
+            message: `Image alt text (${altGraphemes} graphemes) exceeds 1,000 graphemes.`,
+          });
+        }
       }
-      if (checkFiles) {
+      const ext = path.extname(img.path).toLowerCase();
+      if (!SUPPORTED_IMAGE_EXTS.has(ext)) {
+        issues.push({
+          severity: "error",
+          code: "bluesky.images.unsupportedFormat",
+          field: `images[${i}].path`,
+          message: `Unsupported Bluesky image format "${ext}" (expected jpg, jpeg, png, webp, or gif).`,
+        });
+      } else if (checkFiles) {
         checkFileSize(img.path, BSKY_MAX_IMAGE_BYTES, `images[${i}].path`, "bluesky.images", issues);
       }
     }
   }
 
-  if (input.external?.thumbPath && checkFiles) {
-    checkFileSize(
-      input.external.thumbPath,
-      BSKY_MAX_EXTERNAL_THUMB_BYTES,
-      "external.thumbPath",
-      "bluesky.external.thumb",
-      issues,
-    );
+  if (input.external) {
+    if (typeof input.external.uri !== "string" || !/^https?:\/\//i.test(input.external.uri)) {
+      issues.push({
+        severity: "error",
+        code: "bluesky.external.invalidUri",
+        field: "external.uri",
+        message: "external.uri must be a valid http(s):// URL.",
+      });
+    }
+    if (typeof input.external.title !== "string" || typeof input.external.description !== "string") {
+      issues.push({
+        severity: "error",
+        code: "bluesky.external.missingFields",
+        field: "external",
+        message: "external embed requires string title and description fields.",
+      });
+    }
+    if (input.external.thumbPath && checkFiles) {
+      checkFileSize(
+        input.external.thumbPath,
+        BSKY_MAX_EXTERNAL_THUMB_BYTES,
+        "external.thumbPath",
+        "bluesky.external.thumb",
+        issues,
+      );
+    }
   }
 
   if (input.video) {

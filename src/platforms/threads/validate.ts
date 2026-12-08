@@ -22,8 +22,14 @@ export const THREADS_MAX_SPOILER_ENTITIES = 10;
 export const THREADS_MAX_POLL_OPTION = 25;
 
 const GRAPHEME_SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const EMOJI_RE = /[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}]/u;
-const URL_RE = /https?:\/\/[^\s<>()[\]"']+/gi;
+// Match actual emoji graphemes (pictographs, regional flags, keycap sequences, emoji presentation)
+// without misclassifying plain text symbols (©, ™) or Indic ZWJ clusters.
+const EMOJI_GRAPHEME_RE =
+  /(?:\p{Emoji_Presentation}|[\u{1F1E6}-\u{1F1FF}]|\u20E3|(?:\p{Extended_Pictographic}[\uFE0F\u200D]))/u;
+
+const URL_RE =
+  /(?:https?:\/\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]+)|(?:(?<![@\w.])(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|co|jp|dev|app|ai|edu|gov|me|tv|gg|xyz|news|info)(?:\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]*)?)/giu;
+const TRAILING_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】…：]+$/;
 
 /**
  * Computes Meta Threads' documented 500-character length where emojis count as UTF-8 bytes
@@ -32,7 +38,7 @@ const URL_RE = /https?:\/\/[^\s<>()[\]"']+/gi;
 export function countThreadsTextLength(normalizedText: string): number {
   let count = 0;
   for (const { segment } of GRAPHEME_SEG.segment(normalizedText)) {
-    if (EMOJI_RE.test(segment) || segment.includes("\uFE0F") || segment.includes("\u200D")) {
+    if (EMOJI_GRAPHEME_RE.test(segment)) {
       count += utf8ByteLength(segment);
     } else {
       count += Array.from(segment).length;
@@ -41,24 +47,39 @@ export function countThreadsTextLength(normalizedText: string): number {
   return count;
 }
 
+function canonicalizeUrlKey(raw: string): string {
+  let clean = raw.replace(TRAILING_PUNCT_RE, "");
+  while (clean.endsWith(")")) {
+    const opens = (clean.match(/\(/g) ?? []).length;
+    const closes = (clean.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      clean = clean.slice(0, -1).replace(TRAILING_PUNCT_RE, "");
+    } else {
+      break;
+    }
+  }
+  if (!clean) return "";
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+    // Preserve path/query case (youtu.be/Ab !== youtu.be/aB); normalize scheme + host only.
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return clean;
+  }
+}
+
 export function extractUniqueLinks(text: string, linkAttachment?: string): string[] {
   const seen = new Set<string>();
   const matches = text.match(URL_RE) ?? [];
   for (const raw of matches) {
-    const clean = raw.replace(/[.,;:!?)'"\]}]+$/, "");
-    if (clean) seen.add(clean.toLowerCase());
+    const key = canonicalizeUrlKey(raw);
+    if (key) seen.add(key);
   }
   if (linkAttachment?.trim()) {
-    seen.add(linkAttachment.trim().toLowerCase());
+    const key = canonicalizeUrlKey(linkAttachment.trim());
+    if (key) seen.add(key);
   }
   return [...seen];
-}
-
-/**
- * Strips the trailing `#_` fragment Meta appends to Threads OAuth callback authorization codes.
- */
-export function stripThreadsOAuthFragment(code: string): string {
-  return code.trim().replace(/#_$/, "");
 }
 
 function isValidHttpsUrl(url: string): boolean {
@@ -84,13 +105,36 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
   const mediaType = inferThreadsMediaType(input);
   const effectiveLength = countThreadsTextLength(normalizedText);
   const uniqueLinks = extractUniqueLinks(normalizedText, input.linkAttachment);
+  const textChanged = normalizedText !== (input.text ?? "");
 
-  if (normalizedText !== (input.text ?? "")) {
+  if (textChanged) {
     issues.push({
       severity: "warning",
       code: "threads.text.normalized",
       field: "text",
       message: "Text will be normalized to NFC + LF before submission.",
+    });
+  }
+
+  // Reject conflicting media inputs (P21)
+  const suppliedMediaCount =
+    (input.imageUrl ? 1 : 0) +
+    (input.videoUrl ? 1 : 0) +
+    ((input.carouselItems?.length ?? 0) > 0 ? 1 : 0);
+  if (suppliedMediaCount > 1) {
+    issues.push({
+      severity: "error",
+      code: "threads.media.conflictingInputs",
+      field: "mediaType",
+      message: "Specify at most one of imageUrl, videoUrl, or carouselItems.",
+    });
+  }
+  if (input.mediaType === "TEXT" && suppliedMediaCount > 0) {
+    issues.push({
+      severity: "error",
+      code: "threads.media.conflictingInputs",
+      field: "mediaType",
+      message: 'mediaType "TEXT" cannot be combined with imageUrl, videoUrl, or carouselItems.',
     });
   }
 
@@ -169,26 +213,21 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     });
   }
 
-  // Media URL checks
-  if (mediaType === "IMAGE") {
-    if (!input.imageUrl || !isValidHttpsUrl(input.imageUrl)) {
-      issues.push({
-        severity: "error",
-        code: "threads.imageUrl.invalid",
-        field: "imageUrl",
-        message: "IMAGE post requires a publicly reachable https:// imageUrl.",
-      });
-    }
+  if (mediaType === "IMAGE" && (!input.imageUrl || !isValidHttpsUrl(input.imageUrl))) {
+    issues.push({
+      severity: "error",
+      code: "threads.imageUrl.invalid",
+      field: "imageUrl",
+      message: "IMAGE post requires a publicly reachable https:// imageUrl.",
+    });
   }
-  if (mediaType === "VIDEO") {
-    if (!input.videoUrl || !isValidHttpsUrl(input.videoUrl)) {
-      issues.push({
-        severity: "error",
-        code: "threads.videoUrl.invalid",
-        field: "videoUrl",
-        message: "VIDEO post requires a publicly reachable https:// videoUrl.",
-      });
-    }
+  if (mediaType === "VIDEO" && (!input.videoUrl || !isValidHttpsUrl(input.videoUrl))) {
+    issues.push({
+      severity: "error",
+      code: "threads.videoUrl.invalid",
+      field: "videoUrl",
+      message: "VIDEO post requires a publicly reachable https:// videoUrl.",
+    });
   }
   if (mediaType === "CAROUSEL") {
     const items = input.carouselItems ?? [];
@@ -222,9 +261,8 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     }
   }
 
-  // Text attachment
   if (input.textAttachment) {
-    if (mediaType !== "TEXT") {
+    if (mediaType !== "TEXT" || suppliedMediaCount > 0) {
       issues.push({
         severity: "error",
         code: "threads.textAttachment.textOnly",
@@ -232,7 +270,8 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
         message: "textAttachment is only valid on TEXT posts.",
       });
     }
-    const plainLen = Array.from(input.textAttachment.plaintext).length;
+    const normPlain = normalizeText(input.textAttachment.plaintext);
+    const plainLen = Array.from(normPlain).length;
     if (plainLen === 0 || plainLen > THREADS_MAX_TEXT_ATTACHMENT) {
       issues.push({
         severity: "error",
@@ -242,6 +281,14 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
       });
     }
     if (input.textAttachment.textWithStylingInfo) {
+      if (normPlain !== input.textAttachment.plaintext) {
+        issues.push({
+          severity: "error",
+          code: "threads.textAttachment.stylingRequiresPreNormalized",
+          field: "textAttachment.textWithStylingInfo",
+          message: "textWithStylingInfo requires pre-normalized (NFC + LF) plaintext so offsets do not shift.",
+        });
+      }
       const sorted = [...input.textAttachment.textWithStylingInfo].sort((a, b) => a.offset - b.offset);
       for (let i = 0; i < sorted.length; i += 1) {
         const s = sorted[i]!;
@@ -265,14 +312,21 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     }
   }
 
-  // Poll attachment
   if (input.pollAttachment) {
-    if (mediaType !== "TEXT" || input.textAttachment) {
+    if (mediaType !== "TEXT" || suppliedMediaCount > 0 || input.textAttachment) {
       issues.push({
         severity: "error",
         code: "threads.poll.mutuallyExclusive",
         field: "pollAttachment",
         message: "pollAttachment is mutually exclusive with media, carousel, and textAttachment.",
+      });
+    }
+    if (input.pollAttachment.optionD !== undefined && input.pollAttachment.optionC === undefined) {
+      issues.push({
+        severity: "error",
+        code: "threads.poll.missingOptionC",
+        field: "pollAttachment.optionD",
+        message: "pollAttachment.optionD cannot be specified without optionC.",
       });
     }
     const opts = [
@@ -302,8 +356,15 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     }
   }
 
-  // Text spoiler entities
-  if (input.textEntities) {
+  if (input.textEntities && input.textEntities.length > 0) {
+    if (textChanged) {
+      issues.push({
+        severity: "error",
+        code: "threads.textEntities.requiresPreNormalized",
+        field: "textEntities",
+        message: "textEntities offsets require already-normalized (NFC + LF) text so spoiler ranges do not shift.",
+      });
+    }
     if (input.textEntities.length > THREADS_MAX_SPOILER_ENTITIES) {
       issues.push({
         severity: "error",
@@ -326,7 +387,6 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     }
   }
 
-  // Ghost post constraints
   if (input.isGhostPost) {
     if (mediaType !== "TEXT" || input.replyToId) {
       issues.push({

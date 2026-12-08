@@ -7,9 +7,9 @@ import type {
   BudgetCap,
   DiagnosticLogger,
   FetchLike,
+  GenericArchiveSyncResult,
   RateLimitInfo,
   SessionStore,
-  SyncState,
 } from "../../core/index.ts";
 
 export interface BlueskyStrongRef {
@@ -105,7 +105,7 @@ export interface BlueskyThreadOptions {
 
 export interface BlueskyMediaRecord {
   cid: string;
-  kind: "image" | "video" | "attachment";
+  kind: "image" | "video";
   mimeType: string;
   size: number;
   alt?: string;
@@ -171,18 +171,7 @@ export interface BlueskySyncOptions extends BudgetCap {
   signal?: AbortSignal;
 }
 
-export interface BlueskySyncResult {
-  postsDir: string;
-  stateFile: string;
-  pagesFetched: number;
-  discovered: number;
-  written: number;
-  unchanged: number;
-  skippedKnown: number;
-  mediaDownloaded: number;
-  mediaSkipped: number;
-  state: SyncState;
-}
+export type BlueskySyncResult = GenericArchiveSyncResult;
 
 export interface BlueskyRefreshMetricsOptions {
   uris?: string[];

@@ -1,5 +1,3 @@
-export const PLATFORM_ID = "x" as const;
-
 export * from "./auth.ts";
 export * from "./cli.ts";
 export * from "./client.ts";

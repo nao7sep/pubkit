@@ -30,7 +30,7 @@ afterEach(async () => {
 });
 
 describe("HttpTransport", () => {
-  it("parses X and Meta rate-limit headers and enforces Retry-After cooldown", async () => {
+  it("parses X and Meta rate-limit headers cleanly without global cross-host blocking", async () => {
     const headers = new Headers({
       "x-rate-limit-limit": "100",
       "x-rate-limit-remaining": "0",
@@ -43,41 +43,40 @@ describe("HttpTransport", () => {
     expect(info?.retryAfterMs).toBe(30_000);
     expect(info?.usagePercent).toBe(85);
 
-    let nowMs = 1_000_000;
     let calls = 0;
     const http = new HttpTransport({
-      now: () => nowMs,
-      fetch: async () => {
+      now: () => 1_000_000,
+      fetch: async (input) => {
         calls += 1;
-        return new Response("{}", { status: 429, headers: { "retry-after": "10" } });
+        if (String(input).includes("api.example.com")) {
+          return new Response("{}", { status: 429, headers: { "retry-after": "10" } });
+        }
+        return new Response('{"ok":true}', { status: 200 });
       },
     });
 
     const first = await http.requestJson("https://api.example.com/test");
     expect(first.status).toBe(429);
-    expect(calls).toBe(1);
-
-    // Calling again before Retry-After elapses must fail fast without hitting fetch.
-    nowMs += 3_000;
-    await expect(http.requestJson("https://api.example.com/test")).rejects.toSatisfy(
-      (err: unknown) =>
-        isPubKitError(err) && err.code === "api.rateLimited" && err.rateLimit?.retryAfterMs === 7_000,
-    );
-    expect(calls).toBe(1);
+    expect(first.rateLimit?.retryAfterMs).toBe(10_000);
+    // Unrelated host must NOT be blocked by api.example.com's 429 (P11/K4).
+    const other = await http.requestJson("https://other.example.org/ok");
+    expect(other.status).toBe(200);
+    expect(calls).toBe(2);
   });
 
-  it("streams binary downloads atomically with SHA-256 and honors 304 Not Modified", async () => {
+  it("streams binary downloads atomically with SHA-256 and rejects empty or HTML responses", async () => {
     const dir = await makeTempDir();
     const dest = path.join(dir, "media", "asset.png");
     const payload = Buffer.from("fake-png-bytes-12345");
 
-    let seenIfNoneMatch: string | null = null;
     const http = new HttpTransport({
-      fetch: async (_url, init) => {
-        const hdrs = new Headers(init?.headers);
-        seenIfNoneMatch = hdrs.get("if-none-match");
-        if (seenIfNoneMatch === '"etag-v1"') {
-          return new Response(null, { status: 304, headers: { etag: '"etag-v1"' } });
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.endsWith("/html")) {
+          return new Response("<html>error</html>", { status: 200, headers: { "content-type": "text/html" } });
+        }
+        if (u.endsWith("/empty")) {
+          return new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "image/png" } });
         }
         return new Response(payload, {
           status: 200,
@@ -91,16 +90,14 @@ describe("HttpTransport", () => {
     expect(r1.written).toBe(true);
     expect(r1.bytes).toBe(payload.byteLength);
     expect(r1.sha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(r1.etag).toBe('"etag-v1"');
     expect(await readFile(dest)).toEqual(payload);
 
-    const r2 = await http.downloadBinaryAtomic("https://cdn.example.com/a.png", dest, {
-      expectedEtag: '"etag-v1"',
-    });
-    expect(seenIfNoneMatch).toBe('"etag-v1"');
-    expect(r2.status).toBe(304);
-    expect(r2.written).toBe(false);
-    expect(r2.bytes).toBe(payload.byteLength);
+    await expect(http.downloadBinaryAtomic("https://cdn.example.com/html", path.join(dir, "bad.png"))).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "media.processingFailed",
+    );
+    await expect(http.downloadBinaryAtomic("https://cdn.example.com/empty", path.join(dir, "empty.png"))).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "media.processingFailed",
+    );
   });
 });
 

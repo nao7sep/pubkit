@@ -202,7 +202,7 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
             { status: 200 },
           );
         }
-        if (url === "https://pbs.twimg.com/media/abc.jpg") {
+        if (url === "https://pbs.twimg.com/media/abc.jpg?name=orig") {
           mediaDownloads += 1;
           return new Response(Buffer.from("jpeg-binary-data"), {
             status: 200,
