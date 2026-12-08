@@ -1,0 +1,298 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../../../src/cli.ts";
+import type { InstagramCredentials } from "../../../src/core/index.ts";
+import { createInstagramClient, validateInstagramPost } from "../../../src/platforms/instagram/index.ts";
+
+const tempDirs: string[] = [];
+function makeTmp(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-ig-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function makeCreds(authMode: "instagram-login" | "facebook-login"): InstagramCredentials {
+  return {
+    format: "pubkit/instagram-credentials@1",
+    authMode,
+    account: {
+      igUserId: "1784140000123",
+      username: "nao7sep",
+      ...(authMode === "facebook-login" ? { facebookPageId: "100200300" } : {}),
+    },
+    auth: {
+      accessToken: "ig-secret-token",
+    },
+  };
+}
+
+describe("Instagram validator", () => {
+  it("enforces caption, configurable 5-vs-30 hashtag policy, JPEG+sRGB+aspect ratio guard, alt_text image-only, and authMode offline gating", () => {
+    // 6 hashtags: warning under warn-5, error under strict-5
+    const sixTags = "#a #b #c #d #e #f";
+    const warnRes = validateInstagramPost(
+      { kind: "photo", caption: sixTags, imageUrl: "https://cdn.example.com/a.jpg" },
+      { hashtagPolicy: "warn-5" },
+    );
+    expect(warnRes.valid).toBe(true);
+    expect(warnRes.issues.some((i) => i.code === "instagram.hashtags.maxFiveRollout" && i.severity === "warning")).toBe(true);
+
+    const strictRes = validateInstagramPost(
+      { kind: "photo", caption: sixTags, imageUrl: "https://cdn.example.com/a.jpg" },
+      { hashtagPolicy: "strict-5" },
+    );
+    expect(strictRes.valid).toBe(false);
+    expect(strictRes.issues.some((i) => i.code === "instagram.hashtags.maxFiveRollout" && i.severity === "error")).toBe(true);
+
+    // Non-JPEG rejected; non-sRGB rejected; float boundary 0.8005 warns; 0.75 errors
+    const pngRes = validateInstagramPost({
+      kind: "photo",
+      imageUrl: "https://cdn.example.com/a.png",
+      dimensions: { width: 750, height: 1000, colorSpace: "Display P3" },
+    });
+    expect(pngRes.valid).toBe(false);
+    expect(pngRes.issues.some((i) => i.code === "instagram.image.jpegOnly")).toBe(true);
+    expect(pngRes.issues.some((i) => i.code === "instagram.image.colorSpace")).toBe(true);
+    expect(pngRes.issues.some((i) => i.code === "instagram.image.aspectRatio")).toBe(true);
+
+    const boundaryRes = validateInstagramPost({
+      kind: "photo",
+      imageUrl: "https://cdn.example.com/a.jpg",
+      dimensions: { width: 800, height: 1000 }, // exactly 0.8 -> boundary warning
+    });
+    expect(boundaryRes.valid).toBe(true);
+    expect(boundaryRes.issues.some((i) => i.code === "instagram.image.aspectRatioBoundary")).toBe(true);
+
+    // Resumable local binary upload rejected offline under instagram-login
+    const resumableOnIgLogin = validateInstagramPost(
+      { kind: "reel", videoPath: "/tmp/clip.mp4" },
+      { authMode: "instagram-login", checkFiles: false },
+    );
+    expect(resumableOnIgLogin.valid).toBe(false);
+    expect(resumableOnIgLogin.issues.some((i) => i.code === "instagram.authMode.resumableRequiresFacebookLogin")).toBe(
+      true,
+    );
+
+    // Trial reel requires graduation strategy
+    const badTrial = validateInstagramPost({
+      kind: "trial-reel",
+      videoUrl: "https://cdn.example.com/reel.mp4",
+    });
+    expect(badTrial.valid).toBe(false);
+    expect(badTrial.issues.some((i) => i.code === "instagram.trialReel.strategyRequired")).toBe(true);
+  });
+});
+
+describe("InstagramClient authMode split, Trial Reels, resumable upload, sync, and unified views Insights", () => {
+  it("fails fast offline when calling facebook-login-only delete or hashtagSearch under instagram-login", async () => {
+    let fetchCalled = false;
+    const client = createInstagramClient({
+      credentials: makeCreds("instagram-login"),
+      fetch: async () => {
+        fetchCalled = true;
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    await expect(client.delete("12345")).rejects.toMatchObject({ code: "auth.scopeMissing" });
+    await expect(client.hashtagSearch("typescript")).rejects.toMatchObject({ code: "auth.scopeMissing" });
+    expect(fetchCalled).toBe(false);
+  });
+
+  it("streams local video via rupload.facebook.com with lowercase upload_type=resumable, sends Trial Reels trial_params, posts firstComment, and classifies subcode 2207085", async () => {
+    const dir = makeTmp();
+    const mp4 = path.join(dir, "trial.mp4");
+    writeFileSync(mp4, Buffer.from("FAKE-REEL-MP4-CONTENT"));
+
+    const calls: Array<{ url: string; method: string; body?: unknown; headers?: Record<string, string> }> = [];
+
+    const client = createInstagramClient({
+      credentials: makeCreds("facebook-login"),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      sleep: async () => {},
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        calls.push({ url, method, body: init?.body, headers: init?.headers as Record<string, string> });
+
+        if (method === "POST" && url.endsWith("graph.facebook.com/v25.0/1784140000123/media")) {
+          return new Response(JSON.stringify({ id: "cnt-reel-1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.includes("rupload.facebook.com/ig-api-upload/v25.0/cnt-reel-1")) {
+          expect(init?.body instanceof ReadableStream).toBe(true);
+          return new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "GET" && url.includes("/cnt-reel-1?")) {
+          return new Response(JSON.stringify({ id: "cnt-reel-1", status_code: "FINISHED" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.includes("/1784140000123/media_publish")) {
+          return new Response(JSON.stringify({ id: "pub-reel-1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "POST" && url.includes("/pub-reel-1/comments")) {
+          return new Response(JSON.stringify({ id: "cmt-1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (method === "DELETE" && url.includes("/pub-reel-1")) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "Delete not allowed", code: 100, error_subcode: 2207085 },
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected: " + url, { status: 500 });
+      },
+    });
+
+    const created = await client.post({
+      kind: "trial-reel",
+      caption: "Testing trial reel",
+      videoPath: mp4,
+      trialGraduationStrategy: "SS_PERFORMANCE",
+      firstComment: "Extra links in first comment",
+    });
+
+    expect(created.id).toBe("pub-reel-1");
+    expect(created.firstCommentId).toBe("cmt-1");
+
+    const createBody = String(calls[0]!.body);
+    expect(createBody).toContain("upload_type=resumable"); // strictly lowercase!
+    expect(createBody).toContain(encodeURIComponent(JSON.stringify({ graduation_strategy: "SS_PERFORMANCE" })));
+
+    const ruploadCall = calls.find((c) => c.url.includes("rupload.facebook.com"));
+    expect(ruploadCall?.headers?.["Authorization"]).toBe("OAuth ig-secret-token");
+    expect(ruploadCall?.headers?.["offset"]).toBe("0");
+    expect(ruploadCall?.headers?.["file_size"]).toBe(String(Buffer.from("FAKE-REEL-MP4-CONTENT").byteLength));
+
+    // Subcode 2207085 cleanly surfaces as api.tierRestricted
+    await expect(client.delete("pub-reel-1")).rejects.toMatchObject({ code: "api.tierRestricted" });
+  });
+
+  it("syncs with expiring signed-URL download + <media_id> dedup, records mediaUnavailableReason on licensed-audio Reels, and uses unified views Insights schema only", async () => {
+    const dir = makeTmp();
+    const postsDir = path.join(dir, "posts");
+    const metadataDir = path.join(dir, "meta");
+    const imagesDir = path.join(dir, "media/images");
+    const videosDir = path.join(dir, "media/videos");
+
+    let mediaDownloads = 0;
+    const insightUrls: string[] = [];
+
+    const client = createInstagramClient({
+      credentials: makeCreds("instagram-login"),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.includes("graph.instagram.com/v25.0/1784140000123/media?")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "ig-photo-1",
+                  media_type: "IMAGE",
+                  media_url: "https://scontent.cdninstagram.com/v/photo1.jpg?oe=111&oh=222&keep=1",
+                  caption: "Sunset",
+                  timestamp: "2026-12-06T10:00:00+0000",
+                  like_count: 15,
+                  comments_count: 2,
+                },
+                {
+                  id: "ig-reel-2",
+                  media_type: "VIDEO",
+                  media_product_type: "REELS",
+                  // Licensed audio reel: Instagram omits media_url!
+                  caption: "Licensed audio reel",
+                  timestamp: "2026-12-07T10:00:00+0000",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/insights?")) {
+          insightUrls.push(url);
+          expect(url).toContain("views");
+          expect(url).not.toContain("impressions");
+          expect(url).not.toContain("plays");
+          return new Response(
+            JSON.stringify({
+              data: [
+                { name: "views", values: [{ value: 500 }] },
+                { name: "reach", values: [{ value: 320 }] },
+                { name: "saved", values: [{ value: 11 }] },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.startsWith("https://scontent.cdninstagram.com/")) {
+          mediaDownloads += 1;
+          return new Response(Buffer.from("IG-JPEG-BYTES"), {
+            status: 200,
+            headers: { "Content-Type": "image/jpeg" },
+          });
+        }
+        return new Response("unexpected: " + url, { status: 500 });
+      },
+    });
+
+    const layout = { postsDir, metadataDir, imagesDir, videosDir };
+    const s1 = await client.sync(layout, { hydrateMetrics: true });
+    expect(s1.discovered).toBe(2);
+    expect(s1.written).toBe(2);
+    expect(s1.mediaDownloaded).toBe(1);
+    expect(s1.mediaUnavailable).toBe(1);
+    expect(mediaDownloads).toBe(1);
+    expect(insightUrls).toHaveLength(2);
+
+    const photoMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-photo-1.meta.json"), "utf8"));
+    expect(photoMeta.media[0].canonicalUrl).toBe("https://scontent.cdninstagram.com/v/photo1.jpg?keep=1");
+    expect(photoMeta.media[0].downloadUrl).toBeUndefined();
+    expect(photoMeta.metrics.views).toBe(500);
+    expect(photoMeta.metrics.saved).toBe(11);
+
+    const reelMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-reel-2.meta.json"), "utf8"));
+    expect(reelMeta.media[0].mediaUnavailableReason).toBe("licensed_audio_or_restricted");
+
+    // 2nd sync with refreshExisting=true: existing photo file skipped with ZERO HTTP requests!
+    const s2 = await client.sync(layout, { refreshExisting: true });
+    expect(s2.mediaDownloaded).toBe(0);
+    expect(s2.mediaSkipped).toBe(1);
+    expect(mediaDownloads).toBe(1);
+  });
+
+  it("wires `pubkit instagram validate` cleanly through CLI", async () => {
+    const out: string[] = [];
+    const code = await runCli(
+      ["instagram", "validate", "--kind", "photo", "--image-url", "https://cdn.example.com/pic.jpg", "--caption", "Hi #pubkit"],
+      undefined,
+      { stdout: (s) => out.push(s), stderr: () => {} },
+    );
+    expect(code).toBe(0);
+    const parsed = JSON.parse(out.join(""));
+    expect(parsed.valid).toBe(true);
+    expect(parsed.metrics.hashtags).toBe(1);
+  });
+});

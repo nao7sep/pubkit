@@ -16,6 +16,8 @@ import {
   type PlatformId,
 } from "./core/index.ts";
 import { runBlueskyCli } from "./platforms/bluesky/cli.ts";
+import { runInstagramCli } from "./platforms/instagram/cli.ts";
+import { runThreadsCli } from "./platforms/threads/cli.ts";
 import { runXCli } from "./platforms/x/cli.ts";
 
 export interface PlatformCliContext {
@@ -93,6 +95,8 @@ function extractGlobalFlags(argv: readonly string[]): {
 const DEFAULT_HANDLERS: Partial<Record<PlatformId, PlatformCliHandler>> = {
   x: runXCli,
   bluesky: runBlueskyCli,
+  threads: runThreadsCli,
+  instagram: runInstagramCli,
 };
 
 export async function runCli(

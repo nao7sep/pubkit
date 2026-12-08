@@ -205,12 +205,14 @@ export class HttpTransport {
     const started = this.now();
 
     try {
-      const response = await this.fetchImpl(url, {
+      const init: RequestInit & { duplex?: "half" } = {
         method,
         headers: options.headers,
         body: options.body,
         signal,
-      });
+        ...(options.body instanceof ReadableStream ? { duplex: "half" } : {}),
+      };
+      const response = await this.fetchImpl(url, init);
 
       const rateLimit = parseRateLimitHeaders(response.headers, this.now());
       if (response.status === 429 && rateLimit?.retryAfterMs && rateLimit.retryAfterMs > 0) {
