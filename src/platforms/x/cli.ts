@@ -309,23 +309,22 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     case "sync": {
       rejectExtraPositionals(pos, 0, "x sync");
       const storage = parseStorage(v as Record<string, unknown>);
-      ctx.writeStdout(
-        await client.sync(storage, {
-          userId: v["user-id"],
-          sinceId: v["since-id"],
-          sinceTime: v["since-time"],
-          untilTime: v["until-time"],
-          cursor: v.cursor,
-          fullSync: v["full-sync"],
-          refreshExisting: v["refresh-existing"],
-          downloadMedia: v["download-media"],
-          includePrivateMetrics,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
+      const result = await client.sync(storage, {
+        userId: v["user-id"],
+        sinceId: v["since-id"],
+        sinceTime: v["since-time"],
+        untilTime: v["until-time"],
+        cursor: v.cursor,
+        fullSync: v["full-sync"],
+        refreshExisting: v["refresh-existing"],
+        downloadMedia: v["download-media"],
+        includePrivateMetrics,
+        maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+        maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(result);
+      return result.itemErrors.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "refresh-metrics": {
       const storage = parseStorage(v as Record<string, unknown>);

@@ -205,14 +205,20 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
+  if (command === "resolve") {
+    rejectExtraPositionals(pos, 1, "bluesky resolve");
+    if (!pos[0]) throw new PubKitError("args.invalid", "resolve requires <handle>.");
+    const publicClient = new BlueskyClient({
+      credentials: { format: "pubkit/bluesky-credentials@1", account: { did: "did:plc:public" } },
+      timeoutMs: intOpt(v["timeout-ms"], "timeout-ms", { min: 1 }),
+      logger: ctx.logger,
+    });
+    ctx.writeStdout({ handle: pos[0], did: await publicClient.resolveHandle(pos[0], ctx.signal) });
+    return CLI_EXIT_CODES.SUCCESS;
+  }
+
   const client = await buildClient(v as Record<string, unknown>, ctx);
   switch (command) {
-    case "resolve": {
-      rejectExtraPositionals(pos, 1, "bluesky resolve");
-      if (!pos[0]) throw new PubKitError("args.invalid", "resolve requires <handle>.");
-      ctx.writeStdout({ handle: pos[0], did: await client.resolveHandle(pos[0], ctx.signal) });
-      return CLI_EXIT_CODES.SUCCESS;
-    }
     case "identity":
       rejectExtraPositionals(pos, 0, "bluesky identity");
       ctx.writeStdout(await client.resolveIdentity(ctx.signal));
@@ -276,19 +282,18 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     case "sync": {
       rejectExtraPositionals(pos, 0, "bluesky sync");
       const storage = parseStorage(v as Record<string, unknown>);
-      ctx.writeStdout(
-        await client.sync(storage, {
-          collection: v.collection,
-          fullSync: v["full-sync"],
-          refreshExisting: v["refresh-existing"],
-          downloadMedia: v["download-media"],
-          hydrateMetrics: v["hydrate-metrics"],
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
+      const result = await client.sync(storage, {
+        collection: v.collection,
+        fullSync: v["full-sync"],
+        refreshExisting: v["refresh-existing"],
+        downloadMedia: v["download-media"],
+        hydrateMetrics: v["hydrate-metrics"],
+        maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+        maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(result);
+      return result.itemErrors.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "refresh-metrics": {
       const storage = parseStorage(v as Record<string, unknown>);

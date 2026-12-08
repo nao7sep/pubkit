@@ -17,6 +17,7 @@ import {
   filterRecentIdsBeforeFetch,
   isFatalSyncError,
   isPubKitError,
+  mergeExistingMediaList,
   normalizeUtcTimestamp,
   persistRefreshedMetrics,
   readSyncState,
@@ -140,6 +141,7 @@ export class InstagramClient {
   private readonly hashtagPolicy: NonNullable<InstagramClientOptions["hashtagPolicy"]>;
   private readonly http: HttpTransport;
   private readonly sessionStore: SessionStore;
+  private readonly uploadTimeoutMs: number;
   private readonly logger?: InstagramClientOptions["logger"];
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -159,6 +161,7 @@ export class InstagramClient {
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
+    this.uploadTimeoutMs = options.timeoutMs ?? 300_000;
     const secrets = collectCredentialSecrets(options.credentials);
     options.logger?.addSecrets(secrets);
     this.http = new HttpTransport({
@@ -290,7 +293,7 @@ export class InstagramClient {
           "Content-Type": "application/octet-stream",
         },
         body: bodyStream,
-        timeoutMs: 300_000,
+        timeoutMs: this.uploadTimeoutMs,
         signal,
       },
     );
@@ -322,7 +325,9 @@ export class InstagramClient {
       } catch (err) {
         const transient =
           isPubKitError(err) &&
-          (err.code === "api.network" || (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+          (err.code === "api.network" ||
+            err.code === "api.timeout" ||
+            (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
         if (!transient || consecutiveTransient >= 2) throw err;
         consecutiveTransient += 1;
       }
@@ -730,27 +735,13 @@ export class InstagramClient {
           | undefined;
         const itemErrors: SyncItemError[] = [];
 
-        let metrics: InstagramMetrics | undefined =
-          item.metrics ?? ((existingMeta ?? existingPost)?.["metrics"] as InstagramMetrics | undefined);
-        if (options.hydrateMetrics) {
-          try {
-            metrics = await this.getInsights(item.id, {
-              mediaProductType: item.mediaProductType,
-              isStory: item.isStory,
-              signal: options.signal,
-            });
-          } catch (err) {
-            if (isFatalSyncError(err)) throw err;
-            const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
-            itemErrors.push({ id: item.id, stage: "metrics", code: pk.code, message: pk.message });
-          }
-        }
-
         let media = item.media;
         let mediaDownloaded = 0;
         let mediaSkipped = 0;
         let mediaUnavailable = 0;
 
+        // Archive media BEFORE fetching Insights so Story Insights errors (e.g. code 10 <5 viewers)
+        // never block Story media archival (fixes #12).
         if (media && media.length > 0) {
           if (wantMedia) {
             const archived = await archiveMediaList({
@@ -781,7 +772,34 @@ export class InstagramClient {
             mediaUnavailable = archived.unavailable;
             itemErrors.push(...archived.errors);
           } else {
-            media = media.map(({ downloadUrl: _drop, ...rest }) => rest);
+            const stripped = media.map(({ downloadUrl: _drop, ...rest }) => rest);
+            media = mergeExistingMediaList(
+              stripped as unknown as Record<string, unknown>[],
+              existingMedia,
+            ) as unknown as InstagramMediaRecord[];
+          }
+        } else if (existingMedia && existingMedia.length > 0) {
+          media = mergeExistingMediaList([], existingMedia) as unknown as InstagramMediaRecord[];
+        }
+
+        let metrics: InstagramMetrics | undefined =
+          item.metrics ?? ((existingMeta ?? existingPost)?.["metrics"] as InstagramMetrics | undefined);
+        if (options.hydrateMetrics) {
+          try {
+            metrics = await this.getInsights(item.id, {
+              mediaProductType: item.mediaProductType,
+              isStory: item.isStory,
+              signal: options.signal,
+            });
+          } catch (err) {
+            // Instagram returns code 10 on Stories with <5 viewers; treat Story code 10 as non-fatal per-item.
+            const isStoryLowViews =
+              item.isStory &&
+              isPubKitError(err) &&
+              (err.details as Record<string, unknown> | undefined)?.["code"] === 10;
+            if (!isStoryLowViews && isFatalSyncError(err)) throw err;
+            const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
+            itemErrors.push({ id: item.id, stage: "metrics", code: pk.code, message: pk.message });
           }
         }
 

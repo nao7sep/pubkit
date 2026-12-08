@@ -9,8 +9,10 @@ import {
   archiveMediaList,
   collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
+  hashCredentialSeed,
   isFatalSyncError,
   isPubKitError,
+  mergeExistingMediaList,
   normalizeText,
   normalizeUtcTimestamp,
   persistRefreshedMetrics,
@@ -182,6 +184,7 @@ export class ThreadsClient {
   private readonly baseUrl: string;
   private readonly http: HttpTransport;
   private readonly sessionStore: SessionStore;
+  private readonly sessionAccountId: string;
   private readonly logger?: ThreadsClientOptions["logger"];
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -204,8 +207,13 @@ export class ThreadsClient {
       now: this.now,
     });
     this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "threads", now: this.now });
-    const acct = this.credentials.account?.userId ?? this.credentials.account?.username;
-    if (acct) this.sessionStore.setBinding({ accountId: acct });
+    // Anchor session binding to immutable credential identity so getMe() never mutates it mid-session (fixes #6 & #7).
+    this.sessionAccountId = this.credentials.account?.userId
+      ? this.credentials.account.userId
+      : this.credentials.account?.username
+        ? `user:${this.credentials.account.username}`
+        : `unbound:${hashCredentialSeed(this.credentials.auth.accessToken)}`;
+    this.sessionStore.setBinding({ accountId: this.sessionAccountId });
   }
 
   validatePost(input: ThreadsPostInput): ValidationResult {
@@ -245,7 +253,7 @@ export class ThreadsClient {
       platformLabel: "Threads",
       grantType: "th_refresh_token",
       allowRefresh: true,
-      accountId: this.cachedUserId ?? this.credentials.account?.username ?? "",
+      accountId: this.sessionAccountId,
       credentialsAuth: this.credentials.auth,
       graphBaseUrl: this.baseUrl,
       http: this.http,
@@ -259,7 +267,7 @@ export class ThreadsClient {
   }
 
   async refreshLongLivedToken(signal?: AbortSignal): Promise<StoredSessionRecord> {
-    const accountId = this.cachedUserId ?? this.credentials.account?.username ?? "";
+    const accountId = this.sessionAccountId;
     return this.sessionStore.ensureSession(
       () => false,
       async (current) => {
@@ -310,7 +318,6 @@ export class ThreadsClient {
     const id = String(data["id"] ?? "");
     if (!id) throw new PubKitError("api.http", "Threads /me response missing id.");
     this.cachedUserId = id;
-    this.sessionStore.setBinding({ accountId: id });
     return {
       id,
       username: String(data["username"] ?? ""),
@@ -348,7 +355,9 @@ export class ThreadsClient {
       } catch (err) {
         const transient =
           isPubKitError(err) &&
-          (err.code === "api.network" || (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+          (err.code === "api.network" ||
+            err.code === "api.timeout" ||
+            (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
         if (!transient || consecutiveTransient >= 2) throw err;
         consecutiveTransient += 1;
       }
@@ -867,8 +876,14 @@ export class ThreadsClient {
             mediaUnavailable = archived.unavailable;
             itemErrors.push(...archived.errors);
           } else {
-            media = media.map(({ downloadUrl: _drop, ...rest }) => rest);
+            const stripped = media.map(({ downloadUrl: _drop, ...rest }) => rest);
+            media = mergeExistingMediaList(
+              stripped as unknown as Record<string, unknown>[],
+              existingMedia,
+            ) as unknown as ThreadsMediaRecord[];
           }
+        } else if (existingMedia && existingMedia.length > 0) {
+          media = mergeExistingMediaList([], existingMedia) as unknown as ThreadsMediaRecord[];
         }
 
         const fullPost: ThreadsPostRecord = {

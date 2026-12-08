@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   PubKitError,
   fsError,
+  isPubKitError,
   throwIfAborted,
   type HttpTransport,
   type RateLimitInfo,
@@ -40,6 +41,7 @@ export interface XMediaUploadDeps {
   auth: XAuthProvider;
   classifyError: (status: number, data: unknown, rateLimit?: RateLimitInfo) => PubKitError;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  uploadTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -154,7 +156,7 @@ async function uploadChunkedMedia(
 
       await xMediaRequest("POST", `${deps.baseUrl}/2/media/upload/${encodeURIComponent(mediaId)}/append`, deps, {
         body: form,
-        timeoutMs: 120_000,
+        timeoutMs: deps.uploadTimeoutMs ?? 120_000,
       });
 
       offset += bytesRead;
@@ -175,6 +177,7 @@ async function uploadChunkedMedia(
 
   // 4. STATUS polling if server returns processing_info
   let polls = 0;
+  let consecutiveTransient = 0;
   while (proc && (proc["state"] === "pending" || proc["state"] === "in_progress")) {
     polls += 1;
     if (polls > 90) {
@@ -183,13 +186,24 @@ async function uploadChunkedMedia(
     const waitSec = typeof proc["check_after_secs"] === "number" ? proc["check_after_secs"] : 3;
     await deps.sleep(Math.max(1, waitSec) * 1000, deps.signal);
 
-    const statusRes = await xMediaRequest(
-      "GET",
-      `${deps.baseUrl}/2/media/upload?command=STATUS&media_id=${encodeURIComponent(mediaId)}`,
-      deps,
-    );
-    const stData = (statusRes["data"] as Record<string, unknown> | undefined) ?? statusRes;
-    proc = stData?.["processing_info"] as Record<string, unknown> | undefined;
+    try {
+      const statusRes = await xMediaRequest(
+        "GET",
+        `${deps.baseUrl}/2/media/upload?command=STATUS&media_id=${encodeURIComponent(mediaId)}`,
+        deps,
+      );
+      consecutiveTransient = 0;
+      const stData = (statusRes["data"] as Record<string, unknown> | undefined) ?? statusRes;
+      proc = stData?.["processing_info"] as Record<string, unknown> | undefined;
+    } catch (err) {
+      const transient =
+        isPubKitError(err) &&
+        (err.code === "api.network" ||
+          err.code === "api.timeout" ||
+          (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+      if (!transient || consecutiveTransient >= 2) throw err;
+      consecutiveTransient += 1;
+    }
   }
 
   if (proc && proc["state"] === "failed") {

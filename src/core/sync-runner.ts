@@ -8,8 +8,9 @@
  * - Zero-diff `sync-state.json` on no-op syncs
  */
 
-import { access } from "node:fs/promises";
-import { readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
+import { createHash } from "node:crypto";
+import { access, readFile } from "node:fs/promises";
+import { codePointCompare, readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
 import { PubKitError, isPubKitError, throwIfAborted } from "./errors.ts";
 import type { HttpTransport } from "./http.ts";
 import {
@@ -138,7 +139,22 @@ export async function archiveMediaList<TMedia extends Record<string, unknown>>(p
     if (exists) {
       skipped += 1;
       const rel = toPosixRelativePath(params.layout.postsDir, destPath);
-      out.push(mergePreservedMediaFields({ ...cleanBase, localPath: rel }, prev));
+      const merged = mergePreservedMediaFields({ ...cleanBase, localPath: rel }, prev);
+      if (merged["sha256"] === undefined || merged["bytes"] === undefined) {
+        try {
+          const buf = await readFile(destPath);
+          const digest = createHash("sha256").update(buf).digest("hex");
+          out.push({
+            ...merged,
+            sha256: typeof merged["sha256"] === "string" ? merged["sha256"] : digest,
+            bytes: typeof merged["bytes"] === "number" ? merged["bytes"] : buf.byteLength,
+          });
+          continue;
+        } catch {
+          // Fall through with merged fields if file became unreadable concurrently.
+        }
+      }
+      out.push(merged);
       continue;
     }
 
@@ -173,7 +189,7 @@ export async function archiveMediaList<TMedia extends Record<string, unknown>>(p
   return { media: out, downloaded, skipped, unavailable, errors };
 }
 
-function mergePreservedMediaFields<T extends Record<string, unknown>>(
+export function mergePreservedMediaFields<T extends Record<string, unknown>>(
   fresh: T,
   prev?: Record<string, unknown>,
 ): T {
@@ -189,6 +205,35 @@ function mergePreservedMediaFields<T extends Record<string, unknown>>(
       ? { mimeType: prev["mimeType"] }
       : {}),
   };
+}
+
+/**
+ * Preserves archived `localPath`, `sha256`, `bytes`, and `mimeType` across `--refresh-existing`
+ * runs even when media downloading is disabled (`wantMedia: false`) or when the upstream API
+ * omits media entries (e.g. Threads omitting `media_url` on a refresh).
+ */
+export function mergeExistingMediaList<TMedia extends Record<string, unknown>>(
+  freshItems: readonly TMedia[],
+  existingItems?: readonly Record<string, unknown>[],
+  getKey?: (item: Record<string, unknown>) => string,
+): TMedia[] {
+  const keyFn =
+    getKey ?? ((obj: Record<string, unknown>) => String(obj["mediaKey"] ?? obj["cid"] ?? obj["id"] ?? ""));
+  if (freshItems.length === 0 && existingItems && existingItems.length > 0) {
+    return existingItems.map((prev) => ({ ...prev }) as TMedia);
+  }
+  if (!existingItems || existingItems.length === 0) {
+    return freshItems.map((item) => ({ ...item }));
+  }
+  const prevByKey = new Map<string, Record<string, unknown>>();
+  for (const prev of existingItems) {
+    const k = keyFn(prev);
+    if (k) prevByKey.set(k, prev);
+  }
+  return freshItems.map((item) => {
+    const k = keyFn(item);
+    return mergePreservedMediaFields({ ...item }, k ? prevByKey.get(k) : undefined);
+  });
 }
 
 export interface RunArchiveSyncParams<TItem> {
@@ -211,6 +256,8 @@ export interface RunArchiveSyncParams<TItem> {
     pagesFetched: number;
     hasMore: boolean;
     nextCursor: string | null;
+    /** True when the caller supplied an explicit bounded window (`sinceId`/`sinceTime`/`untilTime`) so delta watermark must not jump past an unfetched gap. */
+    boundedWindow?: boolean;
   }>;
   getId: (item: TItem) => string;
   getCreatedAt: (item: TItem) => string | null;
@@ -316,16 +363,18 @@ export async function runArchiveSync<TItem>(
         updateSyncAt && (stateChanged || written > 0)
           ? new Date(params.now()).toISOString()
           : (existingState?.lastSyncAt ?? null),
-      knownIds: [...knownIds],
+      knownIds: [...knownIds].sort(codePointCompare),
       ...(Object.keys(knownTimestamps).length > 0 ? { knownTimestamps } : {}),
     };
     await writeSyncState(layout.stateFile, next);
     return next;
   };
 
-  // Never advance delta watermark past truncated older pages unless explicitly safe (prevents S5).
+  // Never advance delta watermark past truncated older pages or explicit bounded windows (prevents S5 / gap skips).
   const canAdvanceWatermark =
-    (params.advanceWatermarkWhenTruncated ?? false) || !fetched.hasMore;
+    !fetched.boundedWindow && ((params.advanceWatermarkWhenTruncated ?? false) || !fetched.hasMore);
+
+  let watermarkBlocked = false;
 
   try {
     for (const { item, createdAt } of ordered) {
@@ -350,6 +399,8 @@ export async function runArchiveSync<TItem>(
       mediaUnavailable += prepared.mediaUnavailable;
       if (prepared.itemErrors.length > 0) {
         itemErrors.push(...prepared.itemErrors);
+        // Stop advancing watermark past this failed item so future `since_id` syncs still re-fetch it.
+        watermarkBlocked = true;
       }
 
       if (metaPath && prepared.metaObject) {
@@ -374,18 +425,26 @@ export async function runArchiveSync<TItem>(
           knownTimestamps[id] = createdAt;
           stateChanged = true;
         }
-        if (canAdvanceWatermark && !fullSync) {
+        if (canAdvanceWatermark && !watermarkBlocked) {
           const nextWm = updateUtcWatermark(watermark, { id, createdAt });
           if (nextWm.newestId !== watermark.newestId || nextWm.newestCreatedAt !== watermark.newestCreatedAt) {
             watermark = nextWm;
             stateChanged = true;
           }
-        } else if (canAdvanceWatermark && fullSync) {
-          const nextWm = updateUtcWatermark(watermark, { id, createdAt });
-          if (nextWm.newestId !== watermark.newestId || nextWm.newestCreatedAt !== watermark.newestCreatedAt) {
-            watermark = nextWm;
-            stateChanged = true;
-          }
+        }
+      }
+    }
+
+    // When a full/untruncated walk completes with zero item errors, also advance watermark across
+    // already-known newest items (skippedKnown) so `--full-sync` recovery un-stalls after truncation.
+    if (canAdvanceWatermark && !watermarkBlocked && itemErrors.length === 0) {
+      for (const item of fetched.items) {
+        const id = params.getId(item);
+        const createdAt = params.getCreatedAt(item);
+        const nextWm = updateUtcWatermark(watermark, { id, createdAt });
+        if (nextWm.newestId !== watermark.newestId || nextWm.newestCreatedAt !== watermark.newestCreatedAt) {
+          watermark = nextWm;
+          stateChanged = true;
         }
       }
     }

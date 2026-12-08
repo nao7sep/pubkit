@@ -279,33 +279,31 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
     case "sync": {
       rejectExtraPositionals(pos, 0, "threads sync");
       const storage = parseStorage(v as Record<string, unknown>);
-      ctx.writeStdout(
-        await client.sync(storage, {
-          includeReplies: !v["no-replies"],
-          includeGhostPosts: v["include-ghost-posts"],
-          since: v.since,
-          until: v.until,
-          fullSync: v["full-sync"],
-          refreshExisting: v["refresh-existing"],
-          downloadMedia: v["download-media"],
-          hydrateMetrics: v["hydrate-metrics"],
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
+      const result = await client.sync(storage, {
+        includeReplies: !v["no-replies"],
+        includeGhostPosts: v["include-ghost-posts"],
+        since: v.since,
+        until: v.until,
+        fullSync: v["full-sync"],
+        refreshExisting: v["refresh-existing"],
+        downloadMedia: v["download-media"],
+        hydrateMetrics: v["hydrate-metrics"],
+        maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+        maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(result);
+      return result.itemErrors.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "refresh-metrics": {
       const storage = parseStorage(v as Record<string, unknown>);
-      ctx.writeStdout(
-        await client.refreshMetrics(storage, {
-          ids: pos.length > 0 ? pos : undefined,
-          recentDays: intOpt(v["recent-days"], "recent-days"),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
+      const result = await client.refreshMetrics(storage, {
+        ids: pos.length > 0 ? pos : undefined,
+        recentDays: intOpt(v["recent-days"], "recent-days"),
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(result);
+      return result.failedIds.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "account-insights": {
       rejectExtraPositionals(pos, 0, "threads account-insights");

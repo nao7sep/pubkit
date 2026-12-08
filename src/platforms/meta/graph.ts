@@ -73,17 +73,24 @@ export function classifyMetaGraphError(
       { httpStatus: status, rateLimit, details: { code, subcode } },
     );
   }
+  if (status === 404 || (code === 100 && subcode === 33)) {
+    return new PubKitError(
+      "api.notFound",
+      `${platformLabel} resource not found (${status}, code ${code ?? "?"}): ${msg}`,
+      { httpStatus: status, rateLimit, details: { code, subcode } },
+    );
+  }
+  if (code === 10 && (subcode === 2108006 || /not enough viewers|insights/i.test(msg))) {
+    return new PubKitError(
+      "api.http",
+      `${platformLabel} insights unavailable (${status}, code 10): ${msg}`,
+      { httpStatus: status, rateLimit, details: { code, subcode } },
+    );
+  }
   if (status === 403 || code === 10 || code === 200) {
     return new PubKitError(
       "auth.scopeMissing",
       `${platformLabel} permission/scope error (${status}, code ${code ?? "?"}): ${msg}`,
-      { httpStatus: status, rateLimit, details: { code, subcode } },
-    );
-  }
-  if (status === 404) {
-    return new PubKitError(
-      "api.notFound",
-      `${platformLabel} resource not found (404): ${msg}`,
       { httpStatus: status, rateLimit, details: { code, subcode } },
     );
   }
@@ -124,6 +131,15 @@ export function parseMetaInsightsMap(data: unknown): Map<string, number> {
     if (typeof val === "number") values.set(entry.name, val);
   }
   return values;
+}
+
+export function isMetaSessionExpired(
+  session: StoredSessionRecord | null,
+  nowMs: number,
+): boolean {
+  if (!session?.expiresAt) return false;
+  const expMs = Date.parse(session.expiresAt);
+  return Number.isFinite(expMs) && nowMs >= expMs;
 }
 
 export function needsMetaProactiveRefresh(
@@ -196,9 +212,17 @@ export async function resolveMetaAccessToken(params: {
 
   try {
     const refreshed = await params.sessionStore.ensureSession(
-      (s) => Boolean(s?.accessToken) && !needsMetaProactiveRefresh(s, params.now()),
+      (s) => {
+        if (!s?.accessToken) return false;
+        const nowMs = params.now();
+        return !isMetaSessionExpired(s, nowMs) && !needsMetaProactiveRefresh(s, nowMs);
+      },
       async (current) => {
-        const tokenToRefresh = current?.accessToken ?? active.accessToken;
+        const nowMs = params.now();
+        const tokenToRefresh =
+          current?.accessToken && !isMetaSessionExpired(current, nowMs)
+            ? current.accessToken
+            : active.accessToken;
         const next = await refreshMetaLongLivedToken({
           platform: params.platform,
           platformLabel: params.platformLabel,

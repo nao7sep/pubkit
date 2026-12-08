@@ -84,6 +84,7 @@ export class XClient {
   private readonly http: HttpTransport;
   private readonly auth: XAuthProvider;
   private readonly logger?: XClientOptions["logger"];
+  private readonly uploadTimeoutMs: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private cachedMe: XUserRecord | null = null;
@@ -92,6 +93,7 @@ export class XClient {
     this.baseUrl = (options.baseUrl ?? DEFAULT_X_BASE_URL).replace(/\/+$/, "");
     this.credentials = options.credentials;
     this.logger = options.logger;
+    this.uploadTimeoutMs = options.timeoutMs ?? 120_000;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
     const secrets = collectCredentialSecrets(options.credentials);
@@ -149,12 +151,25 @@ export class XClient {
       serializedBody = JSON.stringify(options.body);
     }
 
-    const res = await this.http.requestJson<T>(url, {
+    let res = await this.http.requestJson<T>(url, {
       method,
       headers,
       body: serializedBody,
       signal: options.signal,
     });
+    if (res.status === 401 && authHeader.startsWith("Bearer ") && this.auth.canRefreshOAuth2(capability)) {
+      const refreshed = await this.auth.forceRefreshOAuth2OnUnauthorized(
+        authHeader.slice("Bearer ".length),
+        options.signal,
+      );
+      headers["Authorization"] = `Bearer ${refreshed}`;
+      res = await this.http.requestJson<T>(url, {
+        method,
+        headers,
+        body: serializedBody,
+        signal: options.signal,
+      });
+    }
     if (res.status < 200 || res.status >= 300) {
       throw classifyXHttpError(res.status, res.data, this.http.getSecrets(), res.rateLimit);
     }
@@ -216,6 +231,7 @@ export class XClient {
           auth: this.auth,
           classifyError: (s, d, rl) => classifyXHttpError(s, d, this.http.getSecrets(), rl),
           sleep: this.sleep,
+          uploadTimeoutMs: this.uploadTimeoutMs,
           signal,
         });
         mediaIds.push(up.mediaId);
@@ -363,23 +379,35 @@ export class XClient {
     const errors: XPartialApiError[] = [];
     let lastRateLimit: XBatchTweetsResult["rateLimit"];
 
-    for (let i = 0; i < clean.length; i += 100) {
-      const chunk = clean.slice(i, i + 100);
-      // Avoid requesting >30d non_public_metrics / organic_metrics using known timestamps OR Snowflake ID decoding (P7).
-      let requestPrivate = Boolean(options.includePrivateMetrics);
-      if (requestPrivate) {
-        const nowMs = this.now();
-        const allWithin30d = chunk.every((id) => {
-          const ts = options.tweetCreatedAtById?.get(id);
-          const ms = ts ? Date.parse(ts) : (deriveXSnowflakeTimestampMs(id) ?? NaN);
-          if (!Number.isFinite(ms)) return true;
-          return nowMs - ms < THIRTY_DAYS_MS;
-        });
-        if (!allWithin30d) {
-          requestPrivate = false;
+    // Partition <30d vs >=30d IDs BEFORE chunking so one old tweet never suppresses private metrics
+    // for up to 99 recent tweets in the same batch (fixes #10).
+    const batches: Array<{ ids: string[]; requestPrivate: boolean }> = [];
+    if (options.includePrivateMetrics) {
+      const nowMs = this.now();
+      const recentIds: string[] = [];
+      const olderIds: string[] = [];
+      for (const id of clean) {
+        const ts = options.tweetCreatedAtById?.get(id);
+        const ms = ts ? Date.parse(ts) : (deriveXSnowflakeTimestampMs(id) ?? NaN);
+        if (!Number.isFinite(ms) || nowMs - ms < THIRTY_DAYS_MS) {
+          recentIds.push(id);
+        } else {
+          olderIds.push(id);
         }
       }
+      for (let i = 0; i < recentIds.length; i += 100) {
+        batches.push({ ids: recentIds.slice(i, i + 100), requestPrivate: true });
+      }
+      for (let i = 0; i < olderIds.length; i += 100) {
+        batches.push({ ids: olderIds.slice(i, i + 100), requestPrivate: false });
+      }
+    } else {
+      for (let i = 0; i < clean.length; i += 100) {
+        batches.push({ ids: clean.slice(i, i + 100), requestPrivate: false });
+      }
+    }
 
+    for (const { ids: chunk, requestPrivate } of batches) {
       const fields = requestPrivate
         ? [...BASE_TWEET_FIELDS, "non_public_metrics", "organic_metrics"]
         : BASE_TWEET_FIELDS;
@@ -655,22 +683,45 @@ export class XClient {
 
         // Selective media expansion ONLY for tweets with media_keys when media download is enabled (K1 fix).
         if (wantMedia) {
-          const mediaTweetIds = activity.items
-            .filter((t) => (t.mediaKeys?.length ?? 0) > 0 && (refreshExisting || !existingState?.knownIds.includes(t.id)))
-            .map((t) => t.id);
+          const mediaTweets = activity.items.filter(
+            (t) => (t.mediaKeys?.length ?? 0) > 0 && (refreshExisting || !existingState?.knownIds.includes(t.id)),
+          );
+          const mediaTweetIds = mediaTweets.map((t) => t.id);
 
           if (mediaTweetIds.length > 0) {
+            const mediaKeyToTweetIds = new Map<string, string[]>();
+            const expectedMediaKeysByTweetId = new Map<string, string[]>();
+            for (const t of mediaTweets) {
+              const keys = t.mediaKeys ?? [];
+              expectedMediaKeysByTweetId.set(t.id, keys);
+              for (const mk of keys) {
+                const list = mediaKeyToTweetIds.get(mk) ?? [];
+                list.push(t.id);
+                mediaKeyToTweetIds.set(mk, list);
+              }
+            }
+
             const mediaBatch = await this.getTweets(mediaTweetIds, {
               includeMedia: true,
               signal: options.signal,
             });
             for (const mt of mediaBatch.items) {
               if (mt.media) hydratedMediaByTweetId.set(mt.id, mt.media);
+              const expectedKeys = expectedMediaKeysByTweetId.get(mt.id) ?? [];
+              const returnedKeys = new Set((mt.media ?? []).map((m) => m.mediaKey));
+              if (expectedKeys.some((mk) => !returnedKeys.has(mk))) {
+                failedMediaHydrationIds.add(mt.id);
+              }
             }
-            // Track tweets whose media hydration failed or was omitted (P15).
+            // Track tweets whose media hydration failed or was omitted (P15 + #16 media_key errors).
             const returnedSet = new Set(mediaBatch.items.map((m) => m.id));
             for (const err of mediaBatch.errors) {
-              if (err.resourceId) failedMediaHydrationIds.add(err.resourceId);
+              if (err.resourceId) {
+                failedMediaHydrationIds.add(err.resourceId);
+                for (const ownerTweetId of mediaKeyToTweetIds.get(err.resourceId) ?? []) {
+                  failedMediaHydrationIds.add(ownerTweetId);
+                }
+              }
             }
             for (const reqId of mediaTweetIds) {
               if (!returnedSet.has(reqId)) failedMediaHydrationIds.add(reqId);
@@ -678,11 +729,16 @@ export class XClient {
           }
         }
 
+        const boundedWindow = Boolean(
+          options.sinceId || options.sinceTime || options.untilTime || options.cursor,
+        );
+
         return {
           items: activity.items,
           pagesFetched: activity.pagesFetched,
           hasMore: activity.hasMore,
           nextCursor: activity.nextCursor,
+          boundedWindow,
         };
       },
       getId: (t) => t.id,
@@ -815,46 +871,55 @@ export class XClient {
       }
     }
 
-    const batch = await this.getTweets(targetIds, {
-      includePrivateMetrics: options.includePrivateMetrics ?? true,
-      tweetCreatedAtById: createdAtMap,
-      signal: options.signal,
-    });
-
-    const byId = new Map(batch.items.map((t) => [t.id, t]));
-    const notFoundIds = targetIds.filter((id) => !byId.has(id));
     const cutoffMs = options.recentDays !== undefined ? this.now() - options.recentDays * 24 * 60 * 60 * 1000 : null;
-
+    const allNotFoundIds: string[] = [];
+    const allErrors: XPartialApiError[] = [];
     let checked = 0;
     let updated = 0;
     let unchanged = 0;
 
-    for (const fresh of batch.items) {
-      if (cutoffMs !== null && fresh.createdAt) {
-        const ms = Date.parse(fresh.createdAt);
-        if (Number.isFinite(ms) && ms < cutoffMs) continue;
-      }
-      checked += 1;
-
-      const patch: Record<string, unknown> = {
-        ...(fresh.publicMetrics ? { publicMetrics: fresh.publicMetrics } : {}),
-        ...(fresh.nonPublicMetrics ? { nonPublicMetrics: fresh.nonPublicMetrics } : {}),
-        ...(fresh.organicMetrics ? { organicMetrics: fresh.organicMetrics } : {}),
-      };
-
-      const wrote = await persistRefreshedMetrics({
-        layout,
-        id: fresh.id,
-        createdAt: fresh.createdAt,
-        metaPatch: { id: fresh.id, ...patch },
-        inlinePatch: patch,
-        fallbackInlineBase: fresh as unknown as Record<string, unknown>,
+    // Persist each 100-ID chunk immediately so a late batch error never discards earlier billed chunks.
+    for (let i = 0; i < targetIds.length; i += 100) {
+      const chunkIds = targetIds.slice(i, i + 100);
+      const batch = await this.getTweets(chunkIds, {
+        includePrivateMetrics: options.includePrivateMetrics ?? true,
+        tweetCreatedAtById: createdAtMap,
+        signal: options.signal,
       });
-      if (wrote) updated += 1;
-      else unchanged += 1;
+
+      const byId = new Map(batch.items.map((t) => [t.id, t]));
+      for (const id of chunkIds) {
+        if (!byId.has(id)) allNotFoundIds.push(id);
+      }
+      allErrors.push(...batch.errors);
+
+      for (const fresh of batch.items) {
+        if (cutoffMs !== null && fresh.createdAt) {
+          const ms = Date.parse(fresh.createdAt);
+          if (Number.isFinite(ms) && ms < cutoffMs) continue;
+        }
+        checked += 1;
+
+        const patch: Record<string, unknown> = {
+          ...(fresh.publicMetrics ? { publicMetrics: fresh.publicMetrics } : {}),
+          ...(fresh.nonPublicMetrics ? { nonPublicMetrics: fresh.nonPublicMetrics } : {}),
+          ...(fresh.organicMetrics ? { organicMetrics: fresh.organicMetrics } : {}),
+        };
+
+        const wrote = await persistRefreshedMetrics({
+          layout,
+          id: fresh.id,
+          createdAt: fresh.createdAt,
+          metaPatch: { id: fresh.id, ...patch },
+          inlinePatch: patch,
+          fallbackInlineBase: fresh as unknown as Record<string, unknown>,
+        });
+        if (wrote) updated += 1;
+        else unchanged += 1;
+      }
     }
 
-    return { checked, updated, unchanged, notFoundIds, errors: batch.errors };
+    return { checked, updated, unchanged, notFoundIds: allNotFoundIds, errors: allErrors };
   }
 }
 

@@ -18,6 +18,7 @@ import {
   collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
   isPubKitError,
+  mergeExistingMediaList,
   normalizeUtcTimestamp,
   persistRefreshedMetrics,
   readSyncState,
@@ -227,6 +228,7 @@ export class BlueskyClient {
   private readonly http: HttpTransport;
   private readonly sessionStore: SessionStore;
   private readonly logger?: BlueskyClientOptions["logger"];
+  private readonly uploadTimeoutMs: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private resolvedIdentity: ResolvedIdentity | null = null;
@@ -238,6 +240,7 @@ export class BlueskyClient {
     this.videoServiceUrl = (options.videoServiceUrl ?? DEFAULT_VIDEO_SERVICE).replace(/\/+$/, "");
     this.plcDirectoryUrl = (options.plcDirectoryUrl ?? DEFAULT_PLC_DIRECTORY).replace(/\/+$/, "");
     this.logger = options.logger;
+    this.uploadTimeoutMs = options.timeoutMs ?? 300_000;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
     const secrets = collectCredentialSecrets(options.credentials);
@@ -375,6 +378,15 @@ export class BlueskyClient {
           );
         }
 
+        // Prevent sending appPassword to an arbitrary custom PDS on handle-only credentials (#15).
+        const hasPinnedIdentity = Boolean(this.credentials.account.did || this.credentials.account.pdsEndpoint);
+        if (!hasPinnedIdentity && !isBlueskyHostedPds(identity.pdsEndpoint)) {
+          throw new PubKitError(
+            "auth.failed",
+            `Refusing to send appPassword to custom PDS "${identity.pdsEndpoint}" for unpinned handle-only credentials; pin account.did or account.pdsEndpoint in credentials.`,
+          );
+        }
+
         const createRes = await this.http.requestJson<Record<string, unknown>>(
           `${authHost}/xrpc/com.atproto.server.createSession`,
           {
@@ -506,7 +518,7 @@ export class BlueskyClient {
         "Content-Length": String(fileInfo.size),
       },
       body: streamBody,
-      timeoutMs: 300_000,
+      timeoutMs: this.uploadTimeoutMs,
       signal,
     });
 
@@ -546,7 +558,9 @@ export class BlueskyClient {
       } catch (err) {
         const transient =
           isPubKitError(err) &&
-          (err.code === "api.network" || (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+          (err.code === "api.network" ||
+            err.code === "api.timeout" ||
+            (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
         if (!transient || consecutivePollErrors >= 2) throw err;
         consecutivePollErrors += 1;
       }
@@ -666,8 +680,26 @@ export class BlueskyClient {
       ...(embed ? { embed } : {}),
     };
 
-    const rkey = generateTid(this.now());
+    if (input.rkey !== undefined && !/^[a-zA-Z0-9._:~-]{1,512}$/.test(input.rkey)) {
+      throw new PubKitError("args.invalid", `Invalid Bluesky rkey "${input.rkey}".`);
+    }
+    const rkey = input.rkey ?? generateTid(this.now());
     const postUri = `at://${identity.did}/app.bsky.feed.post/${rkey}`;
+
+    const attachRkeyOnAmbiguousError = (err: unknown): never => {
+      if (
+        isPubKitError(err) &&
+        (err.code === "api.timeout" || err.code === "api.network" || (err.code === "api.http" && (err.httpStatus ?? 0) >= 500))
+      ) {
+        throw new PubKitError(err.code, err.message, {
+          httpStatus: err.httpStatus,
+          rateLimit: err.rateLimit,
+          cause: err,
+          details: { ...(err.details ?? {}), rkey, postUri },
+        });
+      }
+      throw err;
+    };
 
     if (input.threadgate || input.postgate) {
       const writes: Array<Record<string, unknown>> = [
@@ -716,20 +748,20 @@ export class BlueskyClient {
         identity.pdsEndpoint,
         "com.atproto.repo.applyWrites",
         { bearer: session.accessToken, body: { repo: identity.did, writes }, signal },
-      );
+      ).catch(attachRkeyOnAmbiguousError);
       const first = data?.results?.[0];
       const uri = first?.uri ?? postUri;
       const cid = first?.cid;
       if (!cid) {
         throw new PubKitError("api.http", `Bluesky applyWrites response missing CID for created post ${uri}.`, {
-          details: { uri },
+          details: { uri, rkey, postUri },
         });
       }
       this.logger?.info("bluesky.post.created", "Created Bluesky post atomically with gates", { uri });
       return normalizeRawRepoPost(uri, cid, postRecord, identity.handle);
     }
 
-    // Pass client-generated TID rkey so ambiguous timeout retries are idempotent/reconcilable (P25).
+    // Pass client-generated or caller-supplied TID rkey so ambiguous timeout retries are idempotent/reconcilable (P25 + #18).
     const { data } = await this.xrpc<{ uri?: string; cid?: string }>(
       "POST",
       identity.pdsEndpoint,
@@ -744,9 +776,11 @@ export class BlueskyClient {
         },
         signal,
       },
-    );
+    ).catch(attachRkeyOnAmbiguousError);
     if (!data?.uri || !data?.cid) {
-      throw new PubKitError("api.http", `Bluesky createRecord response missing uri/cid (expected ${postUri}).`);
+      throw new PubKitError("api.http", `Bluesky createRecord response missing uri/cid (expected ${postUri}).`, {
+        details: { rkey, postUri },
+      });
     }
     this.logger?.info("bluesky.post.created", "Created Bluesky post", { uri: data.uri });
     return normalizeRawRepoPost(data.uri, data.cid, postRecord, identity.handle);
@@ -1185,6 +1219,13 @@ export class BlueskyClient {
           mediaSkipped = archived.skipped;
           mediaUnavailable = archived.unavailable;
           itemErrors = archived.errors;
+        } else if (media && media.length > 0 && existingMedia && existingMedia.length > 0) {
+          // Preserve archived localPath/sha256/bytes on --refresh-existing without media dirs (#4).
+          media = mergeExistingMediaList(
+            media as unknown as Record<string, unknown>[],
+            existingMedia,
+            (m) => String(m["cid"] ?? ""),
+          ) as unknown as BlueskyMediaRecord[];
         }
 
         const prevMetaSource = existingMeta ?? existingPost;
@@ -1254,37 +1295,44 @@ export class BlueskyClient {
       return { checked: 0, updated: 0, unchanged: 0, notFoundUris: [] };
     }
 
-    const views = await this.getPosts(targetUris, options.signal);
-    const byUri = new Map(views.map((v) => [v.uri, v]));
-    const notFoundUris = targetUris.filter((u) => !byUri.has(u));
     const cutoffMs = options.recentDays !== undefined ? this.now() - options.recentDays * 24 * 60 * 60 * 1000 : null;
-
+    const notFoundUris: string[] = [];
     let checked = 0;
     let updated = 0;
     let unchanged = 0;
 
-    for (const fresh of views) {
-      if (cutoffMs !== null && fresh.createdAt) {
-        const ms = Date.parse(fresh.createdAt);
-        if (Number.isFinite(ms) && ms < cutoffMs) continue;
+    // Persist each 25-URI batch immediately so a late failure never discards earlier fetched chunks.
+    for (let i = 0; i < targetUris.length; i += 25) {
+      const chunkUris = targetUris.slice(i, i + 25);
+      const views = await this.getPosts(chunkUris, options.signal);
+      const byUri = new Map(views.map((v) => [v.uri, v]));
+      for (const u of chunkUris) {
+        if (!byUri.has(u)) notFoundUris.push(u);
       }
-      checked += 1;
 
-      const wrote = await persistRefreshedMetrics({
-        layout,
-        id: fresh.rkey,
-        createdAt: fresh.createdAt,
-        metaPatch: {
-          rkey: fresh.rkey,
-          uri: fresh.uri,
-          cid: fresh.cid,
-          ...(fresh.metrics ? { metrics: fresh.metrics } : {}),
-        },
-        inlinePatch: fresh.metrics ? { metrics: fresh.metrics } : {},
-        fallbackInlineBase: fresh as unknown as Record<string, unknown>,
-      });
-      if (wrote) updated += 1;
-      else unchanged += 1;
+      for (const fresh of views) {
+        if (cutoffMs !== null && fresh.createdAt) {
+          const ms = Date.parse(fresh.createdAt);
+          if (Number.isFinite(ms) && ms < cutoffMs) continue;
+        }
+        checked += 1;
+
+        const wrote = await persistRefreshedMetrics({
+          layout,
+          id: fresh.rkey,
+          createdAt: fresh.createdAt,
+          metaPatch: {
+            rkey: fresh.rkey,
+            uri: fresh.uri,
+            cid: fresh.cid,
+            ...(fresh.metrics ? { metrics: fresh.metrics } : {}),
+          },
+          inlinePatch: fresh.metrics ? { metrics: fresh.metrics } : {},
+          fallbackInlineBase: fresh as unknown as Record<string, unknown>,
+        });
+        if (wrote) updated += 1;
+        else unchanged += 1;
+      }
     }
 
     return { checked, updated, unchanged, notFoundUris };

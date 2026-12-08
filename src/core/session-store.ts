@@ -3,8 +3,8 @@
  * OAuth 2.0 / ATProto / Meta tokens, bound to platform + accountId + authMode + endpoint.
  */
 
-import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, open, readFile, stat, unlink, utimes } from "node:fs/promises";
 import path from "node:path";
 import { resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
 import { decodeStoredSecret, encodeObfSecret, warnIfLoosePosixPermissions } from "./credentials.ts";
@@ -21,9 +21,15 @@ export interface StoredSessionRecord {
   authMode?: string;
   accessToken: string;
   refreshToken?: string;
+  /** Short SHA-256 fingerprint of the credentials-file seed token so re-auth overrides dead stored tokens. */
+  credentialFingerprint?: string;
   issuedAt?: string;
   expiresAt?: string;
   endpoint?: string;
+}
+
+export function hashCredentialSeed(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
 }
 
 export interface SessionBinding {
@@ -51,6 +57,7 @@ function encodeSessionForDisk(session: StoredSessionRecord): Buffer {
     ...(session.authMode ? { authMode: session.authMode } : {}),
     accessToken: encodeObfSecret(session.accessToken),
     ...(session.refreshToken ? { refreshToken: encodeObfSecret(session.refreshToken) } : {}),
+    ...(session.credentialFingerprint ? { credentialFingerprint: session.credentialFingerprint } : {}),
     ...(session.issuedAt ? { issuedAt: session.issuedAt } : {}),
     ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     ...(session.endpoint ? { endpoint: session.endpoint } : {}),
@@ -97,23 +104,25 @@ function decodeSessionFromDisk(
   const authMode = typeof obj["authMode"] === "string" ? obj["authMode"] : undefined;
   const endpoint = typeof obj["endpoint"] === "string" ? obj["endpoint"] : undefined;
 
-  if (binding?.accountId && accountId && accountId !== binding.accountId) {
-    throw new PubKitError(
-      "store.invalid",
-      `Session file account mismatch (${filePath}): expected "${binding.accountId}", got "${accountId}". Use a separate --session-file per account.`,
-    );
-  }
-  if (binding?.authMode && authMode && authMode !== binding.authMode) {
-    throw new PubKitError(
-      "store.invalid",
-      `Session file authMode mismatch (${filePath}): expected "${binding.authMode}", got "${authMode}".`,
-    );
-  }
-  if (binding?.endpoint && endpoint && endpoint !== binding.endpoint) {
-    throw new PubKitError(
-      "store.invalid",
-      `Session file endpoint mismatch (${filePath}): expected "${binding.endpoint}", got "${endpoint}".`,
-    );
+  if (binding) {
+    if (binding.accountId !== undefined && accountId !== binding.accountId) {
+      throw new PubKitError(
+        "store.invalid",
+        `Session file account mismatch (${filePath}): expected "${binding.accountId}", got "${accountId}". Use a separate --session-file per account.`,
+      );
+    }
+    if (binding.authMode !== undefined && authMode !== binding.authMode) {
+      throw new PubKitError(
+        "store.invalid",
+        `Session file authMode mismatch (${filePath}): expected "${binding.authMode}", got "${authMode ?? ""}".`,
+      );
+    }
+    if (binding.endpoint !== undefined && endpoint !== binding.endpoint) {
+      throw new PubKitError(
+        "store.invalid",
+        `Session file endpoint mismatch (${filePath}): expected "${binding.endpoint}", got "${endpoint ?? ""}".`,
+      );
+    }
   }
 
   const accessToken = decodeStoredSecret(obj["accessToken"]);
@@ -130,6 +139,8 @@ function decodeSessionFromDisk(
     authMode,
     accessToken,
     refreshToken,
+    credentialFingerprint:
+      typeof obj["credentialFingerprint"] === "string" ? obj["credentialFingerprint"] : undefined,
     issuedAt: typeof obj["issuedAt"] === "string" ? obj["issuedAt"] : undefined,
     expiresAt: typeof obj["expiresAt"] === "string" ? obj["expiresAt"] : undefined,
     endpoint,
@@ -188,22 +199,23 @@ export class SessionStore {
   }
 
   private assertMatchesBinding(session: StoredSessionRecord): void {
-    if (this.binding?.accountId && session.accountId && session.accountId !== this.binding.accountId) {
+    if (!this.binding) return;
+    if (this.binding.accountId !== undefined && session.accountId !== this.binding.accountId) {
       throw new PubKitError(
         "store.invalid",
         `Session account mismatch: expected "${this.binding.accountId}", got "${session.accountId}".`,
       );
     }
-    if (this.binding?.authMode && session.authMode && session.authMode !== this.binding.authMode) {
+    if (this.binding.authMode !== undefined && session.authMode !== this.binding.authMode) {
       throw new PubKitError(
         "store.invalid",
-        `Session authMode mismatch: expected "${this.binding.authMode}", got "${session.authMode}".`,
+        `Session authMode mismatch: expected "${this.binding.authMode}", got "${session.authMode ?? ""}".`,
       );
     }
-    if (this.binding?.endpoint && session.endpoint && session.endpoint !== this.binding.endpoint) {
+    if (this.binding.endpoint !== undefined && session.endpoint !== this.binding.endpoint) {
       throw new PubKitError(
         "store.invalid",
-        `Session endpoint mismatch: expected "${this.binding.endpoint}", got "${session.endpoint}".`,
+        `Session endpoint mismatch: expected "${this.binding.endpoint}", got "${session.endpoint ?? ""}".`,
       );
     }
   }
@@ -288,13 +300,7 @@ export class SessionStore {
             throw new PubKitError("store.invalid", `Session lock path is a directory: ${lockPath}`);
           }
           if (this.now() - info.mtimeMs > this.staleLockMs) {
-            const staleTrash = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
-            try {
-              await rename(lockPath, staleTrash);
-              await unlink(staleTrash).catch(() => {});
-            } catch {
-              // Another waiter won the stale takeover; fall through to deadline/sleep below.
-            }
+            await this.tryReapStaleLock(lockPath, info.ino);
           }
         } catch (statErr) {
           if (statErr instanceof PubKitError) throw statErr;
@@ -317,9 +323,18 @@ export class SessionStore {
       }
     }
 
+    // Refresh lockfile mtime periodically while held so legitimately slow refreshes are never reaped as stale.
+    const heartbeatMs = Math.max(1_000, Math.floor(this.staleLockMs / 3));
+    const heartbeat = setInterval(() => {
+      const nowDate = new Date(this.now());
+      void utimes(lockPath, nowDate, nowDate).catch(() => {});
+    }, heartbeatMs);
+    heartbeat.unref?.();
+
     try {
       return await fn();
     } finally {
+      clearInterval(heartbeat);
       // Only remove the lockfile if we still own it (never unlink a successor's lock).
       try {
         const currentOwner = (await readFile(lockPath, "utf8")).trim();
@@ -329,6 +344,46 @@ export class SessionStore {
       } catch {
         // Lock already gone.
       }
+    }
+  }
+
+  /**
+   * Serializes stale-lock reaping behind an exclusive `.reap` lock and re-verifies both
+   * inode and staleness before unlinking so a waiter can never remove a freshly acquired lock.
+   */
+  private async tryReapStaleLock(lockPath: string, expectedIno: number): Promise<void> {
+    const reapPath = `${lockPath}.reap`;
+    let reapFh: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      reapFh = await open(reapPath, "wx", 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        // Reap an abandoned .reap lock only if it is itself stale.
+        try {
+          const reapInfo = await stat(reapPath);
+          if (this.now() - reapInfo.mtimeMs > this.staleLockMs) {
+            await unlink(reapPath).catch(() => {});
+          }
+        } catch {
+          // Ignore race.
+        }
+      }
+      return;
+    }
+    try {
+      const freshInfo = await stat(lockPath);
+      if (
+        !freshInfo.isDirectory() &&
+        freshInfo.ino === expectedIno &&
+        this.now() - freshInfo.mtimeMs > this.staleLockMs
+      ) {
+        await unlink(lockPath).catch(() => {});
+      }
+    } catch {
+      // Lock already removed or replaced.
+    } finally {
+      await reapFh.close().catch(() => {});
+      await unlink(reapPath).catch(() => {});
     }
   }
 }

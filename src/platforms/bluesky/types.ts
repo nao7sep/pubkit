@@ -95,6 +95,8 @@ export interface BlueskyPostInput {
   external?: BlueskyExternalCardInput;
   threadgate?: BlueskyThreadgateInput;
   postgate?: BlueskyPostgateInput;
+  /** Optional caller-supplied ATProto record key (TID) for idempotent post retries (#18). */
+  rkey?: string;
   createdAt?: string;
 }
 

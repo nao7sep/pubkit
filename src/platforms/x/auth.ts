@@ -7,6 +7,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import {
   PubKitError,
   SESSION_FORMAT,
+  hashCredentialSeed,
   redactString,
   type HttpTransport,
   type SessionStore,
@@ -73,6 +74,7 @@ export class XAuthProvider {
   private readonly baseUrl: string;
   private readonly http: HttpTransport;
   private readonly sessionStore?: SessionStore;
+  private readonly sessionAccountId: string;
   private readonly now: () => number;
 
   constructor(options: {
@@ -87,10 +89,30 @@ export class XAuthProvider {
     this.http = options.http;
     this.sessionStore = options.sessionStore;
     this.now = options.now ?? (() => Date.now());
-    const acct = this.credentials.account?.userId ?? this.credentials.account?.username;
-    if (acct && this.sessionStore) {
-      this.sessionStore.setBinding({ accountId: acct });
+    // Always bind a non-empty accountId so accounts omitting `account` cannot share a session file (#6).
+    this.sessionAccountId =
+      this.credentials.account?.userId ??
+      this.credentials.account?.username ??
+      `unbound:${hashCredentialSeed(
+        this.credentials.oauth2?.refreshToken ??
+          this.credentials.oauth2?.accessToken ??
+          this.credentials.oauth2?.clientId ??
+          "x",
+      )}`;
+    if (this.sessionStore) {
+      this.sessionStore.setBinding({ accountId: this.sessionAccountId });
     }
+  }
+
+  canRefreshOAuth2(capability: XAuthCapability): boolean {
+    const o2 = this.credentials.oauth2;
+    if (!o2?.refreshToken || !o2.clientId) return false;
+    if (capability === "oauth2-only") return true;
+    if (capability === "app-or-read-any") {
+      return !this.credentials.app?.bearerToken;
+    }
+    // For read-any / user-any, oauth1 takes precedence when configured.
+    return !this.credentials.oauth1;
   }
 
   async resolveAuthHeader(
@@ -176,7 +198,8 @@ export class XAuthProvider {
       );
     }
 
-    const accountId = this.credentials.account?.userId ?? this.credentials.account?.username ?? "";
+    const accountId = this.sessionAccountId;
+    const credRefreshFingerprint = o2.refreshToken ? hashCredentialSeed(o2.refreshToken) : undefined;
     const seedFromCreds = (): StoredSessionRecord | null =>
       o2.accessToken
         ? {
@@ -185,6 +208,7 @@ export class XAuthProvider {
             accountId,
             accessToken: o2.accessToken,
             refreshToken: o2.refreshToken,
+            credentialFingerprint: credRefreshFingerprint,
             expiresAt: o2.expiresAt,
           }
         : null;
@@ -204,6 +228,12 @@ export class XAuthProvider {
     const session = await this.sessionStore.ensureSession(
       (s) => {
         const credSeed = seedFromCreds();
+        const credsRotated = Boolean(
+          credRefreshFingerprint &&
+            s?.credentialFingerprint &&
+            s.credentialFingerprint !== credRefreshFingerprint,
+        );
+        if (credsRotated) return false;
         // If credentials have a fresher unexpired access token than the stored session, use it.
         if (credSeed && this.isSessionFresh(credSeed) && (!s || !this.isSessionFresh(s))) {
           return false;
@@ -212,12 +242,52 @@ export class XAuthProvider {
       },
       async (current) => {
         const credSeed = seedFromCreds();
-        if (credSeed && this.isSessionFresh(credSeed) && (!current || !this.isSessionFresh(current))) {
+        const credsRotated = Boolean(
+          credRefreshFingerprint &&
+            current?.credentialFingerprint &&
+            current.credentialFingerprint !== credRefreshFingerprint,
+        );
+        if (credSeed && this.isSessionFresh(credSeed) && (credsRotated || !current || !this.isSessionFresh(current))) {
           this.http.addSecrets([credSeed.accessToken, ...(credSeed.refreshToken ? [credSeed.refreshToken] : [])]);
           return credSeed;
         }
-        const refreshTok = current?.refreshToken ?? o2.refreshToken;
-        return this.refreshOAuth2Token(refreshTok, accountId);
+        // When user re-authenticated and updated credentials.json with a new refreshToken, prefer it over a dead stored token (#14).
+        const refreshTok = credsRotated ? o2.refreshToken : (current?.refreshToken ?? o2.refreshToken);
+        return this.refreshOAuth2Token(refreshTok, accountId, credRefreshFingerprint);
+      },
+      signal,
+    );
+    this.http.addSecrets([session.accessToken, ...(session.refreshToken ? [session.refreshToken] : [])]);
+    return session.accessToken;
+  }
+
+  /**
+   * Reactive 401 refresh for OAuth 2.0 sessions (including credentials that omitted `expiresAt`, #14).
+   * Still requires a file-backed SessionStore so single-use refresh tokens are persisted atomically.
+   */
+  async forceRefreshOAuth2OnUnauthorized(
+    failedAccessToken: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const o2 = this.credentials.oauth2;
+    if (!o2?.refreshToken || !o2.clientId) {
+      throw new PubKitError("auth.failed", "X OAuth 2.0 request returned 401 and no refresh token is configured.");
+    }
+    if (!this.sessionStore || !this.sessionStore.hasFile()) {
+      throw new PubKitError(
+        "auth.missing",
+        "X OAuth 2.0 access token was rejected (401) and needs refresh, which consumes a single-use refresh token; pass --session-file <path> so the rotated refresh token is persisted safely.",
+      );
+    }
+    const credRefreshFingerprint = hashCredentialSeed(o2.refreshToken);
+    const session = await this.sessionStore.ensureSession(
+      (s) => Boolean(s?.accessToken) && s!.accessToken !== failedAccessToken && this.isSessionFresh(s),
+      async (current) => {
+        const credsRotated = Boolean(
+          current?.credentialFingerprint && current.credentialFingerprint !== credRefreshFingerprint,
+        );
+        const refreshTok = credsRotated ? o2.refreshToken : (current?.refreshToken ?? o2.refreshToken);
+        return this.refreshOAuth2Token(refreshTok, this.sessionAccountId, credRefreshFingerprint);
       },
       signal,
     );
@@ -232,6 +302,7 @@ export class XAuthProvider {
   private async refreshOAuth2Token(
     refreshToken: string | undefined,
     accountId: string,
+    credentialFingerprint?: string,
   ): Promise<StoredSessionRecord> {
     const o2 = this.credentials.oauth2;
     if (!refreshToken || !o2?.clientId) {
@@ -297,6 +368,7 @@ export class XAuthProvider {
       accountId,
       accessToken,
       refreshToken: nextRefresh,
+      ...(credentialFingerprint ? { credentialFingerprint } : {}),
       issuedAt: new Date(this.now()).toISOString(),
       expiresAt: new Date(this.now() + expiresIn * 1000).toISOString(),
     };

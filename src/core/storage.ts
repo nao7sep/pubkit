@@ -152,17 +152,17 @@ export async function readSyncState(
     );
   }
   const storedAccountId = typeof obj["accountId"] === "string" ? obj["accountId"] : "";
-  if (opts.accountId && storedAccountId && storedAccountId !== opts.accountId) {
+  if (opts.accountId !== undefined && storedAccountId !== opts.accountId) {
     throw new PubKitError(
       "store.invalid",
       `Sync state account mismatch for ${stateFile}: expected "${opts.accountId}", got "${storedAccountId}". Use a separate --state-file per account.`,
     );
   }
   const storedScope = typeof obj["scope"] === "string" ? obj["scope"] : undefined;
-  if (opts.scope !== undefined && storedScope !== undefined && storedScope !== opts.scope) {
+  if (opts.scope !== storedScope) {
     throw new PubKitError(
       "store.invalid",
-      `Sync state scope mismatch for ${stateFile}: expected "${opts.scope}", got "${storedScope}". Use a separate --state-file per collection.`,
+      `Sync state scope mismatch for ${stateFile}: expected "${opts.scope ?? "(default)"}", got "${storedScope ?? "(default)"}". Use a separate --state-file per collection.`,
     );
   }
 
