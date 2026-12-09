@@ -447,10 +447,16 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const feed = await client.getFeed("https://bsky.app/profile/discover.bsky.social/feed/whats-hot");
     expect(feed.items).toEqual([]);
 
-    // delete rejects non-post collection AT-URIs (L2)
+    // delete rejects non-post collections and invalid ATProto rkeys before hitting the network.
     await expect(
       client.delete("at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.repost/3krep1"),
     ).rejects.toSatisfy((err: unknown) => err instanceof Error && err.message.includes("app.bsky.feed.post"));
+    await expect(client.delete("")).rejects.toMatchObject({ code: "args.invalid" });
+    await expect(client.delete(".")).rejects.toMatchObject({ code: "args.invalid" });
+    await expect(client.delete("..")).rejects.toMatchObject({ code: "args.invalid" });
+    await expect(
+      client.delete("at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/."),
+    ).rejects.toMatchObject({ code: "args.invalid" });
   });
 
   it("wires `pubkit bluesky validate` through CLI cleanly", async () => {

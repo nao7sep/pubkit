@@ -80,8 +80,8 @@ const IG_COMMAND_HELP: Record<string, CommandHelpSpec> = {
   validate: { usage: "validate [options]", summary: "Validate caption, hashtags, JPEG/aspect-ratio, and video limits offline" },
   post: { usage: "post [options]", summary: "Publish photo, carousel (--file), reel, or trial-reel (--dry-run supported)" },
   delete: { usage: "delete <media-id> [options]", summary: "Delete an Instagram media post" },
-  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON sync + expiring signed-URL media archival" },
-  "refresh-metrics": { usage: "refresh-metrics --dir <root> [media-id...] [options]", summary: "Refresh post-April 2025 unified views Insights schema" },
+  sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON sync + expiring signed-URL media archival" },
+  "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [media-id...] [options]", summary: "Refresh post-April 2025 unified views Insights schema" },
   "account-insights": { usage: "account-insights [options]", summary: "Fetch daily account-level Instagram Insights" },
   "discover-profile": { usage: "discover-profile <username> [options]", summary: "Lookup a public Business/Creator profile via business_discovery" },
   "hashtag-search": { usage: "hashtag-search <tag> [options]", summary: "Search top/recent hashtag media (30 unique hashtags per 7 days)" },
@@ -150,7 +150,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  const allowed = ALLOWED_FLAGS[command];
+  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
   if (!allowed) {
     throw new PubKitError("args.invalid", `Unknown instagram command "${command}". Run "pubkit instagram --help".`);
   }

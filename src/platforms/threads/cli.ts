@@ -81,8 +81,8 @@ const THREADS_COMMAND_HELP: Record<string, CommandHelpSpec> = {
   post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
   thread: { usage: "thread [--file <items.json> | <items.json>] [options]", summary: "Publish a pre-validated reply chain from JSON file" },
   delete: { usage: "delete <media-id> [options]", summary: "Delete a Threads post (100/24h quota)" },
-  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON sync (posts + replies) + media archival" },
-  "refresh-metrics": { usage: "refresh-metrics --dir <root> [media-id...] [options]", summary: "Refresh post insights (saves is always null/unsupported)" },
+  sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON sync (posts + replies) + media archival" },
+  "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [media-id...] [options]", summary: "Refresh post insights (saves is always null/unsupported)" },
   "account-insights": { usage: "account-insights [options]", summary: "Fetch account-level Threads insights" },
   search: { usage: "search <query> [options]", summary: "Keyword/tag search with media-type and date filters" },
   profile: { usage: "profile <username> [options]", summary: "Lookup a public profile (>=100 followers)" },
@@ -140,7 +140,7 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
     return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  const allowed = ALLOWED_FLAGS[command];
+  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
   if (!allowed) {
     throw new PubKitError("args.invalid", `Unknown threads command "${command}". Run "pubkit threads --help".`);
   }

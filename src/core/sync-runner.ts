@@ -370,7 +370,7 @@ export async function runArchiveSync<TItem>(
     return next;
   };
 
-  // Never advance delta watermark past truncated older pages or explicit bounded windows (prevents S5 / gap skips).
+  // Never advance delta watermark past truncated older pages or explicit bounded windows (prevents gap skips).
   const canAdvanceWatermark =
     !fetched.boundedWindow && ((params.advanceWatermarkWhenTruncated ?? false) || !fetched.hasMore);
 
@@ -481,7 +481,7 @@ export async function runArchiveSync<TItem>(
 
 /**
  * Safely merges updated metrics into an existing post or metadata file without ever overwriting
- * unreadable/corrupt archive files with partial stubs (fixes S7).
+ * unreadable/corrupt archive files with partial stubs.
  */
 export async function persistRefreshedMetrics(params: {
   layout: ResolvedStorageLayout;

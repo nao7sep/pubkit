@@ -41,7 +41,7 @@ Commands:
   post                   Publish a single post (--dry-run validates without sending)
   thread                 Publish a pre-validated self-reply thread from JSON file
   delete <uri|rkey>      Delete a post by AT-URI or rkey
-  get <at-uri...>        Fetch 1–25 hydrated posts + engagement metrics
+  get <at-uri...>        Fetch hydrated posts + engagement metrics (auto-batched in groups of 25)
   sync                   Idempotent Canonical JSON sync + lossless getBlob media archival
   refresh-metrics        Refresh engagement metrics in batches of 25 AT-URIs
   search <query>         Search Bluesky posts (author, lang, domain, tag, date, sort)
@@ -79,9 +79,9 @@ const BSKY_COMMAND_HELP: Record<string, CommandHelpSpec> = {
   post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
   thread: { usage: "thread [--file <items.json> | <items.json>] [options]", summary: "Publish a pre-validated self-reply thread from JSON file" },
   delete: { usage: "delete <at-uri|rkey> [options]", summary: "Delete an app.bsky.feed.post record by AT-URI or rkey" },
-  get: { usage: "get <at-uri...> [options]", summary: "Fetch 1-25 hydrated posts and engagement metrics" },
-  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON sync + lossless getBlob media archival" },
-  "refresh-metrics": { usage: "refresh-metrics --dir <root> [at-uri...] [options]", summary: "Refresh engagement metrics in batches of 25 AT-URIs" },
+  get: { usage: "get <at-uri...> [options]", summary: "Fetch hydrated posts and engagement metrics (auto-batched in groups of 25)" },
+  sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON sync + lossless getBlob media archival" },
+  "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [at-uri...] [options]", summary: "Refresh engagement metrics in batches of 25 AT-URIs" },
   search: { usage: "search <query> [options]", summary: "Search Bluesky posts with author, lang, domain, tag, and date filters" },
   feed: { usage: "feed <bsky-feed-url|at-uri> [options]", summary: "Fetch posts from a custom feed generator" },
   "list-feed": { usage: "list-feed <list-at-uri> [options]", summary: "Fetch posts from a Bluesky list" },
@@ -92,7 +92,7 @@ const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   validate: new Set(["text", "text-file", "lang", "tag", "image", "alt", "no-file-check"]),
-  resolve: new Set(COMMON_FLAGS),
+  resolve: new Set(["timeout-ms"]),
   identity: new Set(COMMON_FLAGS),
   post: new Set([...COMMON_FLAGS, "text", "text-file", "lang", "tag", "image", "alt", "dry-run", "no-file-check"]),
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
@@ -148,7 +148,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  const allowed = ALLOWED_FLAGS[command];
+  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
   if (!allowed) {
     throw new PubKitError("args.invalid", `Unknown bluesky command "${command}". Run "pubkit bluesky --help".`);
   }

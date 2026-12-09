@@ -206,26 +206,59 @@ describe("JsonlLogger and CLI runner", () => {
     ).toThrowError();
   });
 
-  it("prints per-subcommand --help with option documentation across all four platforms", async () => {
-    const cases: Array<[string[], string[]]> = [
-      [["x", "sync", "--help"], ["pubkit x sync", "--dir <path>", "--no-download-media", "--include-private-metrics"]],
-      [["x", "search", "--help"], ["pubkit x search", "--archive", "--sort-order"]],
-      [["bluesky", "search", "--help"], ["pubkit bluesky search", "--author", "--lang", "--tag"]],
-      [["threads", "post", "--help"], ["pubkit threads post", "--topic-tag", "--reply-control", "--dry-run"]],
-      [["instagram", "post", "--help"], ["pubkit instagram post", "--video-path", "--first-comment", "--hashtag-policy"]],
-    ];
+  it("prints per-subcommand --help across all 41 subcommands, rejects prototype-key commands with exit 2, and never leaks extra positionals to logs", async () => {
+    const allCommands: Record<string, string[]> = {
+      x: ["validate", "me", "post", "thread", "delete", "get", "sync", "refresh-metrics", "search", "list-tweets", "resolve-user"],
+      bluesky: ["validate", "resolve", "identity", "post", "thread", "delete", "get", "sync", "refresh-metrics", "search", "feed", "list-feed"],
+      threads: ["validate", "me", "post", "thread", "delete", "sync", "refresh-metrics", "account-insights", "search", "profile"],
+      instagram: ["validate", "post", "delete", "sync", "refresh-metrics", "account-insights", "discover-profile", "hashtag-search"],
+    };
 
-    for (const [argv, expectedSnippets] of cases) {
+    for (const [platform, commands] of Object.entries(allCommands)) {
+      for (const command of commands) {
+        let stderr = "";
+        const code = await runCli([platform, command, "--help"], undefined, {
+          stderr: (s) => {
+            stderr += s;
+          },
+        });
+        expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
+        expect(stderr).toContain(`pubkit ${platform} ${command}`);
+        expect(stderr).toContain("Options:");
+        expect(stderr).toContain("-h, --help");
+      }
+    }
+
+    // Prototype-key command names must exit 2 (usage error), never exit 1 via TypeError.
+    for (const [platform, badCmd] of [
+      ["x", "constructor"],
+      ["bluesky", "toString"],
+      ["threads", "valueOf"],
+      ["instagram", "__proto__"],
+    ] as const) {
       let stderr = "";
-      const code = await runCli(argv, undefined, {
+      const code = await runCli([platform, badCmd, "--help"], undefined, {
         stderr: (s) => {
           stderr += s;
         },
       });
-      expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-      for (const snippet of expectedSnippets) {
-        expect(stderr).toContain(snippet);
-      }
+      expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+      expect(stderr).toContain("args.invalid");
     }
+
+    // Extra positional draft text must never leak into stderr or --log-file diagnostics.
+    const dir = await makeTempDir();
+    const logFile = path.join(dir, "usage.jsonl");
+    const draftLeak = "PRIVATE-DRAFT-CAPTION-DO-NOT-LOG";
+    let errOut = "";
+    const code = await runCli(["--log-file", logFile, "instagram", "validate", draftLeak], undefined, {
+      stderr: (s) => {
+        errOut += s;
+      },
+    });
+    expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    expect(errOut).not.toContain(draftLeak);
+    const logged = await readFile(logFile, "utf8");
+    expect(logged).not.toContain(draftLeak);
   });
 });

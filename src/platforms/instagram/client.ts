@@ -385,7 +385,7 @@ export class InstagramClient {
 
     this.logger?.info("instagram.post.created", "Published Instagram media", { id: pub.id, kind: input.kind });
 
-    // Isolate optional post-publish firstComment so a failure NEVER hides the already-published pub.id (S13).
+    // Isolate optional post-publish firstComment so a failure never hides the already-published pub.id.
     let firstCommentId: string | undefined;
     let firstCommentError: { code: string; message: string } | undefined;
     if (input.firstComment?.trim()) {

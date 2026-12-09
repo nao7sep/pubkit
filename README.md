@@ -2,13 +2,13 @@
 
 A zero-runtime-dependency Node.js / TypeScript CLI and library for deterministic social media publishing, thread composition, curation discovery, and idempotent local archiving across four official-API platforms: **X**, **Bluesky**, **Threads**, and **Instagram**.
 
-PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, and Git-friendly Canonical JSON local archives with zero duplicate media downloads.
+PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, and Git-friendly Canonical JSON local archives with per-post media deduplication.
 
 > **Official APIs only:** PubKit interacts exclusively with documented official APIs. It does not scrape web sessions or automate browsers, and it ships as a source-only Node.js/TypeScript repository (no npm registry package or OS binary installer).
 
 ## Requirements
 
-- **Node.js `>=24.15.0`** (uses built-in `fetch`, `util.parseArgs`, and native TypeScript stripping)
+- **Node.js `>=24.15.0`** (uses built-in `fetch` and `util.parseArgs`)
 
 ## Quickstart
 
@@ -30,7 +30,7 @@ node dist/cli.js x validate --text "Hello from PubKit!"
 node dist/cli.js bluesky validate --text "Hello from PubKit!" --lang en
 ```
 
-Every platform supports offline `validate` and `post --dry-run` / `thread --dry-run` to check platform-specific length rules, URL/emoji weighting, media constraints, and normalized payloads before calling any API.
+Every platform supports offline `validate` and `post --dry-run` (plus `thread --dry-run` on X, Bluesky, and Threads) to check platform-specific length rules, URL/emoji weighting, media constraints, and normalized payloads before calling any API.
 
 ### 2. Configure credentials and run authenticated commands
 
@@ -67,8 +67,8 @@ node dist/cli.js x sync --help
 
 | Platform | Authentication | Core Capabilities | Notable Platform Limits |
 | --- | --- | --- | --- |
-| **X** (`x`) | OAuth 1.0a user context + optional App Bearer | `validate`, `me`, `post`, `thread`, `delete`, `get`, `sync`, `refresh-metrics`, `search` (recent & `--archive`), `list-tweets`, `resolve-user` | X API reads/writes are billed per request; `non_public_metrics` / `organic_metrics` cover posts up to 30 days old. |
-| **Bluesky** (`bluesky`) | App Password + automatic DID/PDS discovery | `validate`, `resolve`, `identity`, `post` (images & local MP4 video), `thread`, `delete`, `get`, `sync` (lossless `getBlob`), `refresh-metrics`, `search`, `feed`, `list-feed` | Pass `--session-file` to reuse JWTs and avoid login rate limits; `delete` is scoped to `app.bsky.feed.post`. |
+| **X** (`x`) | OAuth 1.0a user context + optional App Bearer | `validate`, `me`, `post`, `thread`, `delete`, `get`, `sync`, `refresh-metrics`, `search` (recent & `--archive`), `list-tweets`, `resolve-user` | X API reads are billed per resource returned and writes per request; `non_public_metrics` / `organic_metrics` cover posts up to 30 days old. |
+| **Bluesky** (`bluesky`) | App Password + automatic DID/PDS discovery | `validate`, `resolve`, `identity`, `post` (images), `thread` (images & local MP4 video via JSON/library), `delete`, `get`, `sync` (lossless `getBlob`), `refresh-metrics`, `search`, `feed`, `list-feed` | Pass `--session-file` to reuse JWTs and avoid login rate limits; `delete` is scoped to `app.bsky.feed.post`. |
 | **Threads** (`threads`) | OAuth 2.0 + proactive 60-day token refresh | `validate`, `me`, `post`, `thread`, `delete`, `sync` (posts + replies), `refresh-metrics`, `account-insights`, `search`, `profile` | In Meta Development Mode, `search` is scoped to your own tester posts and `profile` requires App Review / Advanced Access; `saves` is unavailable (`null`). |
 | **Instagram** (`instagram`) | Facebook Login (`graph.facebook.com` + `rupload.facebook.com`) | `validate`, `post` (photo + `--first-comment`, carousel, local MP4/MOV `reel`, `trial-reel`), `delete`, `sync`, `refresh-metrics` (unified `views`), `account-insights`, `discover-profile`, `hashtag-search` | `trial-reel` requires 1,000+ followers; `hashtag-search` requires Meta App Review (`Instagram Public Content Access`). |
 
@@ -82,7 +82,7 @@ Passing `--dir <root>` derives a standard layout:
 <root>/
 ├── posts/<YYYY>/<MM>/<id>.json       # Canonical post text & structure (no volatile fetchedAt)
 ├── meta/<YYYY>/<MM>/<id>.json        # Volatile metrics & media records (kept separate from posts/)
-├── media/<YYYY>/<MM>/<postId>.<ext>  # Flat downloaded media (<postId>-<mediaId>.<ext> for multi-media)
+├── media/<YYYY>/<MM>/<postId>.<ext>  # Flat downloaded media (<postId>-<mediaId>.<ext> when mediaId != postId)
 └── sync-state.json                   # Watermarks and known IDs (account- and scope-bound)
 ```
 

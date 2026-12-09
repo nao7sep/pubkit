@@ -32,7 +32,7 @@ describe("repository public boundary", () => {
     const files = stdout
       .split("\n")
       .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !deleted.has(line));
+      .filter((line) => line.length > 0);
 
     expect(files.length).toBeGreaterThan(0);
 
@@ -41,7 +41,11 @@ describe("repository public boundary", () => {
 
     for (const rel of files) {
       if (rel === selfRel || rel.endsWith("package-lock.json")) continue;
-      const content = await readFile(path.join(REPO_ROOT, rel), "utf8");
+      // If a tracked file is deleted on disk but still in the Git index, scan the indexed content
+      // so a staged forbidden path cannot slip past the boundary check.
+      const content = deleted.has(rel)
+        ? execFileSync("git", ["show", `:${rel}`], { cwd: REPO_ROOT, encoding: "utf8" })
+        : await readFile(path.join(REPO_ROOT, rel), "utf8");
       for (const pattern of FORBIDDEN_PATTERNS) {
         if (pattern.test(content)) {
           violations.push(`${rel} matched ${pattern}`);

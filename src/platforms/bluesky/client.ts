@@ -276,7 +276,7 @@ export class BlueskyClient {
 
   /**
    * Resolves account DID + HTTPS PDS endpoint, preferring permanent `did` over `handle`.
-   * Cross-checks `alsoKnownAs` when resolving from an unpinned handle (S3) and resolves the
+   * Cross-checks `alsoKnownAs` when resolving from an unpinned handle and resolves the
    * real shard PDS even if credentials specified the `bsky.social` entryway.
    */
   async resolveIdentity(signal?: AbortSignal): Promise<ResolvedIdentity> {
@@ -368,7 +368,7 @@ export class BlueskyClient {
           );
         }
 
-        // Prevent sending appPassword to an arbitrary custom PDS on handle-only (or bsky.social entryway-only) credentials (#15).
+        // Prevent sending appPassword to an arbitrary custom PDS on handle-only (or bsky.social entryway-only) credentials.
         const hasPinnedIdentity = Boolean(
           this.credentials.account.did ||
             (this.credentials.account.pdsEndpoint && !isBlueskyEntrywayHost(this.credentials.account.pdsEndpoint)),
@@ -787,32 +787,30 @@ export class BlueskyClient {
     signal?: AbortSignal,
   ): Promise<{ rkey: string; collection: "app.bsky.feed.post"; deleted: boolean }> {
     const targetCollection = "app.bsky.feed.post" as const;
-    let rkey = uriOrRkey.trim();
-    if (!rkey) {
+    const rawTarget = uriOrRkey.trim();
+    if (!rawTarget) {
       throw new PubKitError("args.invalid", "Bluesky delete requires a non-empty AT-URI or rkey.");
     }
-    const parsedUri = rkey.startsWith("at://") ? parseAtUri(rkey) : undefined;
+    const parsedUri = rawTarget.startsWith("at://") ? parseAtUri(rawTarget) : undefined;
     if (parsedUri && parsedUri.collection !== targetCollection) {
       throw new PubKitError(
         "args.invalid",
         `Only "${targetCollection}" posts can be deleted (got collection "${parsedUri.collection}").`,
       );
     }
-    if (!parsedUri && /[/?#\\]|\.\./.test(rkey)) {
+    const rkey = parsedUri ? parsedUri.rkey : rawTarget;
+    if (rkey === "." || rkey === ".." || !/^[A-Za-z0-9._:~-]{1,512}$/.test(rkey)) {
       throw new PubKitError("args.invalid", `Invalid Bluesky rkey: "${uriOrRkey}"`);
     }
 
     const identity = await this.resolveIdentity(signal);
     const session = await this.ensureSession(signal);
 
-    if (parsedUri) {
-      if (parsedUri.repo !== identity.did) {
-        throw new PubKitError(
-          "args.invalid",
-          `Cannot delete AT-URI belonging to "${parsedUri.repo}" using account "${identity.did}".`,
-        );
-      }
-      rkey = parsedUri.rkey;
+    if (parsedUri && parsedUri.repo !== identity.did) {
+      throw new PubKitError(
+        "args.invalid",
+        `Cannot delete AT-URI belonging to "${parsedUri.repo}" using account "${identity.did}".`,
+      );
     }
 
     await this.xrpc("POST", identity.pdsEndpoint, "com.atproto.repo.deleteRecord", {
@@ -1134,7 +1132,7 @@ export class BlueskyClient {
           mediaUnavailable = archived.unavailable;
           itemErrors = archived.errors;
         } else if (media && media.length > 0 && existingMedia && existingMedia.length > 0) {
-          // Preserve archived localPath/sha256/bytes on --refresh-existing without media dirs (#4).
+          // Preserve archived localPath/sha256/bytes on --refresh-existing without media dirs.
           media = mergeExistingMediaList(
             media as unknown as Record<string, unknown>[],
             existingMedia,

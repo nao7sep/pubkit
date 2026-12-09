@@ -33,7 +33,7 @@ afterEach(async () => {
 });
 
 describe("Follow-up Claude review regressions", () => {
-  it("#1, #2, #3: X watermark respects bounded windows, failed older items, and full-sync recovery across skippedKnown", async () => {
+  it("X watermark respects bounded windows, failed older items, and full-sync recovery across skippedKnown", async () => {
     const dir = await makeTempDir("pubkit-x-wm-");
     const postsDir = path.join(dir, "posts");
     const imagesDir = path.join(dir, "images");
@@ -90,17 +90,17 @@ describe("Follow-up Claude review regressions", () => {
       },
     });
 
-    // Run 1: item 200 fails media hydration via media_key error (#16) -> watermark MUST stay at 100 (NOT jump to 300, #2)!
+    // Run 1: item 200 fails media hydration via media_key error -> watermark MUST stay at 100 (NOT jump to 300).
     const r1 = await client.sync({ postsDir, imagesDir });
     expect(r1.itemErrors.length).toBeGreaterThan(0);
     expect(r1.state.newestId).toBe("100");
     expect(r1.state.knownIds).toEqual(["100", "300"]);
 
-    // Run 2 (bounded explicit sinceId=250): MUST NOT advance watermark past unfetched gap (#1)!
+    // Run 2 (bounded explicit sinceId=250): MUST NOT advance watermark past unfetched gap.
     const rBounded = await client.sync({ postsDir }, { sinceId: "250" });
     expect(rBounded.state.newestId).toBe("100");
 
-    // Run 3 (full-sync recovery once media works): 300 is skippedKnown, 200 succeeds -> watermark advances to 300 (#3)!
+    // Run 3 (full-sync recovery once media works): 300 is skippedKnown, 200 succeeds -> watermark advances to 300.
     failOldMedia = false;
     const r3 = await client.sync({ postsDir, imagesDir }, { fullSync: true });
     expect(r3.itemErrors).toHaveLength(0);
@@ -108,7 +108,7 @@ describe("Follow-up Claude review regressions", () => {
     expect(r3.state.knownIds).toEqual(["100", "200", "300"]);
   });
 
-  it("#4 & #5: Bluesky sync scope isolation and --refresh-existing preserving media metadata without mediaDir", async () => {
+  it("Bluesky sync scope isolation and --refresh-existing preserving media metadata without mediaDir", async () => {
     const dir = await makeTempDir("pubkit-bsky-scope-");
     const postsDir = path.join(dir, "posts");
     const stateFile = path.join(postsDir, "sync-state.json");
@@ -123,12 +123,12 @@ describe("Follow-up Claude review regressions", () => {
       knownIds: ["rk1"],
     });
 
-    // Default posts state (scope: undefined) MUST reject threadgate scope (#5).
+    // Default posts state (scope: undefined) MUST reject threadgate scope.
     await expect(
       readSyncState(stateFile, { platform: "bluesky", accountId: "did:plc:abc", scope: "app.bsky.feed.threadgate" }),
     ).rejects.toMatchObject({ code: "store.invalid" });
 
-    // Preserve archived localPath/sha256/bytes when refreshing without media directories (#4).
+    // Preserve archived localPath/sha256/bytes when refreshing without media directories.
     const bskyDir = path.join(dir, "bsky");
     const imgDir = path.join(dir, "bsky-img");
     const blobBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
@@ -178,12 +178,12 @@ describe("Follow-up Claude review regressions", () => {
     expect(postJson.media?.[0]?.bytes).toBe(blobBytes.length);
   });
 
-  it("#6, #7, #8: Threads username-only credentials survive getMe() + refresh, expired session file is bypassed, and unbound accounts cannot mix sessions", async () => {
+  it("Threads username-only credentials survive getMe() + refresh, expired session file is bypassed, and unbound accounts cannot mix sessions", async () => {
     const dir = await makeTempDir("pubkit-th-sess-");
     const sessionFile = path.join(dir, "session.json");
     const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
 
-    // Pre-write an EXPIRED session bound to user:alice; credentials have a fresh token inside 7d refresh window (#8).
+    // Pre-write an EXPIRED session bound to user:alice; credentials have a fresh token inside 7d refresh window.
     const preStore = new SessionStore({ platform: "threads", sessionFile, now: () => nowMs });
     await preStore.save({
       format: SESSION_FORMAT,
@@ -226,14 +226,14 @@ describe("Follow-up Claude review regressions", () => {
       },
     });
 
-    // Must refresh using VALID_CREDS_TOKEN (NOT EXPIRED_TOKEN, #8), and subsequent call after getMe() MUST NOT throw store.invalid (#7)!
+    // Must refresh using VALID_CREDS_TOKEN (NOT EXPIRED_TOKEN), and subsequent call after getMe() MUST NOT throw store.invalid.
     const me1 = await client.getMe();
     const me2 = await client.getMe();
     expect(me1.id).toBe("99999");
     expect(me2.id).toBe("99999");
     expect(refreshedWithTokens).toEqual(["VALID_CREDS_TOKEN"]);
 
-    // Another account omitting `account` block MUST fail binding check when reusing the same session file (#6).
+    // Another account omitting `account` block MUST fail binding check when reusing the same session file.
     const otherClient = new ThreadsClient({
       credentials: {
         format: "pubkit/threads-credentials@1",
@@ -246,7 +246,7 @@ describe("Follow-up Claude review regressions", () => {
     await expect(otherClient.getMe()).rejects.toMatchObject({ code: "store.invalid" });
   });
 
-  it("#9 & #12: Meta code 100/subcode 33 maps to api.notFound, and subcode 2108006 archives media without aborting sync", async () => {
+  it("Meta code 100/subcode 33 maps to api.notFound, and subcode 2108006 archives media without aborting sync", async () => {
     const err = classifyMetaGraphError(
       "Threads",
       400,
@@ -305,7 +305,7 @@ describe("Follow-up Claude review regressions", () => {
     expect(syncRes.itemErrors[0]?.stage).toBe("metrics");
   });
 
-  it("#10: X partitions <30d vs >=30d tweets for private metrics before chunking", async () => {
+  it("X partitions <30d vs >=30d tweets for private metrics before chunking", async () => {
     const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
     const batchFields: string[] = [];
     const client = new XClient({
@@ -340,13 +340,13 @@ describe("Follow-up Claude review regressions", () => {
       tweetCreatedAtById: createdAtMap,
     });
     expect(res.items.map((t) => t.id).sort()).toEqual(["1", "2"]);
-    // Recent ID 1 MUST request non_public_metrics while old ID 2 is partitioned into its own batch without it (#10).
+    // Recent ID 1 MUST request non_public_metrics while old ID 2 is partitioned into its own batch without it.
     expect(batchFields.some((f) => f.startsWith("1:") && f.includes("non_public_metrics"))).toBe(true);
     expect(batchFields.some((f) => f.startsWith("2:") && !f.includes("non_public_metrics"))).toBe(true);
   });
 
-  it("#15, #17, #18: Bluesky refuses appPassword on unpinned custom PDS, supports caller rkey + timeout details, and URL regexes handle Japanese/TLD boundaries", async () => {
-    // #15: handle-only credentials resolving to a custom non-bsky PDS MUST refuse createSession.
+  it("Bluesky refuses appPassword on unpinned custom PDS, supports caller rkey + timeout details, and URL regexes handle Japanese/TLD boundaries", async () => {
+    // Handle-only credentials resolving to a custom non-bsky PDS MUST refuse createSession.
     const evilClient = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
@@ -376,7 +376,7 @@ describe("Follow-up Claude review regressions", () => {
     });
     await expect(evilClient.ensureSession()).rejects.toMatchObject({ code: "auth.failed" });
 
-    // #18: caller-supplied rkey & timeout error carries rkey + postUri.
+    // Caller-supplied rkey & timeout error carries rkey + postUri.
     const timeoutClient = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
@@ -401,7 +401,7 @@ describe("Follow-up Claude review regressions", () => {
       details: { rkey: "3kcustomrkey1", postUri: "at://did:plc:ok/app.bsky.feed.post/3kcustomrkey1" },
     });
 
-    // #17: URL regexes on X and Threads
+    // URL regexes on X and Threads.
     const jpX = computeXWeightedLength("詳細はhttps://example.com/guide");
     expect(jpX.urls).toEqual(["https://example.com/guide"]);
     expect(computeXWeightedLength("See vite.config.ts").urls).toEqual([]);
@@ -410,7 +410,7 @@ describe("Follow-up Claude review regressions", () => {
     expect(extractUniqueLinks("Visit example.co.uk/a")).toEqual(["https://example.co.uk/a"]);
   });
 
-  it("#13: CLI returns exit code 5 on partial failure (e.g. Threads refresh-metrics with failedIds)", async () => {
+  it("CLI returns exit code 5 on partial failure (e.g. Threads refresh-metrics with failedIds)", async () => {
     const dir = await makeTempDir("pubkit-cli-exit5-");
     const credsPath = path.join(dir, "threads-creds.json");
     const postsDir = path.join(dir, "posts");
@@ -447,10 +447,10 @@ describe("Follow-up Claude review regressions", () => {
     }
   });
 
-  it("#11, N4, #15-entryway: dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
+  it("dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
     const dir = await makeTempDir("pubkit-pass2-");
 
-    // #11: Mid-stream network error in downloadBinaryAtomic MUST throw api.network (NOT fatal fs.failed)!
+    // Mid-stream network error in downloadBinaryAtomic MUST throw api.network (NOT fatal fs.failed).
     const http = new HttpTransport({
       fetch: async () => {
         const failingStream = new ReadableStream<Uint8Array>({
@@ -475,7 +475,7 @@ describe("Follow-up Claude review regressions", () => {
     );
     expect(permErr.code).toBe("auth.scopeMissing");
 
-    // #15-entryway: handle + https://bsky.social (no did) resolving to custom PDS MUST still refuse appPassword!
+    // Handle + https://bsky.social (no did) resolving to custom PDS MUST still refuse appPassword.
     const entrywayClient = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",

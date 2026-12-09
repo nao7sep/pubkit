@@ -364,7 +364,7 @@ export class XClient {
     let lastRateLimit: XBatchTweetsResult["rateLimit"];
 
     // Partition <30d vs >=30d IDs BEFORE chunking so one old tweet never suppresses private metrics
-    // for up to 99 recent tweets in the same batch (fixes #10).
+    // for up to 99 recent tweets in the same batch.
     const batches: Array<{ ids: string[]; requestPrivate: boolean }> = [];
     if (options.includePrivateMetrics) {
       const nowMs = this.now();
@@ -648,7 +648,7 @@ export class XClient {
           signal: options.signal,
         });
 
-        // Selective media expansion ONLY for tweets with media_keys when media download is enabled (K1 fix).
+        // Selective media expansion ONLY for tweets with media_keys when media download is enabled.
         if (wantMedia) {
           const mediaTweets = activity.items.filter(
             (t) => (t.mediaKeys?.length ?? 0) > 0 && (refreshExisting || !existingState?.knownIds.includes(t.id)),
@@ -756,11 +756,11 @@ export class XClient {
           mediaUnavailable = archived.unavailable;
           itemErrors.push(...archived.errors);
         } else if (!media && existingMedia) {
-          // Preserve previously archived media metadata when re-syncing without media dirs (S6).
+          // Preserve previously archived media metadata when re-syncing without media dirs.
           media = existingMedia as unknown as XMediaRecord[];
         }
 
-        // Preserve unrecoverable >30d private/organic metrics if missing on refresh (S6).
+        // Preserve unrecoverable >30d private/organic metrics if missing on refresh.
         const prevMetaSource = existingMeta ?? existingPost;
         const publicMetrics = item.publicMetrics ?? (prevMetaSource?.["publicMetrics"] as XPostRecord["publicMetrics"]);
         const nonPublicMetrics =

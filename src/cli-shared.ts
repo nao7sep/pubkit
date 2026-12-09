@@ -42,8 +42,8 @@ export const SHARED_FLAG_HELP: Record<string, string> = {
   "no-download-media": "--no-download-media          Skip media binary downloads even when --dir/--media-dir is set",
   "hydrate-metrics": "--hydrate-metrics            Fetch engagement metrics/insights during sync",
   "recent-days": "--recent-days <n>            Only refresh locally synced posts from the last <n> days",
-  "max-items": "--max-items <n>              Stop after collecting at most <n> items",
-  "max-pages": "--max-pages <n>              Stop after fetching at most <n> API pages",
+  "max-items": "--max-items <n>              Target max items per stream (already-fetched pages are kept)",
+  "max-pages": "--max-pages <n>              Max API pages to fetch (Threads sync applies per posts/replies stream)",
   "dry-run": "--dry-run                    Validate locally and print normalized input without calling the API",
   "no-file-check": "--no-file-check              Skip local media file existence/size checks during validation",
   "delay-ms": "--delay-ms <ms>              Delay between consecutive thread posts in milliseconds",
@@ -114,9 +114,10 @@ export function rejectExtraPositionals(
   command: string,
 ): void {
   if (positionals.length > maxAllowed) {
+    const extraCount = positionals.length - maxAllowed;
     throw new PubKitError(
       "args.invalid",
-      `Command "${command}" received unexpected extra positional argument(s): ${positionals.slice(maxAllowed).join(" ")}`,
+      `Command "${command}" received ${extraCount} unexpected extra positional argument(s) (expected at most ${maxAllowed}).`,
     );
   }
 }

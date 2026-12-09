@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 describe("Phase 2 security, data-loss, and protocol regressions", () => {
-  it("S2: rejects reusing SessionStore or SyncState across different accounts or authModes", async () => {
+  it("rejects reusing SessionStore or SyncState across different accounts or authModes", async () => {
     const dir = makeTmp();
     const sessionFile = path.join(dir, "sess.json");
     const storeA = new SessionStore({ platform: "instagram", sessionFile, binding: { accountId: "111", authMode: "instagram-login" } });
@@ -68,7 +68,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     });
   });
 
-  it("S3: rejects non-HTTPS Bluesky PDS endpoints and unverified handle->DID redirects", async () => {
+  it("rejects non-HTTPS Bluesky PDS endpoints and unverified handle->DID redirects", async () => {
     const httpClient = createBlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
@@ -102,7 +102,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     await expect(unpinnedClient.resolveIdentity()).rejects.toMatchObject({ code: "auth.failed" });
   });
 
-  it("S5/S6/S7/M7: preserves archived sha256/metrics on re-sync, throws on corrupt JSON in refreshMetrics, never advances since_id on truncation, and keeps zero-diff sync-state on no-op", async () => {
+  it("preserves archived sha256/metrics on re-sync, throws on corrupt JSON in refreshMetrics, never advances since_id on truncation, and keeps zero-diff sync-state on no-op", async () => {
     const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
     const metadataDir = path.join(dir, "meta");
@@ -162,7 +162,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     });
 
     const layout = { postsDir, metadataDir, imagesDir };
-    // Truncated sync (hasMore=true) must NOT advance newestId watermark past older unfetched pages (S5)!
+    // Truncated sync (hasMore=true) must NOT advance newestId watermark past older unfetched pages.
     const rTrunc = await client.sync(layout, { maxPages: 1, downloadMedia: true, includePrivateMetrics: true });
     expect(rTrunc.hasMore).toBe(true);
     expect(rTrunc.state.newestId).toBeNull();
@@ -173,7 +173,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(meta1.media[0].sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(meta1.nonPublicMetrics.impressionCount).toBe(99);
 
-    // Re-sync with refreshExisting & without includePrivateMetrics MUST preserve sha256 AND nonPublicMetrics (S6)!
+    // Re-sync with refreshExisting & without includePrivateMetrics MUST preserve sha256 AND nonPublicMetrics.
     hasNextToken = false;
     const rRefresh = await client.sync(layout, { refreshExisting: true, downloadMedia: true });
     expect(rRefresh.mediaSkipped).toBe(1);
@@ -188,12 +188,12 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(rNoop.written).toBe(0);
     expect(readFileSync(path.join(postsDir, "sync-state.json"), "utf8")).toBe(stateBefore);
 
-    // Corrupt meta JSON MUST throw store.invalid in refreshMetrics instead of overwriting with a stub (S7)!
+    // Corrupt meta JSON MUST throw store.invalid in refreshMetrics instead of overwriting with a stub.
     writeFileSync(metaPath, "{ broken json");
     await expect(client.refreshMetrics(layout, { ids: ["2001"] })).rejects.toMatchObject({ code: "store.invalid" });
   });
 
-  it("S8/S11/S12/P12: redacts percent-encoded Bearer & oauth_consumer_key, rejects --dry-run on delete and --text on instagram post, infers trial-reel for --trial-strategy", async () => {
+  it("redacts percent-encoded Bearer & oauth_consumer_key, rejects --dry-run on delete and --text on instagram post, infers trial-reel for --trial-strategy", async () => {
     const redacted = redactString(
       'Authorization: Bearer AAAA%2B%2F%3Dsecret999 OAuth oauth_consumer_key="CK_LIVE_123", oauth_signature="SIG_456"',
     );
@@ -202,14 +202,14 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(redacted).not.toContain("SIG_456");
     expect(redacted).toContain(REDACTED);
 
-    // S11: --dry-run on delete must fail with exit 2 (not execute live!)
+    // --dry-run on delete must fail with exit 2 (not execute live).
     const deleteDryCode = await runCli(["x", "delete", "123", "--dry-run"], undefined, {
       stdout: () => {},
       stderr: () => {},
     });
     expect(deleteDryCode).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
 
-    // S12: --text on instagram post must fail with exit 2 (not publish empty caption!)
+    // --text on instagram post must fail with exit 2 (not publish empty caption).
     const igTextCode = await runCli(
       ["instagram", "validate", "--image-url", "https://cdn.example.com/a.jpg", "--text", "Wrong flag"],
       undefined,
@@ -217,7 +217,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     );
     expect(igTextCode).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
 
-    // S12: --trial-strategy without --kind infers trial-reel (never silently publishes a public Reel!)
+    // --trial-strategy without --kind infers trial-reel (never silently publishes a public Reel).
     const igOut: string[] = [];
     const igTrialCode = await runCli(
       ["instagram", "validate", "--video-url", "https://cdn.example.com/v.mp4", "--trial-strategy", "MANUAL"],
@@ -231,7 +231,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(validateInstagramPost({ kind: "unknown" as never }).valid).toBe(false);
   });
 
-  it("S13/P5: Instagram preserves live pub.id when firstComment fails and uses Story-safe insights metrics", async () => {
+  it("Instagram preserves live pub.id when firstComment fails and uses Story-safe insights metrics", async () => {
     const fbClient = createInstagramClient({
       credentials: {
         format: "pubkit/instagram-credentials@1",
@@ -273,7 +273,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(res.firstCommentError?.code).toBe("auth.scopeMissing");
   });
 
-  it("P2/P9/P22: handles Meta proactive refresh fallback, unversioned refresh URL, CJK URLs, and case-sensitive Threads paths", async () => {
+  it("handles Meta proactive refresh fallback, unversioned refresh URL, CJK URLs, and case-sensitive Threads paths", async () => {
     // X bare domains, flags, keycaps, and copyright symbol weighting.
     const xLen = computeXWeightedLength("Check example.com/test 🇯🇵 1️⃣ ©");
     expect(xLen.urls).toEqual(["example.com/test"]);
@@ -320,7 +320,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(seenRefreshUrl).toMatch(/^https:\/\/graph\.threads\.net\/refresh_access_token\?/);
     expect(seenRefreshUrl).not.toContain("/v1.0/refresh_access_token");
 
-    // K5: case-insensitive stripVolatileUrlQuery + S15 verbatim canonicalJson + __proto__ safety
+    // Case-insensitive stripVolatileUrlQuery, verbatim canonicalJson, and __proto__ safety.
     expect(stripVolatileUrlQuery("https://cdn.test/a.jpg?x-amz-signature=abc&Keep=1")).toBe("https://cdn.test/a.jpg?Keep=1");
     expect(canonicalJson({ text: "神", obf: encodeObfSecret("abc") })).toContain('"text": "神"');
   });

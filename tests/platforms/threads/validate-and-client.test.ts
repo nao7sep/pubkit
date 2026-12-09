@@ -253,6 +253,11 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(s2.mediaSkipped).toBe(1);
     expect(mediaDownloads).toBe(1);
     expect(JSON.parse(readFileSync(sessionFile, "utf8")).format).toBe(SESSION_FORMAT);
+
+    // delete rejects empty, reserved "me", and traversal IDs before hitting the network.
+    await expect(client.delete("")).rejects.toMatchObject({ code: "args.invalid" });
+    await expect(client.delete("me")).rejects.toMatchObject({ code: "args.invalid" });
+    await expect(client.delete("../123")).rejects.toMatchObject({ code: "args.invalid" });
   });
 
   it("rejects removed/unsupported post and carousel fields and publishes self-reply threads cleanly", async () => {

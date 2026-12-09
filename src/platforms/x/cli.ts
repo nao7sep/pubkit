@@ -39,12 +39,12 @@ Commands:
   post                Publish a single post (--dry-run validates without sending)
   thread              Publish a pre-validated self-reply thread from JSON file
   delete <id>         Delete a post by ID
-  get <id...>         Fetch 1–100 posts by ID (with optional metrics/media)
+  get <id...>         Fetch posts by ID (auto-batched in groups of 100)
   sync                Idempotent Canonical JSON local sync with StorageLayout
   refresh-metrics     Refresh volatile metrics on locally synced posts
   search <query>      Search recent (7d) or --archive posts
   list-tweets <id>    Fetch posts from an X List
-  resolve-user <u...> Resolve 1–100 usernames to IDs
+  resolve-user <u...> Resolve usernames to IDs (auto-batched in groups of 100)
 
 Common options:
   --credentials <path>   Path to pubkit/x-credentials@1 JSON (or PUBKIT_X_CREDENTIALS_FILE)
@@ -65,7 +65,7 @@ const X_FLAG_HELP: Record<string, string> = {
   "long-form": "--long-form                  Allow long-form Premium post length (>280 weighted chars)",
   file: "--file <items.json>          Path to JSON array of XPostInput items for thread",
   "include-media": "--include-media              Include attached media metadata/URLs",
-  "include-private-metrics": "--include-private-metrics    Include non_public_metrics / organic_metrics (<=30d)",
+  "include-private-metrics": "--include-private-metrics    Include non_public_metrics / organic_metrics (<=30d; default: off for get/sync, on for refresh-metrics)",
   "no-include-private-metrics": "--no-include-private-metrics Exclude non_public_metrics / organic_metrics",
   "user-id": "--user-id <id>               Target X numeric user ID (defaults to credentials/me)",
   "since-id": "--since-id <id>              Return tweets strictly newer than <id>",
@@ -81,12 +81,12 @@ const X_COMMAND_HELP: Record<string, CommandHelpSpec> = {
   post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
   thread: { usage: "thread [--file <items.json> | <items.json>] [options]", summary: "Publish a pre-validated self-reply thread from JSON file" },
   delete: { usage: "delete <tweet-id> [options]", summary: "Delete a post by numeric ID" },
-  get: { usage: "get <tweet-id...> [options]", summary: "Fetch 1-100 posts by ID" },
-  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON local sync with StorageLayout" },
-  "refresh-metrics": { usage: "refresh-metrics --dir <root> [tweet-id...] [options]", summary: "Refresh volatile metrics on locally synced posts" },
+  get: { usage: "get <tweet-id...> [options]", summary: "Fetch posts by ID (auto-batched in groups of 100)" },
+  sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON local sync with StorageLayout" },
+  "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [tweet-id...] [options]", summary: "Refresh volatile metrics on locally synced posts" },
   search: { usage: "search <query> [options]", summary: "Search recent (7d) or --archive posts" },
   "list-tweets": { usage: "list-tweets <list-id> [options]", summary: "Fetch posts from an X List" },
-  "resolve-user": { usage: "resolve-user <username...> [options]", summary: "Resolve 1-100 usernames to numeric IDs" },
+  "resolve-user": { usage: "resolve-user <username...> [options]", summary: "Resolve usernames to numeric IDs (auto-batched in groups of 100)" },
 };
 
 const COMMON_FLAGS = ["credentials", "timeout-ms"];
@@ -144,7 +144,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  const allowed = ALLOWED_FLAGS[command];
+  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
   if (!allowed) {
     throw new PubKitError("args.invalid", `Unknown x command "${command}". Run "pubkit x --help".`);
   }

@@ -14,7 +14,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify tag matches package.json version
         shell: bash
@@ -33,7 +33,7 @@ jobs:
           node_ver="$(node -p "const m = String(require('./package.json').engines?.node ?? '').match(/\d+\.\d+\.\d+/); if (!m) process.exit(1); m[0]")"
           echo "version=${node_ver}" >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ steps.node-version.outputs.version }}
           cache: npm
