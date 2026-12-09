@@ -102,7 +102,7 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
     expect(dualEmbed.valid).toBe(false);
     expect(dualEmbed.issues.some((i) => i.code === "bluesky.embed.mutuallyExclusive")).toBe(true);
 
-    // Removed/unsupported fields in JSON thread files must fail pre-flight rather than being silently dropped (M1).
+    // Removed/unsupported fields in JSON thread files must fail pre-flight rather than being silently dropped.
     const removedGate = validateBlueskyPost({
       text: "Hello",
       threadgate: { allowFollowing: true },

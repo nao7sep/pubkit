@@ -11,6 +11,7 @@ import {
 import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
+  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -19,6 +20,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
 import { InstagramClient } from "./client.ts";
@@ -48,7 +50,42 @@ Commands:
 Common options:
   --credentials <path>        Path to pubkit/instagram-credentials@1 JSON (or PUBKIT_INSTAGRAM_CREDENTIALS_FILE)
   --timeout-ms <ms>           Per-request timeout in milliseconds
+
+Run "pubkit instagram <command> --help" for command-specific options.
 `;
+
+const IG_FLAG_HELP: Record<string, string> = {
+  credentials: "--credentials <path>         Path to pubkit/instagram-credentials@1 JSON (or PUBKIT_INSTAGRAM_CREDENTIALS_FILE)",
+  kind: "--kind <kind>                photo | carousel | reel | trial-reel",
+  caption: "--caption <string>           Post caption text (<=2200 chars)",
+  "caption-file": "--caption-file <path|->      Read caption text from UTF-8 file (or '-' for stdin)",
+  "image-url": "--image-url <https-url>      Public HTTPS JPEG image URL",
+  "video-url": "--video-url <https-url>      Public HTTPS video URL for reel/trial-reel",
+  "video-path": "--video-path <path>          Local MP4/MOV file streamed via rupload.facebook.com",
+  "cover-url": "--cover-url <https-url>      Public HTTPS cover image URL for reel",
+  "alt-text": "--alt-text <text>            Alt text for photo post",
+  "trial-strategy": "--trial-strategy <mode>      MANUAL | SS_PERFORMANCE (for trial-reel)",
+  "first-comment": "--first-comment <text>       Optional first comment posted after publish",
+  "first-comment-delay-ms": "--first-comment-delay-ms <ms> Delay before posting --first-comment",
+  "share-to-feed": "--share-to-feed              Show reel on main profile grid",
+  "no-share-to-feed": "--no-share-to-feed           Keep reel off main profile grid",
+  file: "--file <post.json>           Path to JSON InstagramPostInput object (required for carousel)",
+  "hashtag-policy": "--hashtag-policy <mode>      warn-5 | strict-5 | legacy-30",
+  since: "--since <iso-utc|unix>       Start timestamp for account-insights",
+  until: "--until <iso-utc|unix>       End timestamp for account-insights",
+  mode: "--mode <top|recent>          Hashtag media ranking mode (default: top)",
+};
+
+const IG_COMMAND_HELP: Record<string, CommandHelpSpec> = {
+  validate: { usage: "validate [options]", summary: "Validate caption, hashtags, JPEG/aspect-ratio, and video limits offline" },
+  post: { usage: "post [options]", summary: "Publish photo, carousel (--file), reel, or trial-reel (--dry-run supported)" },
+  delete: { usage: "delete <media-id> [options]", summary: "Delete an Instagram media post" },
+  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON sync + expiring signed-URL media archival" },
+  "refresh-metrics": { usage: "refresh-metrics --dir <root> [media-id...] [options]", summary: "Refresh post-April 2025 unified views Insights schema" },
+  "account-insights": { usage: "account-insights [options]", summary: "Fetch daily account-level Instagram Insights" },
+  "discover-profile": { usage: "discover-profile <username> [options]", summary: "Lookup a public Business/Creator profile via business_discovery" },
+  "hashtag-search": { usage: "hashtag-search <tag> [options]", summary: "Search top/recent hashtag media (30 unique hashtags per 7 days)" },
+};
 
 const COMMON_FLAGS = ["credentials", "timeout-ms"];
 const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
@@ -119,7 +156,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
   }
 
   if (rest.includes("-h") || rest.includes("--help")) {
-    ctx.writeStderr(IG_HELP.trimEnd());
+    ctx.writeStderr(formatCommandHelp("instagram", command, IG_COMMAND_HELP[command]!, allowed, IG_FLAG_HELP));
     return CLI_EXIT_CODES.SUCCESS;
   }
 

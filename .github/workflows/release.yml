@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package.json version
+        shell: bash
+        run: |
+          pkg_version="$(node -p "require('./package.json').version")"
+          expected_tag="v${pkg_version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${pkg_version} (expected ${expected_tag})." >&2
+            exit 1
+          fi
+
+      - name: Read minimum Node.js version from package.json
+        id: node-version
+        shell: bash
+        run: |
+          node_ver="$(node -p "const m = String(require('./package.json').engines?.node ?? '').match(/\d+\.\d+\.\d+/); if (!m) process.exit(1); m[0]")"
+          echo "version=${node_ver}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node-version.outputs.version }}
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+
+      - name: Pack distributable tarball
+        shell: bash
+        run: |
+          rm -rf dist-pack
+          mkdir -p dist-pack
+          npm pack --pack-destination dist-pack
+
+      - name: Create draft GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          draft: true
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: dist-pack/pubkit-*.tgz

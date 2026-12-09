@@ -162,6 +162,8 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
 
     // Subcode 2207085 cleanly surfaces as api.tierRestricted
     await expect(client.delete("pub-reel-1")).rejects.toMatchObject({ code: "api.tierRestricted" });
+    await expect(client.delete("me")).rejects.toMatchObject({ code: "args.invalid" });
+    await expect(client.delete("../123")).rejects.toMatchObject({ code: "args.invalid" });
   });
 
   it("syncs with expiring signed-URL download + <media_id> dedup, records mediaUnavailableReason on licensed-audio Reels, and uses unified views Insights schema only", async () => {

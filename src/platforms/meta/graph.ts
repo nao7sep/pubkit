@@ -1,7 +1,7 @@
 /**
  * Shared Meta Graph API transport, error classification, unversioned long-lived token refresh
  * (with safe fallback to still-valid tokens on proactive refresh errors), media URL helpers,
- * and Insights metric parsing shared by Threads and Instagram adapters (SoC).
+ * and Insights metric parsing shared by Threads and Instagram adapters.
  */
 
 import path from "node:path";
@@ -163,10 +163,10 @@ export function needsMetaProactiveRefresh(
 /**
  * Resolves the active Meta access token:
  * - Prefers whichever of stored session vs credentials has the later expiry (so updated credentials
- *   are never shadowed by an expired session file, fixing P1).
- * - Proactively refreshes inside the 7-day window via unversioned `/refresh_access_token` (fixing P22),
+ *   are never shadowed by an expired session file).
+ * - Proactively refreshes inside the 7-day window via unversioned `/refresh_access_token`,
  *   and if proactive refresh fails while the current token is still valid, warns & falls back to the
- *   unexpired token instead of blocking all calls (fixing P2).
+ *   unexpired token instead of blocking all calls.
  */
 export async function resolveMetaAccessToken(params: {
   platform: PlatformId;

@@ -1,5 +1,5 @@
 /**
- * Meta Threads API client (`graph.threads.net/v1.0`) using shared Meta Graph helpers and SoC archive sync.
+ * Meta Threads API client (`graph.threads.net/v1.0`) using shared Meta Graph helpers and archive sync.
  */
 
 import {
@@ -526,13 +526,17 @@ export class ThreadsClient {
   }
 
   async delete(mediaId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
+    const cleanId = mediaId.trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(cleanId) || cleanId.toLowerCase() === "me") {
+      throw new PubKitError("args.invalid", `Invalid Threads media ID: "${mediaId}"`);
+    }
     const { data } = await this.requestGraph<{ success?: boolean; deleted_id?: string }>(
       "DELETE",
-      `/${encodeURIComponent(mediaId)}`,
+      `/${encodeURIComponent(cleanId)}`,
       undefined,
       signal,
     );
-    return { id: data?.deleted_id ?? mediaId, deleted: data?.success ?? true };
+    return { id: data?.deleted_id ?? cleanId, deleted: data?.success ?? true };
   }
 
   private async paginateEdge(
@@ -846,7 +850,7 @@ export class ThreadsClient {
         if (cutoffMs !== null && ts && Date.parse(ts) < cutoffMs) continue;
         metrics = await this.getInsights(id, options.signal);
       } catch (err) {
-        // Only treat notFound as per-item missing; propagate auth/rate-limit/cancel/disk errors (P6).
+        // Only treat notFound as per-item missing; propagate auth/rate-limit/cancel/disk errors.
         if (isPubKitError(err) && err.code === "api.notFound") {
           failedIds.push(id);
           continue;

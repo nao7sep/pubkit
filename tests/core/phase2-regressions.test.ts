@@ -182,7 +182,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(meta2.media[0].bytes).toBe(meta1.media[0].bytes);
     expect(meta2.nonPublicMetrics.impressionCount).toBe(99);
 
-    // No-op incremental sync must leave sync-state.json byte-identical (M7)!
+    // No-op incremental sync must leave sync-state.json byte-identical.
     const stateBefore = readFileSync(path.join(postsDir, "sync-state.json"), "utf8");
     const rNoop = await client.sync(layout, { downloadMedia: true });
     expect(rNoop.written).toBe(0);
@@ -227,7 +227,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(igTrialCode).toBe(CLI_EXIT_CODES.SUCCESS);
     expect(JSON.parse(igOut.join("")).metrics.kind).toBe("trial-reel");
 
-    // P12: unknown --kind fails validation (never returns valid: true)
+    // Unknown --kind must fail validation rather than returning valid: true.
     expect(validateInstagramPost({ kind: "unknown" as never }).valid).toBe(false);
   });
 
@@ -274,12 +274,12 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
   });
 
   it("P2/P9/P22: handles Meta proactive refresh fallback, unversioned refresh URL, CJK URLs, and case-sensitive Threads paths", async () => {
-    // P9: X bare domains, flags, keycaps, copyright symbol
+    // X bare domains, flags, keycaps, and copyright symbol weighting.
     const xLen = computeXWeightedLength("Check example.com/test 🇯🇵 1️⃣ ©");
     expect(xLen.urls).toEqual(["example.com/test"]);
     expect(xLen.weightedLength).toBe(6 + 23 + 1 + 2 + 1 + 2 + 1 + 1);
 
-    // P9: Bluesky CJK-adjacent URL + balanced parens
+    // Bluesky CJK-adjacent URL and balanced parentheses facet parsing.
     const facets = await detectBlueskyFacets("詳細はhttps://en.wikipedia.org/wiki/Foo_(bar)です");
     expect(facets).toHaveLength(1);
     expect(facets[0]!.features[0]).toEqual({
@@ -287,10 +287,10 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
       uri: "https://en.wikipedia.org/wiki/Foo_(bar)",
     });
 
-    // P9: Threads preserves path case (youtu.be/Ab !== youtu.be/aB)
+    // Threads preserves URL path case (youtu.be/Ab !== youtu.be/aB).
     expect(extractUniqueLinks("https://youtu.be/Ab https://youtu.be/aB")).toHaveLength(2);
 
-    // P2 & P22: Threads calls unversioned /refresh_access_token and falls back safely to still-valid token on 500
+    // Threads calls unversioned /refresh_access_token and falls back safely to still-valid token on 500.
     let seenRefreshUrl = "";
     const th = createThreadsClient({
       credentials: {

@@ -159,7 +159,7 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
     });
   }
 
-  // Reject conflicting media inputs (P21)
+  // Reject conflicting media inputs.
   const suppliedMediaCount =
     (input.imageUrl ? 1 : 0) +
     (input.videoUrl ? 1 : 0) +

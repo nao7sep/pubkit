@@ -20,10 +20,19 @@ describe("repository public boundary", () => {
       cwd: REPO_ROOT,
       encoding: "utf8",
     });
+    const deleted = new Set(
+      execFileSync("git", ["ls-files", "-d"], {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+      })
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    );
     const files = stdout
       .split("\n")
       .map((line) => line.trim())
-      .filter((line) => line.length > 0);
+      .filter((line) => line.length > 0 && !deleted.has(line));
 
     expect(files.length).toBeGreaterThan(0);
 

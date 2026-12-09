@@ -1,6 +1,6 @@
 /**
- * Shared CLI option parsing, validation, stdin reading, JSON loading, storage flags,
- * and thread-receipt exit-code mapping across all four platform CLIs (SoC).
+ * Shared CLI option parsing, validation, per-command help formatting, stdin reading,
+ * JSON loading, storage flags, and thread-receipt exit-code mapping across platform CLIs.
  */
 
 import { readFile } from "node:fs/promises";
@@ -25,6 +25,66 @@ export const SHARED_STORAGE_OPTIONS = {
   "videos-dir": { type: "string" as const },
   grouping: { type: "string" as const },
 };
+
+export const SHARED_FLAG_HELP: Record<string, string> = {
+  "timeout-ms": "--timeout-ms <ms>            Per-request HTTP timeout in milliseconds",
+  dir: "--dir <path>                 Root storage dir (derives posts/, meta/, media/, sync-state.json)",
+  "posts-dir": "--posts-dir <path>           Directory for canonical post JSON files",
+  "metadata-dir": "--metadata-dir <path>        Directory for separate metadata JSON files (distinct from --posts-dir)",
+  "state-file": "--state-file <path>          Path to sync-state.json watermark file",
+  "media-dir": "--media-dir <path>           Base directory for downloaded media binaries",
+  "images-dir": "--images-dir <path>          Override directory for downloaded images",
+  "videos-dir": "--videos-dir <path>          Override directory for downloaded videos",
+  grouping: "--grouping <ym|flat>         Bucket archived files by UTC YYYY/MM (default: ym) or flat",
+  "full-sync": "--full-sync                  Walk full timeline window and hydrate missing items only",
+  "refresh-existing": "--refresh-existing           Re-fetch and merge already-archived items",
+  "download-media": "--download-media             Download media attachments during sync",
+  "no-download-media": "--no-download-media          Skip media binary downloads even when --dir/--media-dir is set",
+  "hydrate-metrics": "--hydrate-metrics            Fetch engagement metrics/insights during sync",
+  "recent-days": "--recent-days <n>            Only refresh locally synced posts from the last <n> days",
+  "max-items": "--max-items <n>              Stop after collecting at most <n> items",
+  "max-pages": "--max-pages <n>              Stop after fetching at most <n> API pages",
+  "dry-run": "--dry-run                    Validate locally and print normalized input without calling the API",
+  "no-file-check": "--no-file-check              Skip local media file existence/size checks during validation",
+  "delay-ms": "--delay-ms <ms>              Delay between consecutive thread posts in milliseconds",
+  cursor: "--cursor <token>             Pagination cursor to resume from",
+};
+
+export interface CommandHelpSpec {
+  usage: string;
+  summary: string;
+}
+
+export function formatCommandHelp(
+  platform: string,
+  command: string,
+  spec: CommandHelpSpec,
+  allowedFlags: Iterable<string>,
+  flagHelp: Record<string, string>,
+): string {
+  const seen = new Set<string>();
+  const optionLines: string[] = [];
+  for (const flag of allowedFlags) {
+    if (seen.has(flag)) continue;
+    seen.add(flag);
+    const line = flagHelp[flag] ?? SHARED_FLAG_HELP[flag] ?? `--${flag}`;
+    optionLines.push(`  ${line}`);
+  }
+  optionLines.push("  -h, --help                   Show command help");
+  return [
+    `PubKit ${platform} ${command} — ${spec.summary}`,
+    "",
+    "Usage:",
+    `  pubkit ${platform} ${spec.usage}`,
+    "",
+    "Options:",
+    ...optionLines,
+    "",
+    "Global options:",
+    "  --compact                    Emit single-line JSON on stdout",
+    "  --log-file <path>            Append Universal JSON Lines diagnostics to <path>",
+  ].join("\n");
+}
 
 export function parseCommandArgs<T extends NonNullable<ParseArgsConfig["options"]>>(
   args: string[],

@@ -13,6 +13,7 @@ import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
   exitCodeForThreadReceipt,
+  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -21,6 +22,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
 import { ThreadsClient } from "./client.ts";
@@ -47,7 +49,44 @@ Commands:
 Common options:
   --credentials <path>   Path to pubkit/threads-credentials@1 JSON (or PUBKIT_THREADS_CREDENTIALS_FILE)
   --session-file <path>  Optional lock-protected session cache for proactive >=24h/<60d token refresh
+
+Run "pubkit threads <command> --help" for command-specific options.
 `;
+
+const THREADS_FLAG_HELP: Record<string, string> = {
+  credentials: "--credentials <path>         Path to pubkit/threads-credentials@1 JSON (or PUBKIT_THREADS_CREDENTIALS_FILE)",
+  "session-file": "--session-file <path>        Lock-protected token cache file for proactive 60d refresh (0600)",
+  text: "--text <string>              Post text content (<=500 weighted chars)",
+  "text-file": "--text-file <path|->         Read post text from UTF-8 file (or '-' for stdin)",
+  "image-url": "--image-url <https-url>      Public HTTPS image URL to attach",
+  "video-url": "--video-url <https-url>      Public HTTPS video URL to attach",
+  "alt-text": "--alt-text <text>            Alt text for attached image or video",
+  "link-attachment": "--link-attachment <url>      Link preview card URL (text-only posts)",
+  "topic-tag": "--topic-tag <tag>            Single Threads topic tag (1-50 chars, no '.' or '&')",
+  "reply-to": "--reply-to <media-id>        Post as a reply to <media-id>",
+  "quote-post": "--quote-post <media-id>      Quote-post <media-id>",
+  "reply-control": "--reply-control <mode>       everyone | accounts_you_follow | mentioned_only | parent_post_author_only | followers_only",
+  file: "--file <items.json>          Path to JSON array of ThreadsPostInput items for thread",
+  "no-replies": "--no-replies                 Sync top-level posts only (skip own replies)",
+  since: "--since <iso-utc|unix>       Start timestamp filter",
+  until: "--until <iso-utc|unix>       End timestamp filter",
+  "search-type": "--search-type <TOP|RECENT>   Search ranking mode",
+  "search-mode": "--search-mode <KEYWORD|TAG>  Search by keyword or topic tag",
+  "media-type": "--media-type <TEXT|IMAGE|VIDEO> Filter search results by media type",
+};
+
+const THREADS_COMMAND_HELP: Record<string, CommandHelpSpec> = {
+  validate: { usage: "validate [options]", summary: "Validate length (emoji UTF-8 bytes), links (<=5), and topic_tag offline" },
+  me: { usage: "me [options]", summary: "Fetch authenticated Threads profile" },
+  post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
+  thread: { usage: "thread [--file <items.json> | <items.json>] [options]", summary: "Publish a pre-validated reply chain from JSON file" },
+  delete: { usage: "delete <media-id> [options]", summary: "Delete a Threads post (100/24h quota)" },
+  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON sync (posts + replies) + media archival" },
+  "refresh-metrics": { usage: "refresh-metrics --dir <root> [media-id...] [options]", summary: "Refresh post insights (saves is always null/unsupported)" },
+  "account-insights": { usage: "account-insights [options]", summary: "Fetch account-level Threads insights" },
+  search: { usage: "search <query> [options]", summary: "Keyword/tag search with media-type and date filters" },
+  profile: { usage: "profile <username> [options]", summary: "Lookup a public profile (>=100 followers)" },
+};
 
 const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
 const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
@@ -107,7 +146,7 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
   }
 
   if (rest.includes("-h") || rest.includes("--help")) {
-    ctx.writeStderr(THREADS_HELP.trimEnd());
+    ctx.writeStderr(formatCommandHelp("threads", command, THREADS_COMMAND_HELP[command]!, allowed, THREADS_FLAG_HELP));
     return CLI_EXIT_CODES.SUCCESS;
   }
 

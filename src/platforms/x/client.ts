@@ -1,6 +1,6 @@
 /**
  * X API v2 client: publishing, pre-validated threads with partial receipts, delta activity,
- * batch metrics (with active 30-day private-metric guard), curation, and SoC archive sync.
+ * batch metrics (with active 30-day private-metric guard), curation, and archive sync.
  */
 
 import {
@@ -484,7 +484,7 @@ export class XClient {
         newestId = meta["newest_id"];
       }
 
-      // Preserve every already-billed tweet returned on this page (never silently discard billed tweets, P14).
+      // Preserve every already-billed tweet returned on this page (never silently discard billed tweets).
       for (const raw of rawItems) {
         const rec = normalizeTweet(raw, mediaMap, params.usernameHint);
         if (seen.has(rec.id)) continue;
@@ -576,7 +576,7 @@ export class XClient {
 
     return this.paginateTweets({
       endpoint: `${this.baseUrl}${endpoint}`,
-      // Full-archive search requires App-Only Bearer when available (P20).
+      // Full-archive search requires App-Only Bearer when available.
       capability: options.archive ? "app-or-read-any" : "read-any",
       tokenParam: "next_token",
       minPageSize: 10,
@@ -680,7 +680,7 @@ export class XClient {
                 failedMediaHydrationIds.add(mt.id);
               }
             }
-            // Track tweets whose media hydration failed or was omitted (P15 + #16 media_key errors).
+            // Track tweets whose media hydration failed or was omitted.
             const returnedSet = new Set(mediaBatch.items.map((m) => m.id));
             for (const err of mediaBatch.errors) {
               if (err.resourceId) {
@@ -819,7 +819,7 @@ export class XClient {
       return { checked: 0, updated: 0, unchanged: 0, notFoundIds: [], errors: [] };
     }
 
-    // Filter by `--recent-days` BEFORE calling X API to prevent unnecessary PPU billing (P7).
+    // Filter by `--recent-days` BEFORE calling X API to prevent unnecessary PPU billing.
     const targetIds = filterRecentIdsBeforeFetch(
       rawIds,
       options.recentDays,

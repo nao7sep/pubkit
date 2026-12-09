@@ -277,7 +277,7 @@ export class BlueskyClient {
   /**
    * Resolves account DID + HTTPS PDS endpoint, preferring permanent `did` over `handle`.
    * Cross-checks `alsoKnownAs` when resolving from an unpinned handle (S3) and resolves the
-   * real shard PDS even if credentials specified the `bsky.social` entryway (P18).
+   * real shard PDS even if credentials specified the `bsky.social` entryway.
    */
   async resolveIdentity(signal?: AbortSignal): Promise<ResolvedIdentity> {
     if (this.resolvedIdentity) return this.resolvedIdentity;
@@ -354,7 +354,7 @@ export class BlueskyClient {
               endpoint: identity.pdsEndpoint,
             };
           }
-          // Only fall back to createSession on auth rejection (400/401); propagate 429/5xx without burning login quota (P11).
+          // Only fall back to createSession on auth rejection (400/401); propagate 429/5xx without burning login quota.
           if (refRes.status === 429 || refRes.status >= 500) {
             throw classifyBskyError(refRes.status, refRes.data, this.http.getSecrets(), refRes.rateLimit);
           }
@@ -475,8 +475,8 @@ export class BlueskyClient {
 
   /**
    * 5-step Bluesky video upload chain via `video.bsky.app`:
-   * - Streams video from disk (no 300 MB RAM buffer, P4)
-   * - Handles HTTP 409 `already_exists` returning existing `jobId` (P4)
+   * - Streams video from disk instead of buffering up to 300 MB in memory
+   * - Handles HTTP 409 `already_exists` by reusing the returned `jobId`
    * - Uses exact `getServiceAuth` quirk (`aud: did:web:<USER_PDS_HOST>`, `lxm: com.atproto.repo.uploadBlob`)
    */
   private async uploadVideo(filePath: string, signal?: AbortSignal): Promise<BlueskyBlobRef> {
@@ -526,7 +526,7 @@ export class BlueskyClient {
       throw new PubKitError("media.processingFailed", "Bluesky uploadVideo response missing jobId.");
     }
 
-    // Poll getJobStatus with tolerance for isolated transient 5xx/network blips (P25)
+    // Poll getJobStatus with tolerance for isolated transient 5xx/network blips.
     let consecutivePollErrors = 0;
     for (let poll = 0; poll < 150; poll += 1) {
       try {
@@ -586,7 +586,7 @@ export class BlueskyClient {
         try {
           return await this.resolveHandle(h, signal);
         } catch (err) {
-          // Only skip genuinely non-existent handles; propagate transient 429/5xx/timeouts (P16).
+          // Only skip genuinely non-existent handles; propagate transient 429/5xx/timeouts.
           if (isPubKitError(err) && err.code === "api.notFound") return null;
           throw err;
         }
@@ -788,12 +788,18 @@ export class BlueskyClient {
   ): Promise<{ rkey: string; collection: "app.bsky.feed.post"; deleted: boolean }> {
     const targetCollection = "app.bsky.feed.post" as const;
     let rkey = uriOrRkey.trim();
+    if (!rkey) {
+      throw new PubKitError("args.invalid", "Bluesky delete requires a non-empty AT-URI or rkey.");
+    }
     const parsedUri = rkey.startsWith("at://") ? parseAtUri(rkey) : undefined;
     if (parsedUri && parsedUri.collection !== targetCollection) {
       throw new PubKitError(
         "args.invalid",
         `Only "${targetCollection}" posts can be deleted (got collection "${parsedUri.collection}").`,
       );
+    }
+    if (!parsedUri && /[/?#\\]|\.\./.test(rkey)) {
+      throw new PubKitError("args.invalid", `Invalid Bluesky rkey: "${uriOrRkey}"`);
     }
 
     const identity = await this.resolveIdentity(signal);

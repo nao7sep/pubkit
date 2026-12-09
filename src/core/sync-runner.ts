@@ -1,5 +1,5 @@
 /**
- * Shared SoC archive sync & metrics-refresh helpers used by all four platform adapters.
+ * Shared archive sync and metrics-refresh helpers used by all four platform adapters.
  * Guarantees:
  * - Safe merge on refresh (never wipes archived metrics, media sha256/bytes/mimeType/localPath)
  * - Corrupt on-disk files throw `store.invalid` instead of being silently overwritten with stubs

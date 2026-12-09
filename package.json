@@ -1,6 +1,6 @@
 {
   "name": "pubkit",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Multi-platform official-API social publishing, thread composition, delta sync, and validation CLI and library for X, Bluesky, Threads, and Instagram.",
   "license": "MIT",
@@ -47,8 +47,7 @@
     "dist",
     "docs",
     "LICENSE",
-    "README.md",
-    "THIRD-PARTY-NOTICES.md"
+    "README.md"
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli.js",

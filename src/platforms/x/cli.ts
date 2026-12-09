@@ -12,6 +12,7 @@ import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
   exitCodeForThreadReceipt,
+  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -20,6 +21,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
 import { XClient } from "./client.ts";
@@ -47,7 +49,45 @@ Commands:
 Common options:
   --credentials <path>   Path to pubkit/x-credentials@1 JSON (or PUBKIT_X_CREDENTIALS_FILE)
   --timeout-ms <ms>      Per-request timeout in milliseconds
+
+Run "pubkit x <command> --help" for command-specific options.
 `;
+
+const X_FLAG_HELP: Record<string, string> = {
+  credentials: "--credentials <path>         Path to pubkit/x-credentials@1 JSON (or PUBKIT_X_CREDENTIALS_FILE)",
+  text: "--text <string>              Post text content",
+  "text-file": "--text-file <path|->         Read post text from UTF-8 file (or '-' for stdin)",
+  image: "--image <path>               Attach a local image file (repeatable, up to 4)",
+  alt: "--alt <text>                 Alt text matching each --image flag in order (repeatable)",
+  "reply-to": "--reply-to <tweet-id>        Post as a reply to <tweet-id>",
+  quote: "--quote <tweet-id>           Quote-post <tweet-id>",
+  "reply-settings": "--reply-settings <mode>      following | mentionedUsers | verified | subscribers",
+  "long-form": "--long-form                  Allow long-form Premium post length (>280 weighted chars)",
+  file: "--file <items.json>          Path to JSON array of XPostInput items for thread",
+  "include-media": "--include-media              Include attached media metadata/URLs",
+  "include-private-metrics": "--include-private-metrics    Include non_public_metrics / organic_metrics (<=30d)",
+  "no-include-private-metrics": "--no-include-private-metrics Exclude non_public_metrics / organic_metrics",
+  "user-id": "--user-id <id>               Target X numeric user ID (defaults to credentials/me)",
+  "since-id": "--since-id <id>              Return tweets strictly newer than <id>",
+  "since-time": "--since-time <iso-utc>       Start UTC ISO-8601 timestamp (inclusive)",
+  "until-time": "--until-time <iso-utc>       End UTC ISO-8601 timestamp (exclusive)",
+  archive: "--archive                    Use full-archive search (/2/tweets/search/all)",
+  "sort-order": "--sort-order <mode>          recency | relevancy",
+};
+
+const X_COMMAND_HELP: Record<string, CommandHelpSpec> = {
+  validate: { usage: "validate [options]", summary: "Validate text/media offline and estimate PPU cost" },
+  me: { usage: "me [options]", summary: "Fetch authenticated user profile" },
+  post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
+  thread: { usage: "thread [--file <items.json> | <items.json>] [options]", summary: "Publish a pre-validated self-reply thread from JSON file" },
+  delete: { usage: "delete <tweet-id> [options]", summary: "Delete a post by numeric ID" },
+  get: { usage: "get <tweet-id...> [options]", summary: "Fetch 1-100 posts by ID" },
+  sync: { usage: "sync --dir <root> [options]", summary: "Idempotent Canonical JSON local sync with StorageLayout" },
+  "refresh-metrics": { usage: "refresh-metrics --dir <root> [tweet-id...] [options]", summary: "Refresh volatile metrics on locally synced posts" },
+  search: { usage: "search <query> [options]", summary: "Search recent (7d) or --archive posts" },
+  "list-tweets": { usage: "list-tweets <list-id> [options]", summary: "Fetch posts from an X List" },
+  "resolve-user": { usage: "resolve-user <username...> [options]", summary: "Resolve 1-100 usernames to numeric IDs" },
+};
 
 const COMMON_FLAGS = ["credentials", "timeout-ms"];
 const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
@@ -110,7 +150,11 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
   }
 
   if (rest.includes("-h") || rest.includes("--help")) {
-    ctx.writeStderr(X_HELP.trimEnd());
+    const helpFlags = [
+      ...allowed,
+      ...(allowed.has("include-private-metrics") ? ["no-include-private-metrics"] : []),
+    ];
+    ctx.writeStderr(formatCommandHelp("x", command, X_COMMAND_HELP[command]!, helpFlags, X_FLAG_HELP));
     return CLI_EXIT_CODES.SUCCESS;
   }
 

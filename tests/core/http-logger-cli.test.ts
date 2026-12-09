@@ -59,7 +59,7 @@ describe("HttpTransport", () => {
     const first = await http.requestJson("https://api.example.com/test");
     expect(first.status).toBe(429);
     expect(first.rateLimit?.retryAfterMs).toBe(10_000);
-    // Unrelated host must NOT be blocked by api.example.com's 429 (P11/K4).
+    // Unrelated host must NOT be blocked by api.example.com's 429.
     const other = await http.requestJson("https://other.example.org/ok");
     expect(other.status).toBe(200);
     expect(calls).toBe(2);
@@ -204,5 +204,28 @@ describe("JsonlLogger and CLI runner", () => {
     expect(() =>
       parseDownloadMediaFlag({ "download-media": true, "no-download-media": true }),
     ).toThrowError();
+  });
+
+  it("prints per-subcommand --help with option documentation across all four platforms", async () => {
+    const cases: Array<[string[], string[]]> = [
+      [["x", "sync", "--help"], ["pubkit x sync", "--dir <path>", "--no-download-media", "--include-private-metrics"]],
+      [["x", "search", "--help"], ["pubkit x search", "--archive", "--sort-order"]],
+      [["bluesky", "search", "--help"], ["pubkit bluesky search", "--author", "--lang", "--tag"]],
+      [["threads", "post", "--help"], ["pubkit threads post", "--topic-tag", "--reply-control", "--dry-run"]],
+      [["instagram", "post", "--help"], ["pubkit instagram post", "--video-path", "--first-comment", "--hashtag-policy"]],
+    ];
+
+    for (const [argv, expectedSnippets] of cases) {
+      let stderr = "";
+      const code = await runCli(argv, undefined, {
+        stderr: (s) => {
+          stderr += s;
+        },
+      });
+      expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
+      for (const snippet of expectedSnippets) {
+        expect(stderr).toContain(snippet);
+      }
+    }
   });
 });

@@ -1,5 +1,5 @@
 /**
- * Pure X API v2 normalizers, Snowflake timestamp decoder, and HTTP error classifier (SoC).
+ * Pure X API v2 normalizers, Snowflake timestamp decoder, and HTTP error classifier.
  */
 
 import {
@@ -63,7 +63,7 @@ export function normalizeTweet(
       ? raw["text"]
       : "";
 
-  // Only pair note_tweet.entities with note_tweet.text (never slice note_tweet.text with truncated raw.entities, M15).
+  // Only pair note_tweet.entities with note_tweet.text (never slice note_tweet.text with truncated raw.entities).
   const entities = (usingNoteTweet ? noteTweet?.["entities"] : raw["entities"]) as
     | Record<string, unknown>
     | undefined;

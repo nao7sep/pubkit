@@ -264,7 +264,7 @@ function upgradePbsPhotoToOrig(rawUrl: string): string {
 
 export function pickDownloadUrlAndExt(media: XMediaRecord): { url: string; kind: "image" | "video"; ext: string } | null {
   if (media.type === "video" || media.type === "animated_gif") {
-    // Never silently substitute a JPEG previewImageUrl when an MP4 variant is missing (P15).
+    // Never silently substitute a JPEG previewImageUrl when an MP4 variant is missing.
     if (!media.bestVideoUrl) return null;
     return { url: media.bestVideoUrl, kind: "video", ext: "mp4" };
   }

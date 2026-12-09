@@ -1,6 +1,6 @@
 /**
  * Meta Instagram Graph API client (Facebook Login on `graph.facebook.com` + `rupload.facebook.com`).
- * Uses shared Meta Graph helpers, SoC archive sync, and post-April 2025 unified `views` Insights.
+ * Uses shared Meta Graph helpers, archive sync, and post-April 2025 unified `views` Insights.
  */
 
 import { createReadStream } from "node:fs";
@@ -417,13 +417,17 @@ export class InstagramClient {
   }
 
   async delete(mediaId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
+    const cleanId = mediaId.trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(cleanId) || cleanId.toLowerCase() === "me") {
+      throw new PubKitError("args.invalid", `Invalid Instagram media ID: "${mediaId}"`);
+    }
     const { data } = await this.requestGraph<{ success?: boolean }>(
       "DELETE",
-      `/${encodeURIComponent(mediaId)}`,
+      `/${encodeURIComponent(cleanId)}`,
       undefined,
       signal,
     );
-    return { id: mediaId, deleted: data?.success ?? true };
+    return { id: cleanId, deleted: data?.success ?? true };
   }
 
   private async postFirstComment(mediaId: string, message: string, signal?: AbortSignal): Promise<{ id: string }> {
