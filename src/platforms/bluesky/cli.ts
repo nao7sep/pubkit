@@ -16,6 +16,7 @@ import {
   intOpt,
   loadJsonFile,
   parseCommandArgs,
+  parseDownloadMediaFlag,
   parseStorage,
   readTextOption,
   rejectExtraPositionals,
@@ -61,7 +62,7 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
   search: new Set([...COMMON_FLAGS, "sort", "since", "until", "author", "lang", "domain", "tag", "cursor", "max-items", "max-pages"]),
   feed: new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages"]),
@@ -147,6 +148,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     "full-sync": { type: "boolean" },
     "refresh-existing": { type: "boolean" },
     "download-media": { type: "boolean" },
+    "no-download-media": { type: "boolean" },
     "hydrate-metrics": { type: "boolean" },
     "recent-days": { type: "string" },
   });
@@ -260,7 +262,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       const result = await client.sync(storage, {
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
-        downloadMedia: v["download-media"],
+        downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),
         hydrateMetrics: v["hydrate-metrics"],
         maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
         maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),

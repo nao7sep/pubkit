@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseStorage } from "../../src/cli-shared.ts";
+import { parseDownloadMediaFlag, parseStorage } from "../../src/cli-shared.ts";
 import { runCli } from "../../src/cli.ts";
 import {
   CLI_EXIT_CODES,
@@ -176,7 +176,7 @@ describe("JsonlLogger and CLI runner", () => {
     expect(errStderr).toContain(REDACTED);
   });
 
-  it("parses --dir shorthand alongside explicit storage overrides and rejects empty --dir", () => {
+  it("parses --dir shorthand alongside explicit storage overrides, rejects empty overrides, and handles --no-download-media", () => {
     const basic = parseStorage({ dir: "/tmp/pub/sns/x" });
     expect(basic).toEqual({
       dir: "/tmp/pub/sns/x",
@@ -194,6 +194,15 @@ describe("JsonlLogger and CLI runner", () => {
     expect(withOverride.grouping).toBe("flat");
 
     expect(() => parseStorage({ dir: "  " })).toThrowError();
+    expect(() => parseStorage({ dir: "/tmp/pub/sns/x", "posts-dir": "" })).toThrowError();
+    expect(() => parseStorage({ dir: "/tmp/pub/sns/x", "videos-dir": "   " })).toThrowError();
     expect(() => parseStorage({})).toThrowError();
+
+    expect(parseDownloadMediaFlag({})).toBeUndefined();
+    expect(parseDownloadMediaFlag({ "download-media": true })).toBe(true);
+    expect(parseDownloadMediaFlag({ "no-download-media": true })).toBe(false);
+    expect(() =>
+      parseDownloadMediaFlag({ "download-media": true, "no-download-media": true }),
+    ).toThrowError();
   });
 });

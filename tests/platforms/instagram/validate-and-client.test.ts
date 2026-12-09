@@ -244,6 +244,8 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     const photoMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-photo-1.json"), "utf8"));
     expect(photoMeta.media[0].canonicalUrl).toBe("https://scontent.cdninstagram.com/v/photo1.jpg?keep=1");
     expect(photoMeta.media[0].downloadUrl).toBeUndefined();
+    expect(photoMeta.media[0].localPath).toMatch(/2026\/12\/ig-photo-1\.jpg$/);
+    expect(readFileSync(path.join(imagesDir, "2026/12/ig-photo-1.jpg")).byteLength).toBeGreaterThan(0);
     expect(photoMeta.metrics.views).toBe(500);
     expect(photoMeta.metrics.saved).toBe(11);
 

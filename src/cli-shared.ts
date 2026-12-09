@@ -193,13 +193,30 @@ export async function loadJsonFile(filePath: string): Promise<unknown> {
   }
 }
 
-export function parseStorage(values: Record<string, unknown>): StorageLayout {
-  const rawDir = values["dir"];
-  const dir = typeof rawDir === "string" ? rawDir.trim() : undefined;
-  if (rawDir !== undefined && !dir) {
-    throw new PubKitError("args.invalid", "--dir cannot be empty.");
+function nonEmptyFlag(values: Record<string, unknown>, flag: string): string | undefined {
+  const raw = values[flag];
+  if (raw === undefined) return undefined;
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) {
+    throw new PubKitError("args.invalid", `--${flag} cannot be empty.`);
   }
-  const postsDir = typeof values["posts-dir"] === "string" ? values["posts-dir"].trim() : "";
+  return trimmed;
+}
+
+export function parseDownloadMediaFlag(values: Record<string, unknown>): boolean | undefined {
+  const yes = values["download-media"] === true;
+  const no = values["no-download-media"] === true;
+  if (yes && no) {
+    throw new PubKitError("args.invalid", "Specify either --download-media or --no-download-media, not both.");
+  }
+  if (no) return false;
+  if (yes) return true;
+  return undefined;
+}
+
+export function parseStorage(values: Record<string, unknown>): StorageLayout {
+  const dir = nonEmptyFlag(values, "dir");
+  const postsDir = nonEmptyFlag(values, "posts-dir");
   if (!dir && !postsDir) {
     throw new PubKitError("args.invalid", "--dir or --posts-dir is required.");
   }
@@ -211,11 +228,11 @@ export function parseStorage(values: Record<string, unknown>): StorageLayout {
   return {
     ...(dir ? { dir } : {}),
     ...(postsDir ? { postsDir } : {}),
-    metadataDir: typeof values["metadata-dir"] === "string" ? values["metadata-dir"] : undefined,
-    stateFile: typeof values["state-file"] === "string" ? values["state-file"] : undefined,
-    mediaDir: typeof values["media-dir"] === "string" ? values["media-dir"] : undefined,
-    imagesDir: typeof values["images-dir"] === "string" ? values["images-dir"] : undefined,
-    videosDir: typeof values["videos-dir"] === "string" ? values["videos-dir"] : undefined,
+    metadataDir: nonEmptyFlag(values, "metadata-dir"),
+    stateFile: nonEmptyFlag(values, "state-file"),
+    mediaDir: nonEmptyFlag(values, "media-dir"),
+    imagesDir: nonEmptyFlag(values, "images-dir"),
+    videosDir: nonEmptyFlag(values, "videos-dir"),
     grouping: (grouping ?? "ym") as StorageGrouping,
   };
 }

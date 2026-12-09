@@ -3,6 +3,7 @@
  * persistence, and shared oldest-to-newest gap-free / pin-safe watermark helpers.
  */
 
+import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { codePointCompare, readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
 import { PubKitError } from "./errors.ts";
@@ -19,6 +20,57 @@ import {
 
 // Disallow directory separators, NUL, control characters, and traversal segments (`..` or `.`).
 const UNSAFE_CHAR_RE = /[/\\\0-\x1f]/;
+const SAFE_EXT_RE = /^[a-z0-9]+$/;
+
+/**
+ * Resolves a directory path through symlinks at its nearest existing ancestor so symlinked
+ * roots (such as `/tmp` vs `/private/tmp`) compare equal even before leaf directories exist.
+ */
+function canonicalizeDirPath(dirPath: string): string {
+  const abs = path.resolve(dirPath);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      const joined = tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      return process.platform === "darwin" || process.platform === "win32"
+        ? joined.toLowerCase()
+        : joined;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return process.platform === "darwin" || process.platform === "win32"
+          ? abs.toLowerCase()
+          : abs;
+      }
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+export function areSamePhysicalDir(dirA: string, dirB: string): boolean {
+  try {
+    const statA = statSync(dirA);
+    const statB = statSync(dirB);
+    if (statA.dev === statB.dev && statA.ino === statB.ino && statA.ino !== 0) {
+      return true;
+    }
+  } catch {
+    // One or both directories do not exist yet; fall through to ancestor-realpath comparison.
+  }
+  return canonicalizeDirPath(dirA) === canonicalizeDirPath(dirB);
+}
+
+function optionalNonEmptyDir(name: string, value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new PubKitError("args.invalid", `StorageLayout ${name} cannot be empty.`);
+  }
+  return trimmed;
+}
 
 export function assertSafeSegment(name: string, value: string): string {
   const trimmed = value.trim();
@@ -38,21 +90,31 @@ export function toPosixRelativePath(fromDir: string, toPath: string): string {
 }
 
 export function resolveStorageLayout(layout: StorageLayout): ResolvedStorageLayout {
-  if (layout.dir !== undefined && layout.dir.trim().length === 0) {
-    throw new PubKitError("args.invalid", "StorageLayout dir cannot be empty.");
-  }
-  const rootDir = layout.dir?.trim() || undefined;
-  const postsDir = layout.postsDir?.trim() || (rootDir ? path.join(rootDir, "posts") : "");
+  const rootDir = optionalNonEmptyDir("dir", layout.dir);
+  const explicitPostsDir = optionalNonEmptyDir("postsDir", layout.postsDir);
+  const explicitMetadataDir = optionalNonEmptyDir("metadataDir", layout.metadataDir);
+  const explicitStateFile = optionalNonEmptyDir("stateFile", layout.stateFile);
+  const explicitMediaDir = optionalNonEmptyDir("mediaDir", layout.mediaDir);
+  const explicitImagesDir = optionalNonEmptyDir("imagesDir", layout.imagesDir);
+  const explicitVideosDir = optionalNonEmptyDir("videosDir", layout.videosDir);
+
+  const postsDir = explicitPostsDir ?? (rootDir ? path.join(rootDir, "posts") : "");
   if (!postsDir) {
     throw new PubKitError("args.invalid", "StorageLayout requires a non-empty dir or postsDir.");
   }
-  const metadataDir = layout.metadataDir?.trim() || (rootDir ? path.join(rootDir, "meta") : undefined);
+  const metadataDir = explicitMetadataDir ?? (rootDir ? path.join(rootDir, "meta") : undefined);
+  if (metadataDir && areSamePhysicalDir(postsDir, metadataDir)) {
+    throw new PubKitError(
+      "args.invalid",
+      "StorageLayout metadataDir and postsDir must be distinct directories.",
+    );
+  }
   const stateFile =
-    layout.stateFile?.trim() ||
+    explicitStateFile ??
     (rootDir ? path.join(rootDir, "sync-state.json") : path.join(postsDir, "sync-state.json"));
-  const mediaDir = layout.mediaDir?.trim() || (rootDir ? path.join(rootDir, "media") : undefined);
-  const imagesDir = layout.imagesDir?.trim() || mediaDir;
-  const videosDir = layout.videosDir?.trim() || mediaDir;
+  const mediaDir = explicitMediaDir ?? (rootDir ? path.join(rootDir, "media") : undefined);
+  const imagesDir = explicitImagesDir ?? mediaDir;
+  const videosDir = explicitVideosDir ?? mediaDir;
   const grouping = layout.grouping ?? "ym";
 
   return {
@@ -97,14 +159,18 @@ export function resolveMetadataFilePath(
   if (!layout.metadataDir) {
     return null;
   }
+  if (areSamePhysicalDir(layout.postsDir, layout.metadataDir)) {
+    throw new PubKitError(
+      "args.invalid",
+      "StorageLayout metadataDir and postsDir must be distinct directories.",
+    );
+  }
   const id = assertSafeSegment("postId", ctx.id);
   const sub = scopePrefix(ctx.scope);
-  const sameDir = path.resolve(layout.metadataDir) === path.resolve(layout.postsDir);
-  const fileName = sameDir ? `${id}-meta.json` : `${id}.json`;
   if (layout.grouping === "flat") {
-    return path.join(layout.metadataDir, ...sub, fileName);
+    return path.join(layout.metadataDir, ...sub, `${id}.json`);
   }
-  return path.join(layout.metadataDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), fileName);
+  return path.join(layout.metadataDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
 }
 
 export function resolveMediaFilePath(
@@ -116,9 +182,15 @@ export function resolveMediaFilePath(
 
   const postId = assertSafeSegment("postId", ctx.postId);
   const mediaId = assertSafeSegment("mediaId", ctx.mediaId);
-  const cleanExt = ctx.ext.replace(/^\.+/, "").trim() || "bin";
-  assertSafeSegment("ext", cleanExt);
+  const strippedExt = ctx.ext.trim().replace(/^\.+/, "").toLowerCase();
+  const cleanExt = strippedExt || "bin";
+  if (!SAFE_EXT_RE.test(cleanExt)) {
+    throw new PubKitError("args.invalid", `Invalid media file extension: "${ctx.ext}"`, {
+      details: { field: "ext" },
+    });
+  }
   const sub = scopePrefix(ctx.scope);
+  // Platform post/media IDs (numeric X/Threads/IG IDs and Bluesky TID/CID) never collide on hyphen joins.
   const fileName = mediaId === postId ? `${postId}.${cleanExt}` : `${postId}-${mediaId}.${cleanExt}`;
 
   if (layout.grouping === "flat") {

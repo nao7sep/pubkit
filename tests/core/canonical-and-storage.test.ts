@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -106,7 +106,7 @@ describe("configurable StorageLayout and sync-state helpers", () => {
     ).toBe(path.join("/tmp/external/videos", "2026", "12", "100-v1.mp4"));
   });
 
-  it("supports dir root shorthand with per-field overrides and hyphenated -meta.json only when sharing postsDir", () => {
+  it("supports dir root shorthand, rejects empty overrides and same physical postsDir/metadataDir (including symlinks and case aliases), and normalizes media extensions", async () => {
     const rooted = resolveStorageLayout({ dir: "/tmp/sns/x" });
     expect(rooted.postsDir).toBe(path.join("/tmp/sns/x", "posts"));
     expect(rooted.metadataDir).toBe(path.join("/tmp/sns/x", "meta"));
@@ -118,17 +118,52 @@ describe("configurable StorageLayout and sync-state helpers", () => {
 
     const overridden = resolveStorageLayout({
       dir: "/tmp/sns/x",
-      metadataDir: "/tmp/sns/x/posts",
       videosDir: "/tmp/ext/vid",
     });
-    expect(resolveMetadataFilePath(overridden, { id: "42", createdAt: "2026-12-08T01:00:00Z" })).toBe(
-      path.join("/tmp/sns/x", "posts", "2026", "12", "42-meta.json"),
-    );
     expect(overridden.videosDir).toBe("/tmp/ext/vid");
     expect(overridden.imagesDir).toBe(path.join("/tmp/sns/x", "media"));
 
+    // Extension trimming, lowercasing, and invalid extension rejection
+    expect(
+      resolveMediaFilePath(rooted, {
+        postId: "100",
+        mediaId: "m1",
+        kind: "image",
+        ext: " .JPG ",
+        createdAt: "2026-12-08T01:00:00Z",
+      }),
+    ).toBe(path.join("/tmp/sns/x", "media", "2026", "12", "100-m1.jpg"));
+    expect(() =>
+      resolveMediaFilePath(rooted, {
+        postId: "100",
+        mediaId: "m1",
+        kind: "image",
+        ext: "tar.gz",
+        createdAt: "2026-12-08T01:00:00Z",
+      }),
+    ).toThrowError();
+
+    // Empty root or empty explicit override must throw instead of silently falling back
     expect(() => resolveStorageLayout({ dir: "   " })).toThrowError();
+    expect(() => resolveStorageLayout({ dir: "/tmp/sns/x", postsDir: "  " })).toThrowError();
+    expect(() => resolveStorageLayout({ dir: "/tmp/sns/x", videosDir: "" })).toThrowError();
     expect(() => resolveStorageLayout({})).toThrowError();
+
+    // Reject same physical directory directly, via symlink, and via case alias on macOS/Windows
+    expect(() =>
+      resolveStorageLayout({ dir: "/tmp/sns/x", metadataDir: "/tmp/sns/x/posts" }),
+    ).toThrowError();
+    const tmp = await makeTempDir();
+    const realPosts = path.join(tmp, "posts");
+    const linkPosts = path.join(tmp, "posts-link");
+    await mkdir(realPosts);
+    await symlink(realPosts, linkPosts);
+    expect(() => resolveStorageLayout({ postsDir: realPosts, metadataDir: linkPosts })).toThrowError();
+    if (process.platform === "darwin" || process.platform === "win32") {
+      expect(() =>
+        resolveStorageLayout({ postsDir: realPosts, metadataDir: path.join(tmp, "POSTS") }),
+      ).toThrowError();
+    }
   });
 
   it("supports flat grouping, custom callbacks, and rejects path traversal segments", () => {

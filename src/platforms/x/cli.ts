@@ -15,6 +15,7 @@ import {
   intOpt,
   loadJsonFile,
   parseCommandArgs,
+  parseDownloadMediaFlag,
   parseStorage,
   readTextOption,
   rejectExtraPositionals,
@@ -58,7 +59,7 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set([...COMMON_FLAGS, "include-media", "include-private-metrics"]),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "user-id", "since-id", "since-time", "until-time", "cursor", "full-sync", "refresh-existing", "download-media", "include-private-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "user-id", "since-id", "since-time", "until-time", "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "include-private-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days", "include-private-metrics"]),
   search: new Set([...COMMON_FLAGS, "archive", "sort-order", "since-id", "since-time", "until-time", "cursor", "max-items", "max-pages", "include-media"]),
   "list-tweets": new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages", "include-media"]),
@@ -144,6 +145,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     "full-sync": { type: "boolean" },
     "refresh-existing": { type: "boolean" },
     "download-media": { type: "boolean" },
+    "no-download-media": { type: "boolean" },
     "recent-days": { type: "string" },
   });
 
@@ -272,7 +274,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
         cursor: v.cursor,
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
-        downloadMedia: v["download-media"],
+        downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),
         includePrivateMetrics,
         maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
         maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
