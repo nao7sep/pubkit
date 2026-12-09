@@ -140,4 +140,3 @@ npm run test:live   # Opt-in live smoke tests (requires explicit env vars and re
 - **GitHub:** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
 - **X:** [@nao7sep](https://x.com/nao7sep)
 - **Email:** [yoshinao@inoguchi.com](mailto:yoshinao@inoguchi.com)
-- **Website:** [inoguchi.com](https://inoguchi.com)
