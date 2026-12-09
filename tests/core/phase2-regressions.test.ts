@@ -168,7 +168,7 @@ describe("Phase 2 security, data-loss, and protocol regressions", () => {
     expect(rTrunc.state.newestId).toBeNull();
     expect(rTrunc.mediaDownloaded).toBe(1);
 
-    const metaPath = path.join(metadataDir, "2026/12/2001.meta.json");
+    const metaPath = path.join(metadataDir, "2026/12/2001.json");
     const meta1 = JSON.parse(readFileSync(metaPath, "utf8"));
     expect(meta1.media[0].sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(meta1.nonPublicMetrics.impressionCount).toBe(99);

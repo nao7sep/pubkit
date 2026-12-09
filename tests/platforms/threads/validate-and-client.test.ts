@@ -240,7 +240,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(mediaDownloads).toBe(1);
 
     // Volatile signed CDN params (oe, oh) must be stripped from Canonical JSON; downloadUrl must not persist
-    const meta1 = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/post-1.meta.json"), "utf8"));
+    const meta1 = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/post-1.json"), "utf8"));
     expect(meta1.media[0].canonicalUrl).toBe("https://scontent.cdninstagram.com/v/p1.jpg?foo=keep");
     expect(meta1.media[0].downloadUrl).toBeUndefined();
     expect(meta1.metrics.views).toBe(120);

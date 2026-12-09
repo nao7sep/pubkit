@@ -242,8 +242,8 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
     expect(r1.state.newestId).toBe("2002");
 
     const post1Path = path.join(postsDir, "2026", "12", "2001.json");
-    const meta1Path = path.join(metadataDir, "2026", "12", "2001.meta.json");
-    const img1Path = path.join(imagesDir, "2026", "12", "2001", "3_999.jpg");
+    const meta1Path = path.join(metadataDir, "2026", "12", "2001.json");
+    const img1Path = path.join(imagesDir, "2026", "12", "2001-3_999.jpg");
     expect(await readFile(img1Path)).toEqual(Buffer.from("jpeg-binary-data"));
 
     // Post file stays clean without volatile metrics when metadataDir is configured!

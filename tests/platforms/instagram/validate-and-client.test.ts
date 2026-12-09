@@ -241,13 +241,13 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     expect(mediaDownloads).toBe(1);
     expect(insightUrls).toHaveLength(2);
 
-    const photoMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-photo-1.meta.json"), "utf8"));
+    const photoMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-photo-1.json"), "utf8"));
     expect(photoMeta.media[0].canonicalUrl).toBe("https://scontent.cdninstagram.com/v/photo1.jpg?keep=1");
     expect(photoMeta.media[0].downloadUrl).toBeUndefined();
     expect(photoMeta.metrics.views).toBe(500);
     expect(photoMeta.metrics.saved).toBe(11);
 
-    const reelMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-reel-2.meta.json"), "utf8"));
+    const reelMeta = JSON.parse(readFileSync(path.join(metadataDir, "2026/12/ig-reel-2.json"), "utf8"));
     expect(reelMeta.media[0].mediaUnavailableReason).toBe("licensed_audio_or_restricted");
 
     // 2nd sync with refreshExisting=true: existing photo file skipped with ZERO HTTP requests!

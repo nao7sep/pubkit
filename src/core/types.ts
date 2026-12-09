@@ -81,7 +81,9 @@ export interface MediaPathContext {
 }
 
 export interface StorageLayout {
-  postsDir: string;
+  /** Convenience archive root deriving `<dir>/posts`, `<dir>/meta`, `<dir>/media`, and `<dir>/sync-state.json`. */
+  dir?: string;
+  postsDir?: string;
   metadataDir?: string;
   stateFile?: string;
   mediaDir?: string;

@@ -49,7 +49,7 @@ Common options:
 `;
 
 const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
-const STORAGE_FLAGS = ["posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
+const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 const POST_FLAGS = ["text", "text-file", "image-url", "video-url", "alt-text", "link-attachment", "topic-tag", "reply-to", "quote-post", "reply-control"];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {

@@ -49,7 +49,7 @@ Common options:
 `;
 
 const COMMON_FLAGS = ["credentials", "timeout-ms"];
-const STORAGE_FLAGS = ["posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
+const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   validate: new Set(["text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "no-file-check"]),

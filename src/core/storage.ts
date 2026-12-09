@@ -38,13 +38,19 @@ export function toPosixRelativePath(fromDir: string, toPath: string): string {
 }
 
 export function resolveStorageLayout(layout: StorageLayout): ResolvedStorageLayout {
-  if (!layout.postsDir || layout.postsDir.trim().length === 0) {
-    throw new PubKitError("args.invalid", "StorageLayout requires a non-empty postsDir.");
+  if (layout.dir !== undefined && layout.dir.trim().length === 0) {
+    throw new PubKitError("args.invalid", "StorageLayout dir cannot be empty.");
   }
-  const postsDir = layout.postsDir.trim();
-  const metadataDir = layout.metadataDir?.trim() || undefined;
-  const stateFile = layout.stateFile?.trim() || path.join(postsDir, "sync-state.json");
-  const mediaDir = layout.mediaDir?.trim() || undefined;
+  const rootDir = layout.dir?.trim() || undefined;
+  const postsDir = layout.postsDir?.trim() || (rootDir ? path.join(rootDir, "posts") : "");
+  if (!postsDir) {
+    throw new PubKitError("args.invalid", "StorageLayout requires a non-empty dir or postsDir.");
+  }
+  const metadataDir = layout.metadataDir?.trim() || (rootDir ? path.join(rootDir, "meta") : undefined);
+  const stateFile =
+    layout.stateFile?.trim() ||
+    (rootDir ? path.join(rootDir, "sync-state.json") : path.join(postsDir, "sync-state.json"));
+  const mediaDir = layout.mediaDir?.trim() || (rootDir ? path.join(rootDir, "media") : undefined);
   const imagesDir = layout.imagesDir?.trim() || mediaDir;
   const videosDir = layout.videosDir?.trim() || mediaDir;
   const grouping = layout.grouping ?? "ym";
@@ -93,10 +99,12 @@ export function resolveMetadataFilePath(
   }
   const id = assertSafeSegment("postId", ctx.id);
   const sub = scopePrefix(ctx.scope);
+  const sameDir = path.resolve(layout.metadataDir) === path.resolve(layout.postsDir);
+  const fileName = sameDir ? `${id}-meta.json` : `${id}.json`;
   if (layout.grouping === "flat") {
-    return path.join(layout.metadataDir, ...sub, `${id}.meta.json`);
+    return path.join(layout.metadataDir, ...sub, fileName);
   }
-  return path.join(layout.metadataDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), `${id}.meta.json`);
+  return path.join(layout.metadataDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), fileName);
 }
 
 export function resolveMediaFilePath(
@@ -111,11 +119,12 @@ export function resolveMediaFilePath(
   const cleanExt = ctx.ext.replace(/^\.+/, "").trim() || "bin";
   assertSafeSegment("ext", cleanExt);
   const sub = scopePrefix(ctx.scope);
+  const fileName = mediaId === postId ? `${postId}.${cleanExt}` : `${postId}-${mediaId}.${cleanExt}`;
 
   if (layout.grouping === "flat") {
-    return path.join(targetDir, ...sub, `${postId}-${mediaId}.${cleanExt}`);
+    return path.join(targetDir, ...sub, fileName);
   }
-  return path.join(targetDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), postId, `${mediaId}.${cleanExt}`);
+  return path.join(targetDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), fileName);
 }
 
 export interface ReadSyncStateOptions {

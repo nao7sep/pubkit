@@ -74,7 +74,7 @@ export function validateDownloadMediaOption(layout: ResolvedStorageLayout, downl
   if (downloadMedia === true && !hasDir) {
     throw new PubKitError(
       "args.invalid",
-      "downloadMedia is true, but no media directory (--media-dir, --images-dir, or --videos-dir) is configured.",
+      "downloadMedia is true, but no media directory (--dir, --media-dir, --images-dir, or --videos-dir) is configured.",
     );
   }
   return downloadMedia ?? hasDir;

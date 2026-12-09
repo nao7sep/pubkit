@@ -75,7 +75,7 @@ describe("configurable StorageLayout and sync-state helpers", () => {
       path.join("/tmp/archive/posts", "2026", "12", "100.json"),
     );
     expect(resolveMetadataFilePath(layout, { id: "100", createdAt: "2026-12-08T01:00:00Z" })).toBe(
-      path.join("/tmp/archive/meta", "2026", "12", "100.meta.json"),
+      path.join("/tmp/archive/meta", "2026", "12", "100.json"),
     );
     expect(
       resolveMediaFilePath(layout, {
@@ -85,7 +85,16 @@ describe("configurable StorageLayout and sync-state helpers", () => {
         ext: ".jpg",
         createdAt: "2026-12-08T01:00:00Z",
       }),
-    ).toBe(path.join("/tmp/archive/media", "2026", "12", "100", "m1.jpg"));
+    ).toBe(path.join("/tmp/archive/media", "2026", "12", "100-m1.jpg"));
+    expect(
+      resolveMediaFilePath(layout, {
+        postId: "100",
+        mediaId: "100",
+        kind: "video",
+        ext: "mp4",
+        createdAt: "2026-12-08T01:00:00Z",
+      }),
+    ).toBe(path.join("/tmp/external/videos", "2026", "12", "100.mp4"));
     expect(
       resolveMediaFilePath(layout, {
         postId: "100",
@@ -94,7 +103,32 @@ describe("configurable StorageLayout and sync-state helpers", () => {
         ext: "mp4",
         createdAt: "2026-12-08T01:00:00Z",
       }),
-    ).toBe(path.join("/tmp/external/videos", "2026", "12", "100", "v1.mp4"));
+    ).toBe(path.join("/tmp/external/videos", "2026", "12", "100-v1.mp4"));
+  });
+
+  it("supports dir root shorthand with per-field overrides and hyphenated -meta.json only when sharing postsDir", () => {
+    const rooted = resolveStorageLayout({ dir: "/tmp/sns/x" });
+    expect(rooted.postsDir).toBe(path.join("/tmp/sns/x", "posts"));
+    expect(rooted.metadataDir).toBe(path.join("/tmp/sns/x", "meta"));
+    expect(rooted.mediaDir).toBe(path.join("/tmp/sns/x", "media"));
+    expect(rooted.stateFile).toBe(path.join("/tmp/sns/x", "sync-state.json"));
+    expect(resolveMetadataFilePath(rooted, { id: "42", createdAt: "2026-12-08T01:00:00Z" })).toBe(
+      path.join("/tmp/sns/x", "meta", "2026", "12", "42.json"),
+    );
+
+    const overridden = resolveStorageLayout({
+      dir: "/tmp/sns/x",
+      metadataDir: "/tmp/sns/x/posts",
+      videosDir: "/tmp/ext/vid",
+    });
+    expect(resolveMetadataFilePath(overridden, { id: "42", createdAt: "2026-12-08T01:00:00Z" })).toBe(
+      path.join("/tmp/sns/x", "posts", "2026", "12", "42-meta.json"),
+    );
+    expect(overridden.videosDir).toBe("/tmp/ext/vid");
+    expect(overridden.imagesDir).toBe(path.join("/tmp/sns/x", "media"));
+
+    expect(() => resolveStorageLayout({ dir: "   " })).toThrowError();
+    expect(() => resolveStorageLayout({})).toThrowError();
   });
 
   it("supports flat grouping, custom callbacks, and rejects path traversal segments", () => {

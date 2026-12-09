@@ -441,7 +441,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const r1 = await client.refreshMetrics(layout);
     expect(r1.updated).toBe(1);
     expect(readFileSync(path.join(postsDir, "2026/12/3kpost1.json"), "utf8")).toBe(postBefore);
-    expect(JSON.parse(readFileSync(path.join(metadataDir, "2026/12/3kpost1.meta.json"), "utf8")).metrics.likeCount).toBe(42);
+    expect(JSON.parse(readFileSync(path.join(metadataDir, "2026/12/3kpost1.json"), "utf8")).metrics.likeCount).toBe(42);
 
     // Web feed URL auto-resolution
     const feed = await client.getFeed("https://bsky.app/profile/discover.bsky.social/feed/whats-hot");

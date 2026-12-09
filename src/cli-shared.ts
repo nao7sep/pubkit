@@ -16,6 +16,7 @@ import {
 } from "./core/index.ts";
 
 export const SHARED_STORAGE_OPTIONS = {
+  dir: { type: "string" as const },
   "posts-dir": { type: "string" as const },
   "metadata-dir": { type: "string" as const },
   "state-file": { type: "string" as const },
@@ -193,9 +194,14 @@ export async function loadJsonFile(filePath: string): Promise<unknown> {
 }
 
 export function parseStorage(values: Record<string, unknown>): StorageLayout {
+  const rawDir = values["dir"];
+  const dir = typeof rawDir === "string" ? rawDir.trim() : undefined;
+  if (rawDir !== undefined && !dir) {
+    throw new PubKitError("args.invalid", "--dir cannot be empty.");
+  }
   const postsDir = typeof values["posts-dir"] === "string" ? values["posts-dir"].trim() : "";
-  if (!postsDir) {
-    throw new PubKitError("args.invalid", "--posts-dir is required.");
+  if (!dir && !postsDir) {
+    throw new PubKitError("args.invalid", "--dir or --posts-dir is required.");
   }
   const grouping = enumOpt(
     typeof values["grouping"] === "string" ? values["grouping"] : undefined,
@@ -203,7 +209,8 @@ export function parseStorage(values: Record<string, unknown>): StorageLayout {
     ["ym", "flat"] as const,
   );
   return {
-    postsDir,
+    ...(dir ? { dir } : {}),
+    ...(postsDir ? { postsDir } : {}),
     metadataDir: typeof values["metadata-dir"] === "string" ? values["metadata-dir"] : undefined,
     stateFile: typeof values["state-file"] === "string" ? values["state-file"] : undefined,
     mediaDir: typeof values["media-dir"] === "string" ? values["media-dir"] : undefined,

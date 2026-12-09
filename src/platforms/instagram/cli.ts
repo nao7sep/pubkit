@@ -50,7 +50,7 @@ Common options:
 `;
 
 const COMMON_FLAGS = ["credentials", "timeout-ms"];
-const STORAGE_FLAGS = ["posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
+const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 const POST_FLAGS = [
   "kind",
   "caption",

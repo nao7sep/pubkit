@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { parseStorage } from "../../src/cli-shared.ts";
 import { runCli } from "../../src/cli.ts";
 import {
   CLI_EXIT_CODES,
@@ -173,5 +174,26 @@ describe("JsonlLogger and CLI runner", () => {
     expect(authCode).toBe(CLI_EXIT_CODES.AUTH_ERROR);
     expect(errStderr).not.toContain("topsecret12345");
     expect(errStderr).toContain(REDACTED);
+  });
+
+  it("parses --dir shorthand alongside explicit storage overrides and rejects empty --dir", () => {
+    const basic = parseStorage({ dir: "/tmp/pub/sns/x" });
+    expect(basic).toEqual({
+      dir: "/tmp/pub/sns/x",
+      metadataDir: undefined,
+      stateFile: undefined,
+      mediaDir: undefined,
+      imagesDir: undefined,
+      videosDir: undefined,
+      grouping: "ym",
+    });
+
+    const withOverride = parseStorage({ dir: "/tmp/pub/sns/x", "posts-dir": "/tmp/custom/posts", grouping: "flat" });
+    expect(withOverride.dir).toBe("/tmp/pub/sns/x");
+    expect(withOverride.postsDir).toBe("/tmp/custom/posts");
+    expect(withOverride.grouping).toBe("flat");
+
+    expect(() => parseStorage({ dir: "  " })).toThrowError();
+    expect(() => parseStorage({})).toThrowError();
   });
 });
