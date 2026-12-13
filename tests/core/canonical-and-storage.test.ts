@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { renameWithRetry } from "../../src/core/canonical.ts";
 import {
   SYNC_STATE_FORMAT,
   canonicalJson,
@@ -214,5 +215,52 @@ describe("configurable StorageLayout and sync-state helpers", () => {
       wm = updateUtcWatermark(wm, item);
     }
     expect(wm.newestId).toBe("newest");
+  });
+
+  it("retries transient Windows NTFS rename locks and fails fast on POSIX or non-transient errors", async () => {
+    let attempts = 0;
+    const fakeWinRename = async () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        const err = Object.assign(new Error("busy"), { code: attempts === 1 ? "EBUSY" : "EPERM" });
+        throw err;
+      }
+    };
+    await renameWithRetry("a.tmp", "a.json", {
+      platform: "win32",
+      renameFn: fakeWinRename as unknown as Parameters<typeof renameWithRetry>[2] extends infer O
+        ? O extends { renameFn?: infer R }
+          ? R
+          : never
+        : never,
+      delaysMs: [1, 1, 1],
+    });
+    expect(attempts).toBe(3);
+
+    let posixAttempts = 0;
+    await expect(
+      renameWithRetry("a.tmp", "a.json", {
+        platform: "darwin",
+        renameFn: (async () => {
+          posixAttempts += 1;
+          throw Object.assign(new Error("perm"), { code: "EPERM" });
+        }) as unknown as typeof import("node:fs/promises").rename,
+        delaysMs: [1, 1],
+      }),
+    ).rejects.toThrow("perm");
+    expect(posixAttempts).toBe(1);
+
+    let nonTransientAttempts = 0;
+    await expect(
+      renameWithRetry("a.tmp", "a.json", {
+        platform: "win32",
+        renameFn: (async () => {
+          nonTransientAttempts += 1;
+          throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        }) as unknown as typeof import("node:fs/promises").rename,
+        delaysMs: [1, 1],
+      }),
+    ).rejects.toThrow("missing");
+    expect(nonTransientAttempts).toBe(1);
   });
 });

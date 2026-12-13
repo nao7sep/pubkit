@@ -6,10 +6,11 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, rename, unlink } from "node:fs/promises";
+import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { renameWithRetry } from "./canonical.ts";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
 import { maskUrlCredentials, redactString } from "./redact.ts";
 import type { DiagnosticLogger, FetchLike, RateLimitInfo } from "./types.ts";
@@ -367,7 +368,7 @@ export class HttpTransport {
       }
 
       stage = "rename";
-      await rename(tmpPath, destPath);
+      await renameWithRetry(tmpPath, destPath, { signal: options.signal });
     } catch (cause) {
       await unlink(tmpPath).catch(() => {});
       if (cause instanceof PubKitError) throw cause;

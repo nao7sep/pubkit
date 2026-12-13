@@ -7,6 +7,43 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PubKitError, fsError } from "./errors.ts";
+import { sleep } from "./sleep.ts";
+
+const WINDOWS_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const DEFAULT_WINDOWS_RENAME_DELAYS_MS = [25, 50, 100, 200] as const;
+
+/**
+ * Atomically renames `srcPath` onto `destPath`, retrying transient Windows NTFS lock errors
+ * (`EPERM`/`EBUSY`/`EACCES`, e.g. from antivirus scanners or sync clients) a few times with
+ * short backoff. Fails immediately on non-Windows platforms or non-transient errors.
+ */
+export async function renameWithRetry(
+  srcPath: string,
+  destPath: string,
+  options?: {
+    signal?: AbortSignal;
+    platform?: NodeJS.Platform;
+    renameFn?: typeof rename;
+    delaysMs?: readonly number[];
+  },
+): Promise<void> {
+  const platform = options?.platform ?? process.platform;
+  const renameFn = options?.renameFn ?? rename;
+  const delays = options?.delaysMs ?? DEFAULT_WINDOWS_RENAME_DELAYS_MS;
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await renameFn(srcPath, destPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (platform !== "win32" || !code || !WINDOWS_TRANSIENT_RENAME_CODES.has(code) || attempt >= delays.length) {
+        throw err;
+      }
+      await sleep(delays[attempt]!, options?.signal);
+    }
+  }
+}
 
 export function codePointCompare(a: string, b: string): number {
   if (a < b) return -1;
@@ -70,7 +107,7 @@ export async function writeBytesAtomic(
     if (mode !== undefined && process.platform !== "win32") {
       await chmod(tmpPath, mode);
     }
-    await rename(tmpPath, targetPath);
+    await renameWithRetry(tmpPath, targetPath);
   } catch (cause) {
     await unlink(tmpPath).catch(() => {});
     throw fsError(targetPath, "writing file atomically", cause);

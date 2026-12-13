@@ -196,11 +196,20 @@ export async function runCli(
   }
 }
 
-function isDirectInvocation(): boolean {
-  const entry = process.argv[1];
+export function isDirectInvocation(
+  entry: string | undefined = process.argv[1],
+  moduleUrl: string = import.meta.url,
+  platform: NodeJS.Platform = process.platform,
+  resolvePath: (p: string) => string = realpathSync,
+): boolean {
   if (!entry) return false;
   try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+    const resolvedEntry = resolvePath(entry);
+    const resolvedSelf = resolvePath(fileURLToPath(moduleUrl));
+    if (platform === "win32") {
+      return resolvedEntry.toLowerCase() === resolvedSelf.toLowerCase();
+    }
+    return resolvedEntry === resolvedSelf;
   } catch {
     return false;
   }

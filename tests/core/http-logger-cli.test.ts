@@ -1,9 +1,10 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseDownloadMediaFlag, parseStorage } from "../../src/cli-shared.ts";
-import { runCli } from "../../src/cli.ts";
+import { isDirectInvocation, runCli } from "../../src/cli.ts";
 import {
   CLI_EXIT_CODES,
   HttpTransport,
@@ -260,5 +261,27 @@ describe("JsonlLogger and CLI runner", () => {
     expect(errOut).not.toContain(draftLeak);
     const logged = await readFile(logFile, "utf8");
     expect(logged).not.toContain(draftLeak);
+  });
+
+  it("matches direct CLI invocation case-insensitively on win32 and case-sensitively on POSIX", () => {
+    const fakeResolve = (p: string) => p;
+    const sampleUrl = pathToFileURL("/opt/pubkit/dist/cli.js").href;
+    expect(
+      isDirectInvocation(
+        "c:\\work\\pubkit\\dist\\cli.js",
+        sampleUrl,
+        "win32",
+        (p) => (p.startsWith("/") ? "C:\\Work\\pubkit\\dist\\cli.js" : p),
+      ),
+    ).toBe(true);
+    expect(
+      isDirectInvocation(
+        "/Opt/pubkit/dist/cli.js",
+        sampleUrl,
+        "darwin",
+        fakeResolve,
+      ),
+    ).toBe(false);
+    expect(isDirectInvocation(undefined, sampleUrl, "win32", fakeResolve)).toBe(false);
   });
 });
