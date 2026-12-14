@@ -369,7 +369,7 @@ export class HttpTransport {
 
       stage = "rename";
       throwIfAborted(options.signal);
-      await renameWithRetry(tmpPath, destPath);
+      await renameWithRetry(tmpPath, destPath, { signal: options.signal });
     } catch (cause) {
       await unlink(tmpPath).catch(() => {});
       if (cause instanceof PubKitError) throw cause;

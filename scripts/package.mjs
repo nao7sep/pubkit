@@ -10,8 +10,10 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFi
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  FFMPEG_BUNDLE_MANIFEST,
   FFMPEG_BUNDLE_VERSION,
   currentFfmpegPlatformKey,
+  sha256Hex,
   verifyBundledFfmpegBinary,
 } from "appkit-ts/node";
 import { rolldown } from "rolldown";
@@ -121,12 +123,17 @@ async function main() {
     );
   }
   const pinnedText = readFileSync(pinnedPath, "utf8");
+  const expectedArchiveSha = FFMPEG_BUNDLE_MANIFEST[platformKey].ffmpeg.sha256;
+  const actualBinarySha = sha256Hex(readFileSync(ffmpegSrc));
   if (
     !pinnedText.includes(`version=${FFMPEG_BUNDLE_VERSION}\n`) ||
-    !pinnedText.includes(`platform=${platformKey}\n`)
+    !pinnedText.includes(`platform=${platformKey}\n`) ||
+    !pinnedText.includes(`archive.ffmpeg=${expectedArchiveSha}\n`) ||
+    !pinnedText.includes(`binary.ffmpeg=${actualBinarySha}\n`) ||
+    !pinnedText.includes(`verified=true\n`)
   ) {
     throw new Error(
-      `Bundled FFmpeg marker ${pinnedPath} does not match expected version=${FFMPEG_BUNDLE_VERSION} platform=${platformKey}. Re-run "npm run fetch:ffmpeg".`,
+      `Bundled FFmpeg marker ${pinnedPath} does not match pinned version=${FFMPEG_BUNDLE_VERSION} platform=${platformKey} or binary digest. Re-run "npm run fetch:ffmpeg".`,
     );
   }
   await verifyBundledFfmpegBinary(ffmpegSrc, "ffmpeg");

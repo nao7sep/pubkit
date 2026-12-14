@@ -4,7 +4,7 @@ A Node.js / TypeScript CLI and library for deterministic social media publishing
 
 PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, automatic privacy-safe media preparation, and Git-friendly Canonical JSON local archives with per-post media deduplication.
 
-> **Official APIs only:** PubKit talks directly to documented official HTTP APIs across all four platforms—no web scraping, no browser automation, and no sprawling per-platform SDK dependency trees. PubKit ships both as standalone portable CLI archives (macOS Apple Silicon and Windows x64) and as a Node.js/TypeScript package.
+> **Official APIs only:** PubKit talks directly to documented official HTTP APIs across all four platforms—no web scraping, no browser automation, and no sprawling per-platform SDK dependency trees. PubKit ships both as standalone portable CLI archives (macOS Apple Silicon and Windows x64) and as a Node.js/TypeScript source repository.
 
 ## Why PubKit?
 
@@ -52,7 +52,7 @@ Source builds require:
 - **Node.js `>=24.15.0`** (uses built-in `fetch` and `util.parseArgs`; an official **Node.js `>=26`** build with `--build-sea` support is required for `npm run package:binary`).
 - Sibling checkout of [`appkit-ts`](https://github.com/nao7sep/appkit-ts) beside `pubkit` (`file:../appkit-ts`).
 
-Clone both repositories side by side, build `appkit-ts`, install dependencies, fetch the pinned pure-GPLv3 FFmpeg `9.1` binary (~67 MB on macOS arm64 / ~80 MB archive on Windows x64, SHA-256 verified and cached locally), and build `pubkit`:
+Clone both repositories side by side, build `appkit-ts`, install dependencies, fetch the pinned pure-GPLv3 FFmpeg `9.1` binary (~29 MB zip on macOS Apple Silicon / ~119 MB zip on Windows x64, SHA-256 verified and cached locally; supported build targets are `darwin-arm64` and `win32-x64`), and build `pubkit`:
 
 ```bash
 git clone https://github.com/nao7sep/appkit-ts.git

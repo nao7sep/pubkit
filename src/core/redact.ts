@@ -30,13 +30,23 @@ const PUBKIT_SENSITIVE_QUERY_KEYS = new Set([
 ]);
 
 const PUBKIT_SENSITIVE_OBJECT_KEYS = new Set([
+  "accesstoken",
   "accesstokensecret",
+  "apikey",
   "apppassword",
   "appsecret",
+  "authorization",
   "bearertoken",
+  "clientsecret",
   "consumersecret",
+  "cookie",
+  "password",
+  "refreshtoken",
   "refreshjwt",
   "accessjwt",
+  "secret",
+  "setcookie",
+  "token",
 ]);
 
 const EXCLUDED_USER_CONTENT_KEYS = new Set([
@@ -120,7 +130,16 @@ function stripPubKitDiagnosticFields(
     return value;
   }
   if (value instanceof Error) {
-    return stripPubKitDiagnosticFields(serializeError(value), secrets, seen);
+    const serialized = serializeError(value);
+    if (value instanceof SyntaxError) {
+      // Strip raw JSON parse snippets that could contain secrets.
+      return stripPubKitDiagnosticFields(
+        { ...serialized, message: "Invalid JSON syntax.", stack: undefined },
+        secrets,
+        seen,
+      );
+    }
+    return stripPubKitDiagnosticFields(serialized, secrets, seen);
   }
 
   if (seen.has(value)) return "[Circular]";
@@ -129,8 +148,29 @@ function stripPubKitDiagnosticFields(
   if (Array.isArray(value)) {
     return value.map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
   }
-  if (value instanceof Map || value instanceof Set) {
-    return value;
+  if (value instanceof Map) {
+    const out: Record<string, unknown> = {};
+    for (const [rawKey, val] of value.entries()) {
+      const key = typeof rawKey === "string" ? rawKey : String(rawKey);
+      const norm = normalizeKeyForCheck(key);
+      const compact = norm.replace(/[-_]/g, "");
+      if (EXCLUDED_USER_CONTENT_KEYS.has(norm) || EXCLUDED_USER_CONTENT_KEYS.has(compact)) {
+        continue;
+      }
+      if (PUBKIT_SENSITIVE_OBJECT_KEYS.has(compact)) {
+        out[key] = REDACTED;
+        continue;
+      }
+      if (norm === "url" && typeof val === "string") {
+        out[key] = maskUrlCredentials(val, secrets);
+        continue;
+      }
+      out[key] = stripPubKitDiagnosticFields(val, secrets, seen);
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    return [...value].map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
   }
 
   const out: Record<string, unknown> = {};

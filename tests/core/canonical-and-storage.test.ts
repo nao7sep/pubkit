@@ -233,7 +233,6 @@ describe("configurable StorageLayout and sync-state helpers", () => {
           ? R
           : never
         : never,
-      delaysMs: [1, 1, 1],
     });
     expect(attempts).toBe(3);
 
@@ -245,7 +244,6 @@ describe("configurable StorageLayout and sync-state helpers", () => {
           posixAttempts += 1;
           throw Object.assign(new Error("perm"), { code: "EPERM" });
         }) as unknown as typeof import("node:fs/promises").rename,
-        delaysMs: [1, 1],
       }),
     ).rejects.toThrow("perm");
     expect(posixAttempts).toBe(1);
@@ -258,7 +256,6 @@ describe("configurable StorageLayout and sync-state helpers", () => {
           nonTransientAttempts += 1;
           throw Object.assign(new Error("missing"), { code: "ENOENT" });
         }) as unknown as typeof import("node:fs/promises").rename,
-        delaysMs: [1, 1],
       }),
     ).rejects.toThrow("missing");
     expect(nonTransientAttempts).toBe(1);

@@ -286,7 +286,9 @@ export function resolveFfmpegBinary(overridePath?: string): string {
     return resolveBundledFfmpegBinary("ffmpeg", {
       overridePath,
       searchDirs: standardBundledFfmpegSearchDirs({
-        execPath: process.execPath,
+        // In source/dev mode, `process.execPath` is the system Node binary (e.g. /opt/homebrew/bin/node),
+        // so only search beside `execPath` when running inside the standalone SEA executable.
+        execPath: isSea() ? process.execPath : undefined,
         appRoot: resolveAppRoot(),
       }),
     });
@@ -441,7 +443,6 @@ export async function prepareOutboundVideo(
     throw fsError(filePath, "reading video for upload", cause);
   }
 
-  const sharp = await getSharp();
   const baseFilename = path.basename(filePath);
   if (rawMode) {
     if (options.maxBytes !== undefined && fileInfo.size > options.maxBytes) {

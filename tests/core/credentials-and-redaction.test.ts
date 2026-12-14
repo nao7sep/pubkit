@@ -230,4 +230,30 @@ describe("credential redaction and user-content exclusion", () => {
     expect("text" in sanitized).toBe(false);
     expect("caption" in sanitized).toBe(false);
   });
+
+  it("redacts nested Maps, spaced sensitive keys, and strips raw SyntaxError messages", () => {
+    const nestedMap = new Map<string, unknown>([
+      ["caption", "Secret draft caption"],
+      ["Access Token", "tok-val"],
+      ["note", "contains my7char inside"],
+    ]);
+    const syntaxErr = new SyntaxError('Unexpected token "sk-secret-raw-json" at position 0');
+    const sanitized = sanitizeDiagnosticValue(
+      {
+        "Access Token": "top-secret",
+        bag: nestedMap,
+        parseErr: syntaxErr,
+      },
+      ["my7char"],
+    ) as Record<string, unknown>;
+
+    expect(sanitized["Access Token"]).toBe(REDACTED);
+    const bag = sanitized["bag"] as Record<string, unknown>;
+    expect("caption" in bag).toBe(false);
+    expect(bag["Access Token"]).toBe(REDACTED);
+    expect(bag["note"]).toBe(`contains ${REDACTED} inside`);
+    const parseErr = sanitized["parseErr"] as Record<string, unknown>;
+    expect(parseErr["message"]).toBe("Invalid JSON syntax.");
+    expect(JSON.stringify(parseErr)).not.toContain("sk-secret-raw-json");
+  });
 });

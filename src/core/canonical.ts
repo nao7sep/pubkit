@@ -26,15 +26,21 @@ export async function renameWithRetry(
     signal?: AbortSignal;
     platform?: NodeJS.Platform;
     renameFn?: typeof rename;
-    delaysMs?: readonly number[];
   },
 ): Promise<void> {
   throwIfAborted(options?.signal);
-  await appkitRenameWithRetry(srcPath, destPath, {
-    platform: options?.platform,
-    renameImpl: options?.renameFn,
-  });
-  throwIfAborted(options?.signal);
+  try {
+    await appkitRenameWithRetry(srcPath, destPath, {
+      platform: options?.platform,
+      renameImpl: options?.renameFn,
+      signal: options?.signal,
+    });
+  } catch (err) {
+    if (options?.signal?.aborted) {
+      throwIfAborted(options.signal);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -158,9 +164,21 @@ export async function writeCanonicalJsonIfChanged(
   const serialized = canonicalJson(value);
   const targetBytes = Buffer.from(serialized, "utf8");
   const targetPath = await resolveSymlinkTarget(filePath);
+  // Fail closed if an existing destination cannot be read (other than ENOENT)
+  // rather than replacing an unreadable file.
   try {
-    const written = await writeFileAtomic(targetPath, targetBytes, { mode });
-    return { path: filePath, written, bytes: targetBytes.byteLength };
+    const existing = await readFile(targetPath);
+    if (existing.equals(targetBytes)) {
+      return { path: filePath, written: false, bytes: targetBytes.byteLength };
+    }
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw fsError(targetPath, "reading existing file before atomic write", cause);
+    }
+  }
+  try {
+    await writeFileAtomic(targetPath, targetBytes, { mode, knownChanged: true });
+    return { path: filePath, written: true, bytes: targetBytes.byteLength };
   } catch (cause) {
     throw fsError(targetPath, "writing file atomically", cause);
   }

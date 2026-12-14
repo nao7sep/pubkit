@@ -103,13 +103,21 @@ jobs:
         working-directory: appkit-ts
         run: npm ci && npm run build
 
-      - name: Install, fetch FFmpeg, test, and package Windows portable binary
+      - name: Install dependencies (Windows)
         working-directory: pubkit
-        run: |
-          npm ci
-          npm run fetch:ffmpeg
-          npm test
-          npm run package:binary
+        run: npm ci
+
+      - name: Fetch bundled FFmpeg (Windows)
+        working-directory: pubkit
+        run: npm run fetch:ffmpeg
+
+      - name: Run tests (Windows)
+        working-directory: pubkit
+        run: npm test
+
+      - name: Package Windows portable binary
+        working-directory: pubkit
+        run: npm run package:binary
 
       - name: Smoke-test extracted Windows portable binary
         working-directory: pubkit
@@ -120,8 +128,11 @@ jobs:
           Expand-Archive -Path (Get-Item "dist-release/pubkit-*-win.zip").FullName -DestinationPath $stage
           $bundleDir = (Get-ChildItem -Directory $stage | Select-Object -First 1).FullName
           & "$bundleDir/pubkit.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bundleDir/pubkit.exe" x validate --text "hello" | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bundleDir/ffmpeg.exe" -version | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -Recurse -Force $stage
 
       - uses: actions/upload-artifact@v7
