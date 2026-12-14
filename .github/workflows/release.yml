@@ -189,6 +189,8 @@ jobs:
           fail_on_unmatched_files: true
           files: release-assets/pubkit-*.zip
           body: |
+            **PubKit ${{ github.ref_name }}** ([README](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md) · [日本語](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.ja.md))
+
             ## Standalone Portable Binaries
 
             Extract the archive for your platform and run `pubkit` directly (no Node.js installation required; `ffmpeg` and `sharp` are bundled alongside the executable):
