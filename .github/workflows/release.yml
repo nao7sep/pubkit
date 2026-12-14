@@ -22,6 +22,11 @@ jobs:
           repository: ${{ github.repository_owner }}/appkit-ts
           path: appkit-ts
 
+      - name: Log appkit-ts HEAD SHA
+        working-directory: appkit-ts
+        shell: bash
+        run: echo "appkit-ts HEAD=$(git rev-parse HEAD)"
+
       - name: Verify tag matches package.json version
         working-directory: pubkit
         shell: bash
@@ -81,6 +86,11 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/appkit-ts
           path: appkit-ts
+
+      - name: Log appkit-ts HEAD SHA
+        working-directory: appkit-ts
+        shell: bash
+        run: echo "appkit-ts HEAD=$(git rev-parse HEAD)"
 
       - name: Verify tag matches package.json version
         working-directory: pubkit
@@ -152,6 +162,24 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Guard against overwriting a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          if is_draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" --jq .draft 2>"$err_file")"; then
+            if [ "$is_draft" != "true" ]; then
+              echo "Release ${GITHUB_REF_NAME} is already published (draft=${is_draft}); refusing to overwrite." >&2
+              exit 1
+            fi
+          elif ! grep -q "HTTP 404" "$err_file"; then
+            cat "$err_file" >&2
+            exit 1
+          fi
 
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
