@@ -2,7 +2,7 @@
   "name": "pubkit",
   "version": "1.0.0",
   "private": true,
-  "description": "Multi-platform official-API social publishing, thread composition, delta sync, and validation CLI and library for X, Bluesky, Threads, and Instagram.",
+  "description": "Publish, curate, and archive posts across X, Bluesky, Threads, and Instagram directly through official APIs, with offline pre-flight validation and idempotent local sync.",
   "license": "GPL-3.0-or-later",
   "author": {
     "name": "Yoshinao Inoguchi",

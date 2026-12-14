@@ -1,6 +1,6 @@
 # PubKit
 
-A Node.js / TypeScript CLI and library for deterministic social media publishing, thread composition, curation discovery, batteries-included media sanitization, and idempotent local archiving across four official-API platforms: **X**, **Bluesky**, **Threads**, and **Instagram**.
+Publish, curate, and archive posts across X, Bluesky, Threads, and Instagram directly through official APIs, with offline pre-flight validation and idempotent local sync.
 
 PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, automatic privacy-safe media preparation, and Git-friendly Canonical JSON local archives with per-post media deduplication.
 
@@ -186,9 +186,9 @@ npm run test:full      # Run both the offline suite (npm test) and opt-in live s
 
 [GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE) © 2026 Yoshinao Inoguchi — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled FFmpeg `9.1`, `sharp` (`libvips`), `AppKit-TS`, and Node.js runtime notices and source routes.
 
-## Contact
+## Links
 
-- **Name:** Yoshinao Inoguchi
-- **GitHub:** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
-- **X:** [@nao7sep](https://x.com/nao7sep)
+- **Repository:** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
+- **Developer:** Yoshinao Inoguchi
 - **Email:** [yoshinao@inoguchi.com](mailto:yoshinao@inoguchi.com)
+- **X:** [@nao7sep](https://x.com/nao7sep)
