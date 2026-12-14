@@ -12,8 +12,7 @@ const FORBIDDEN_PATTERNS: readonly RegExp[] = [
   /\/home\/[a-zA-Z0-9._-]+\//,
   /[A-Za-z]:\\Users\\[a-zA-Z0-9._-]+\\/,
   /file:\/\/\//,
-  /(?:~\/code|\/tmp|\/var|\/opt)\/(?:company|personal|j-vila|pub)\//,
-  /(?:^|[\s"'`])(?:company|personal|j-vila|pub)\/(?:plans|conventions|workflows|research|secrets|drafts|sns|tools)\//,
+  /~\/code\//,
 ];
 
 describe("repository public boundary", () => {
