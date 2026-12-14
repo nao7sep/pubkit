@@ -41,6 +41,8 @@ export interface XPostInput {
   shareWithFollowers?: boolean;
   forSuperFollowersOnly?: boolean;
   longForm?: boolean;
+  /** Skip default image/video sanitization, sRGB conversion, and resizing; upload untouched bytes. */
+  rawMedia?: boolean;
 }
 
 export interface XThreadOptions {

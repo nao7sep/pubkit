@@ -80,6 +80,8 @@ export interface BlueskyPostInput {
   /** Optional caller-supplied ATProto record key (TID) for idempotent post retries. */
   rkey?: string;
   createdAt?: string;
+  /** Skip default image/video sanitization, sRGB conversion, and resizing; upload untouched bytes. */
+  rawMedia?: boolean;
 }
 
 export interface BlueskyThreadOptions {

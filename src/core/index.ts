@@ -9,4 +9,5 @@ export * from "./credentials.ts";
 export * from "./session-store.ts";
 export * from "./storage.ts";
 export * from "./http.ts";
+export * from "./media-prep.ts";
 export * from "./sync-runner.ts";

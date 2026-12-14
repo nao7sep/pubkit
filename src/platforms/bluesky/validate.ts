@@ -41,6 +41,7 @@ const ALLOWED_BLUESKY_POST_KEYS = new Set([
   "external",
   "rkey",
   "createdAt",
+  "rawMedia",
 ]);
 
 export function validateBlueskyPost(
@@ -217,7 +218,7 @@ export function validateBlueskyPost(
           message: `Unsupported Bluesky image format "${ext}" (expected jpg, jpeg, png, webp, or gif).`,
         });
       } else if (checkFiles) {
-        checkFileSize(img.path, BSKY_MAX_IMAGE_BYTES, `images[${i}].path`, "bluesky.images", issues);
+        checkFileSize(img.path, BSKY_MAX_IMAGE_BYTES, `images[${i}].path`, "bluesky.images", issues, !input.rawMedia);
       }
     }
   }
@@ -246,6 +247,7 @@ export function validateBlueskyPost(
         "external.thumbPath",
         "bluesky.external.thumb",
         issues,
+        !input.rawMedia,
       );
     }
   }
@@ -304,18 +306,28 @@ function checkFileSize(
   field: string,
   codePrefix: string,
   issues: ValidationIssue[],
+  willAutoOptimize = false,
 ): void {
   try {
     const info = statSync(filePath);
     if (info.size === 0) {
       issues.push({ severity: "error", code: `${codePrefix}.emptyFile`, field, message: `File is empty: ${filePath}` });
     } else if (info.size > maxBytes) {
-      issues.push({
-        severity: "error",
-        code: `${codePrefix}.tooLarge`,
-        field,
-        message: `File (${info.size} bytes) exceeds limit (${maxBytes} bytes): ${filePath}`,
-      });
+      if (willAutoOptimize) {
+        issues.push({
+          severity: "warning",
+          code: `${codePrefix}.willOptimize`,
+          field,
+          message: `Image file (${info.size} bytes) exceeds ${maxBytes} bytes and will be sanitized and resized to fit on upload (pass --raw-media to skip).`,
+        });
+      } else {
+        issues.push({
+          severity: "error",
+          code: `${codePrefix}.tooLarge`,
+          field,
+          message: `File (${info.size} bytes) exceeds limit (${maxBytes} bytes): ${filePath}`,
+        });
+      }
     }
   } catch {
     issues.push({ severity: "error", code: `${codePrefix}.notFound`, field, message: `File not found: ${filePath}` });

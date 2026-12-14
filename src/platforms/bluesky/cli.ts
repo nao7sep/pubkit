@@ -64,6 +64,7 @@ const BSKY_FLAG_HELP: Record<string, string> = {
   tag: "--tag <name>                 Hashtag metadata or search tag filter (repeatable)",
   image: "--image <path>               Attach a local image file (repeatable, up to 4)",
   alt: "--alt <text>                 Alt text matching each --image flag in order (repeatable)",
+  "raw-media": "--raw-media                  Upload local image/video bytes untouched (skip sanitization & resize)",
   file: "--file <items.json>          Path to JSON array of BlueskyPostInput items for thread",
   sort: "--sort <top|latest>          Search sort order",
   since: "--since <iso-utc>            Return posts at or after UTC ISO-8601 timestamp",
@@ -91,11 +92,11 @@ const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
 const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  validate: new Set(["text", "text-file", "lang", "tag", "image", "alt", "no-file-check"]),
+  validate: new Set(["text", "text-file", "lang", "tag", "image", "alt", "raw-media", "no-file-check"]),
   resolve: new Set(["timeout-ms"]),
   identity: new Set(COMMON_FLAGS),
-  post: new Set([...COMMON_FLAGS, "text", "text-file", "lang", "tag", "image", "alt", "dry-run", "no-file-check"]),
-  thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
+  post: new Set([...COMMON_FLAGS, "text", "text-file", "lang", "tag", "image", "alt", "raw-media", "dry-run", "no-file-check"]),
+  thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "raw-media", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set(COMMON_FLAGS),
   sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
@@ -168,6 +169,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     tag: { type: "string", multiple: true },
     image: { type: "string", multiple: true },
     alt: { type: "string", multiple: true },
+    "raw-media": { type: "boolean" },
     "dry-run": { type: "boolean" },
     "no-file-check": { type: "boolean" },
     file: { type: "string" },
@@ -203,6 +205,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       langs: v.lang,
       tags: v.tag,
       images: parseImages(v.image, v.alt),
+      ...(v["raw-media"] ? { rawMedia: true } : {}),
     };
     const res = validateBlueskyPost(input, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout(res);
@@ -217,6 +220,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       langs: v.lang,
       tags: v.tag,
       images: parseImages(v.image, v.alt),
+      ...(v["raw-media"] ? { rawMedia: true } : {}),
     };
     const check = validateBlueskyPost(input, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
@@ -231,9 +235,12 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     if (!Array.isArray(items) || items.length === 0) {
       throw new PubKitError("args.invalid", "Thread file must be a non-empty JSON array.");
     }
+    const normalizedItems = (items as BlueskyPostInput[]).map((item) =>
+      v["raw-media"] ? { ...item, rawMedia: true } : item,
+    );
     const check = new BlueskyClient({
       credentials: { format: "pubkit/bluesky-credentials@1", account: { did: "did:plc:dryrun" } },
-    }).validateThread(items as BlueskyPostInput[], { checkFiles: !v["no-file-check"] });
+    }).validateThread(normalizedItems, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout({ dryRun: true, ...check });
     return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
@@ -264,6 +271,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
         langs: v.lang,
         tags: v.tag,
         images: parseImages(v.image, v.alt),
+        ...(v["raw-media"] ? { rawMedia: true } : {}),
       };
       ctx.writeStdout(await client.post(input, ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
@@ -274,7 +282,10 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       if (!threadFile) throw new PubKitError("args.invalid", "thread requires --file <items.json>.");
       const items = await loadJsonFile(threadFile);
       if (!Array.isArray(items)) throw new PubKitError("args.invalid", "Thread file must be a JSON array.");
-      const receipt = await client.thread(items as BlueskyPostInput[], {
+      const normalizedItems = (items as BlueskyPostInput[]).map((item) =>
+        v["raw-media"] ? { ...item, rawMedia: true } : item,
+      );
+      const receipt = await client.thread(normalizedItems, {
         delayMs: intOpt(v["delay-ms"], "delay-ms"),
         signal: ctx.signal,
       });

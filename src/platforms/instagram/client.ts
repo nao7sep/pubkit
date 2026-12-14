@@ -4,7 +4,6 @@
  */
 
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import {
   HttpTransport,
@@ -17,6 +16,7 @@ import {
   mergeExistingMediaList,
   normalizeUtcTimestamp,
   persistRefreshedMetrics,
+  prepareOutboundVideo,
   readSyncState,
   resolveStorageLayout,
   runArchiveSync,
@@ -46,7 +46,11 @@ import type {
   InstagramSyncOptions,
   InstagramSyncResult,
 } from "./types.ts";
-import { validateInstagramPost } from "./validate.ts";
+import {
+  IG_MAX_CAROUSEL_VIDEO_BYTES,
+  IG_MAX_REEL_BYTES,
+  validateInstagramPost,
+} from "./validate.ts";
 
 const DEFAULT_API_VERSION = "v25.0";
 
@@ -192,30 +196,40 @@ export class InstagramClient {
   private async uploadResumableVideo(
     containerId: string,
     filePath: string,
+    options: { maxBytes: number; rawMedia?: boolean },
     signal?: AbortSignal,
   ): Promise<void> {
     const token = this.credentials.auth.accessToken;
-    const info = await stat(filePath);
-    const bodyStream = Readable.toWeb(createReadStream(filePath)) as ReadableStream;
+    const prepared = await prepareOutboundVideo(filePath, {
+      maxBytes: options.maxBytes,
+      rawMedia: options.rawMedia,
+      allowMovFallback: true,
+      signal,
+    });
+    try {
+      const bodyStream = Readable.toWeb(createReadStream(prepared.path)) as ReadableStream;
 
-    const res = await this.http.requestJson<{ success?: boolean; debug_info?: Record<string, unknown> }>(
-      `${this.ruploadBaseUrl}/${encodeURIComponent(containerId)}`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `OAuth ${token}`,
-          offset: "0",
-          file_size: String(info.size),
-          "Content-Length": String(info.size),
-          "Content-Type": "application/octet-stream",
+      const res = await this.http.requestJson<{ success?: boolean; debug_info?: Record<string, unknown> }>(
+        `${this.ruploadBaseUrl}/${encodeURIComponent(containerId)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `OAuth ${token}`,
+            offset: "0",
+            file_size: String(prepared.bytes),
+            "Content-Length": String(prepared.bytes),
+            "Content-Type": "application/octet-stream",
+          },
+          body: bodyStream,
+          timeoutMs: this.uploadTimeoutMs,
+          signal,
         },
-        body: bodyStream,
-        timeoutMs: this.uploadTimeoutMs,
-        signal,
-      },
-    );
-    if (res.status < 200 || res.status >= 300 || res.data?.success === false) {
-      throw classifyMetaGraphError("Instagram", res.status, res.data, this.http.getSecrets(), res.rateLimit);
+      );
+      if (res.status < 200 || res.status >= 300 || res.data?.success === false) {
+        throw classifyMetaGraphError("Instagram", res.status, res.data, this.http.getSecrets(), res.rateLimit);
+      }
+    } finally {
+      await prepared.cleanup();
     }
   }
 
@@ -293,7 +307,12 @@ export class InstagramClient {
         );
         if (!child?.id) throw new PubKitError("api.http", "Instagram carousel child creation failed.");
         if (item.mediaType === "VIDEO" && item.videoPath) {
-          await this.uploadResumableVideo(child.id, item.videoPath, signal);
+          await this.uploadResumableVideo(
+            child.id,
+            item.videoPath,
+            { maxBytes: IG_MAX_CAROUSEL_VIDEO_BYTES, rawMedia: input.rawMedia },
+            signal,
+          );
         }
         await this.pollContainer(child.id, signal);
         childIds.push(child.id);
@@ -352,7 +371,12 @@ export class InstagramClient {
       containerId = created.id;
 
       if (input.videoPath) {
-        await this.uploadResumableVideo(containerId, input.videoPath, signal);
+        await this.uploadResumableVideo(
+          containerId,
+          input.videoPath,
+          { maxBytes: IG_MAX_REEL_BYTES, rawMedia: input.rawMedia },
+          signal,
+        );
       }
     }
 

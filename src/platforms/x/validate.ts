@@ -216,7 +216,7 @@ export function validateXPost(
 
   let altCount = 0;
   if (input.media && input.media.length > 0) {
-    validateMediaList(input.media, checkFiles, issues);
+    validateMediaList(input.media, checkFiles, Boolean(input.rawMedia), issues);
     altCount = input.media.filter((m) => Boolean(m.altText?.trim())).length;
   }
 
@@ -241,6 +241,7 @@ export function validateXPost(
 function validateMediaList(
   media: readonly XMediaInput[],
   checkFiles: boolean,
+  rawMedia: boolean,
   issues: ValidationIssue[],
 ): void {
   const categories = new Set<XMediaCategory>();
@@ -285,12 +286,21 @@ function validateMediaList(
             message: `Media file is empty: ${item.path}`,
           });
         } else if (info.size > maxBytes) {
-          issues.push({
-            severity: "error",
-            code: "x.media.tooLarge",
-            field: `media[${i}].path`,
-            message: `Media file (${info.size} bytes) exceeds ${cat} limit (${maxBytes} bytes): ${item.path}`,
-          });
+          if (cat === "tweet_image" && !rawMedia) {
+            issues.push({
+              severity: "warning",
+              code: "x.media.willOptimize",
+              field: `media[${i}].path`,
+              message: `Image file (${info.size} bytes) exceeds ${maxBytes} bytes and will be sanitized and resized to fit on upload (pass --raw-media to skip).`,
+            });
+          } else {
+            issues.push({
+              severity: "error",
+              code: "x.media.tooLarge",
+              field: `media[${i}].path`,
+              message: `Media file (${info.size} bytes) exceeds ${cat} limit (${maxBytes} bytes): ${item.path}`,
+            });
+          }
         }
       } catch {
         issues.push({

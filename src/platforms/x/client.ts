@@ -216,6 +216,7 @@ export class XClient {
           classifyError: (s, d, rl) => classifyXHttpError(s, d, this.http.getSecrets(), rl),
           sleep: this.sleep,
           uploadTimeoutMs: this.uploadTimeoutMs,
+          rawMedia: input.rawMedia,
           signal,
         });
         mediaIds.push(up.mediaId);

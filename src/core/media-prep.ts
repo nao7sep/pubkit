@@ -1,0 +1,475 @@
+/**
+ * Batteries-included outbound social media preparation (`media-encoding-conventions`,
+ * `content-lifecycle-conventions`):
+ *
+ * - Images (in memory, source file untouched): bakes EXIF orientation, transforms any embedded
+ *   ICC profile into independently valid sRGB, strips all EXIF/XMP/IPTC/ICC metadata, bounds
+ *   inside 3840x3840 (`withoutEnlargement`), encodes as `Standard` WebP (quality 82, effort 4,
+ *   alphaQuality 100, smartSubsample), and if the encoded output exceeds the platform's hard byte
+ *   cap, steps down the bounding box in 1/8 increments of 3840 (3360 -> 2880 -> 2400 -> 1920 ->
+ *   1440 -> 960) while keeping WebP quality fixed at 82. Animated GIFs pass through untouched.
+ * - Videos (lossless stream copy via bundled `ffmpeg-static`): inspects duration/dimensions and
+ *   remuxes into a temporary clean `faststart` MP4 (or MOV fallback when permitted) with
+ *   `-map_metadata -1 -map_chapters -1 -map 0:v -map 0:a? -c copy` to strip GPS, timestamps, and
+ *   non-AV telemetry tracks without re-encoding.
+ * - Single opt-out (`rawMedia: true`): sends untouched source bytes without resize or stripping.
+ */
+
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readFile, stat, unlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import ffmpegStatic from "ffmpeg-static";
+import sharp, { type Metadata, type OutputInfo } from "sharp";
+import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
+
+export const OUTBOUND_IMAGE_MAX_EDGE = 3840;
+export const OUTBOUND_IMAGE_STEP_NUMERATORS = [8, 7, 6, 5, 4, 3, 2] as const;
+export const OUTBOUND_WEBP_STANDARD_OPTIONS = {
+  quality: 82,
+  effort: 4,
+  alphaQuality: 100,
+  smartSubsample: true,
+} as const;
+
+export interface PrepareOutboundImageOptions {
+  /** Target platform's hard byte cap for the uploaded image. */
+  maxBytes: number;
+  /** Skip sanitization, color conversion, format conversion, and resizing; send untouched bytes. */
+  rawMedia?: boolean;
+  /** Override base bounding box long edge (defaults to 3840). */
+  maxEdge?: number;
+}
+
+export interface PreparedOutboundImage {
+  bytes: Buffer;
+  mimeType: string;
+  filename: string;
+  width?: number;
+  height?: number;
+  sanitized: boolean;
+  resized: boolean;
+  originalBytes: number;
+}
+
+export interface VideoProbeInfo {
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  hasAudio: boolean;
+  hasPrivacyMetadata: boolean;
+}
+
+export interface PrepareOutboundVideoOptions {
+  /** Target platform's hard byte cap for the uploaded video (optional). */
+  maxBytes?: number;
+  /** Skip metadata stripping remux and upload the original file path directly. */
+  rawMedia?: boolean;
+  /** Allow falling back to MOV container stream-copy if a `.mov` input cannot mux into MP4. */
+  allowMovFallback?: boolean;
+  /** Override path to the ffmpeg executable (defaults to bundled `ffmpeg-static`). */
+  ffmpegPath?: string;
+  signal?: AbortSignal;
+}
+
+export interface PreparedOutboundVideo {
+  path: string;
+  bytes: number;
+  mimeType: string;
+  filename: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  sanitized: boolean;
+  /** Removes any temporary remuxed staging file; safe to call multiple times. */
+  cleanup: () => Promise<void>;
+}
+
+function inferImageMime(filePath: string, detectedFormat?: string): string {
+  const fmt = detectedFormat?.toLowerCase();
+  if (fmt === "webp") return "image/webp";
+  if (fmt === "png") return "image/png";
+  if (fmt === "gif") return "image/gif";
+  if (fmt === "jpeg" || fmt === "jpg") return "image/jpeg";
+
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".png") return "image/png";
+  if (ext === ".gif") return "image/gif";
+  return "image/jpeg";
+}
+
+function inferVideoMime(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".mov") return "video/quicktime";
+  return "video/mp4";
+}
+
+function replaceFilenameExt(filename: string, nextExt: string): string {
+  const ext = path.extname(filename);
+  const stem = ext ? filename.slice(0, -ext.length) : filename;
+  return `${stem || "media"}${nextExt}`;
+}
+
+function uprightDimensions(
+  width: number | undefined,
+  height: number | undefined,
+  orientation: number | undefined,
+): { width?: number; height?: number } {
+  if (!width || !height) return { width, height };
+  // EXIF orientations 5..8 rotate by 90/270 degrees, swapping width and height.
+  if (orientation !== undefined && orientation >= 5 && orientation <= 8) {
+    return { width: height, height: width };
+  }
+  return { width, height };
+}
+
+/**
+ * Computes candidate bounding-box edges for fixed-quality WebP step-down:
+ * starts at `baseEdge` (8/8) and steps down by 1/8 increments (7/8..2/8), skipping any step
+ * larger than the source's own longest edge after the initial pass.
+ */
+export function buildImageStepEdges(sourceLongEdge: number | undefined, baseEdge = OUTBOUND_IMAGE_MAX_EDGE): number[] {
+  const effectiveInitial =
+    sourceLongEdge !== undefined && sourceLongEdge > 0 ? Math.min(sourceLongEdge, baseEdge) : baseEdge;
+  const edges: number[] = [baseEdge];
+  for (const num of OUTBOUND_IMAGE_STEP_NUMERATORS.slice(1)) {
+    const candidate = Math.round((baseEdge * num) / 8);
+    if (candidate >= 1 && candidate < effectiveInitial) {
+      edges.push(candidate);
+    }
+  }
+  return edges;
+}
+
+export async function prepareOutboundImage(
+  filePath: string,
+  options: PrepareOutboundImageOptions,
+): Promise<PreparedOutboundImage> {
+  let raw: Buffer;
+  try {
+    raw = await readFile(filePath);
+  } catch (cause) {
+    throw fsError(filePath, "reading image for upload", cause);
+  }
+
+  const baseFilename = path.basename(filePath);
+  let meta: Metadata | undefined;
+  try {
+    meta = await sharp(raw, { animated: true }).metadata();
+  } catch (cause) {
+    if (!options.rawMedia) {
+      throw new PubKitError("media.processingFailed", `Unable to decode image "${baseFilename}".`, {
+        cause,
+      });
+    }
+  }
+
+  const upright = uprightDimensions(meta?.width, meta?.height, meta?.orientation);
+  const isAnimatedGif = meta?.format === "gif" && (meta.pages ?? 1) > 1;
+
+  if (options.rawMedia || isAnimatedGif) {
+    if (raw.byteLength > options.maxBytes) {
+      throw new PubKitError(
+        "validation.failed",
+        `Image "${baseFilename}" (${raw.byteLength} bytes) exceeds platform limit (${options.maxBytes} bytes).`,
+      );
+    }
+    return {
+      bytes: raw,
+      mimeType: inferImageMime(filePath, meta?.format),
+      filename: baseFilename,
+      width: upright.width,
+      height: upright.height,
+      sanitized: false,
+      resized: false,
+      originalBytes: raw.byteLength,
+    };
+  }
+
+  const baseEdge = options.maxEdge ?? OUTBOUND_IMAGE_MAX_EDGE;
+  const srcLongEdge = upright.width && upright.height ? Math.max(upright.width, upright.height) : undefined;
+  const stepEdges = buildImageStepEdges(srcLongEdge, baseEdge);
+
+  let lastBytes = 0;
+  for (const edge of stepEdges) {
+    let encoded: { data: Buffer; info: OutputInfo };
+    try {
+      encoded = await sharp(raw)
+        .rotate()
+        .toColorspace("srgb")
+        .resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
+        .webp(OUTBOUND_WEBP_STANDARD_OPTIONS)
+        .toBuffer({ resolveWithObject: true });
+    } catch (cause) {
+      throw new PubKitError("media.processingFailed", `Failed to sanitize and encode image "${baseFilename}".`, {
+        cause,
+      });
+    }
+
+    lastBytes = encoded.data.byteLength;
+    if (lastBytes <= options.maxBytes) {
+      const resized =
+        upright.width !== undefined && upright.height !== undefined
+          ? encoded.info.width < upright.width || encoded.info.height < upright.height
+          : false;
+      return {
+        bytes: encoded.data,
+        mimeType: "image/webp",
+        filename: replaceFilenameExt(baseFilename, ".webp"),
+        width: encoded.info.width,
+        height: encoded.info.height,
+        sanitized: true,
+        resized,
+        originalBytes: raw.byteLength,
+      };
+    }
+  }
+
+  throw new PubKitError(
+    "validation.failed",
+    `Image "${baseFilename}" remained ${lastBytes} bytes after stepping down to ${stepEdges[stepEdges.length - 1]}px WebP (limit ${options.maxBytes} bytes).`,
+  );
+}
+
+export function resolveFfmpegBinary(overridePath?: string): string {
+  const candidate = overridePath ?? (typeof ffmpegStatic === "string" ? ffmpegStatic : null);
+  if (!candidate) {
+    throw new PubKitError(
+      "media.processingFailed",
+      "Bundled ffmpeg binary is unavailable for this platform/architecture.",
+    );
+  }
+  return candidate;
+}
+
+function runFfmpeg(
+  ffmpegBin: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ code: number | null; stderr: string }> {
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpegBin, [...args], {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+
+    const chunks: Buffer[] = [];
+    let stderrBytes = 0;
+    const MAX_STDERR_BYTES = 128 * 1024;
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes < MAX_STDERR_BYTES) {
+        chunks.push(chunk);
+        stderrBytes += chunk.byteLength;
+      }
+    });
+
+    const onAbort = () => {
+      child.kill("SIGKILL");
+      reject(new PubKitError("cancelled", "Video preparation cancelled."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.on("error", (cause) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(new PubKitError("media.processingFailed", `Failed to launch ffmpeg: ${cause.message}`, { cause }));
+    });
+    child.on("close", (code) => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ code, stderr: Buffer.concat(chunks).toString("utf8") });
+    });
+  });
+}
+
+/** Parses FFmpeg's `-hide_banner -i <file>` stderr banner into duration, upright dimensions, and metadata flags. */
+export function parseFfmpegProbeStderr(stderr: string): VideoProbeInfo {
+  let durationSec: number | undefined;
+  const durMatch = /Duration:\s*(\d{2,}):(\d{2}):(\d{2}(?:\.\d+)?)/i.exec(stderr);
+  if (durMatch) {
+    const hours = Number(durMatch[1]);
+    const mins = Number(durMatch[2]);
+    const secs = Number(durMatch[3]);
+    if (Number.isFinite(hours) && Number.isFinite(mins) && Number.isFinite(secs)) {
+      durationSec = hours * 3600 + mins * 60 + secs;
+    }
+  }
+
+  let width: number | undefined;
+  let height: number | undefined;
+  const videoLineMatch = /Stream #\d+:\d+[^\n]*Video:[^\n]+/i.exec(stderr);
+  if (videoLineMatch) {
+    const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLineMatch[0]);
+    if (dimMatch) {
+      width = Number(dimMatch[1]);
+      height = Number(dimMatch[2]);
+    }
+  }
+
+  // Respect displaymatrix 90/270-degree rotation when reporting upright dimensions.
+  const rotMatch = /rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees/i.exec(stderr);
+  if (rotMatch && width !== undefined && height !== undefined) {
+    const deg = Math.abs(Math.round(Number(rotMatch[1]))) % 180;
+    if (deg === 90) {
+      const tmp = width;
+      width = height;
+      height = tmp;
+    }
+  }
+
+  const hasAudio = /Stream #\d+:\d+[^\n]*Audio:/i.test(stderr);
+  const hasPrivacyMetadata =
+    /^\s+(?:location(?:-[a-z0-9_]+)?|com\.apple\.quicktime\.location(?:\.ISO6709)?|creation_time)\s*:/im.test(stderr);
+
+  return {
+    ...(durationSec !== undefined ? { durationSec } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+    hasAudio,
+    hasPrivacyMetadata,
+  };
+}
+
+export async function inspectOutboundVideo(
+  filePath: string,
+  options?: { ffmpegPath?: string; signal?: AbortSignal },
+): Promise<VideoProbeInfo> {
+  const ffmpegBin = resolveFfmpegBinary(options?.ffmpegPath);
+  const { stderr } = await runFfmpeg(ffmpegBin, ["-hide_banner", "-i", filePath], options?.signal);
+  if (/No such file or directory/i.test(stderr)) {
+    throw fsError(filePath, "inspecting video file", new Error(stderr.trim()));
+  }
+  return parseFfmpegProbeStderr(stderr);
+}
+
+export async function prepareOutboundVideo(
+  filePath: string,
+  options: PrepareOutboundVideoOptions = {},
+): Promise<PreparedOutboundVideo> {
+  let fileInfo;
+  try {
+    fileInfo = await stat(filePath);
+  } catch (cause) {
+    throw fsError(filePath, "reading video for upload", cause);
+  }
+
+  const baseFilename = path.basename(filePath);
+  const probe = await inspectOutboundVideo(filePath, {
+    ffmpegPath: options.ffmpegPath,
+    signal: options.signal,
+  });
+
+  if (options.rawMedia) {
+    if (options.maxBytes !== undefined && fileInfo.size > options.maxBytes) {
+      throw new PubKitError(
+        "validation.failed",
+        `Video "${baseFilename}" (${fileInfo.size} bytes) exceeds platform limit (${options.maxBytes} bytes).`,
+      );
+    }
+    return {
+      path: filePath,
+      bytes: fileInfo.size,
+      mimeType: inferVideoMime(filePath),
+      filename: baseFilename,
+      width: probe.width,
+      height: probe.height,
+      durationSec: probe.durationSec,
+      sanitized: false,
+      cleanup: async () => {},
+    };
+  }
+
+  const ffmpegBin = resolveFfmpegBinary(options.ffmpegPath);
+  const makeTmpPath = (ext: string) =>
+    path.join(os.tmpdir(), `.pubkit-video-${process.pid}-${randomBytes(6).toString("hex")}${ext}`);
+
+  let tmpPath = makeTmpPath(".mp4");
+  let outputExt = ".mp4";
+  let outputMime = "video/mp4";
+
+  const remuxArgs = (dest: string): string[] => [
+    "-y",
+    "-hide_banner",
+    "-v",
+    "error",
+    "-i",
+    filePath,
+    "-map_metadata",
+    "-1",
+    "-map_chapters",
+    "-1",
+    "-map",
+    "0:v",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-movflags",
+    "+faststart",
+    dest,
+  ];
+
+  let res: { code: number | null; stderr: string };
+  try {
+    res = await runFfmpeg(ffmpegBin, remuxArgs(tmpPath), options.signal);
+    if (res.code !== 0 && options.allowMovFallback && path.extname(filePath).toLowerCase() === ".mov") {
+      await unlink(tmpPath).catch(() => {});
+      tmpPath = makeTmpPath(".mov");
+      outputExt = ".mov";
+      outputMime = "video/quicktime";
+      res = await runFfmpeg(ffmpegBin, remuxArgs(tmpPath), options.signal);
+    }
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+
+  if (res.code !== 0) {
+    await unlink(tmpPath).catch(() => {});
+    throw new PubKitError(
+      "media.processingFailed",
+      `Failed to strip metadata from video "${baseFilename}" via ffmpeg: ${res.stderr.trim() || `exit ${String(res.code)}`}`,
+    );
+  }
+
+  let outStat;
+  try {
+    outStat = await stat(tmpPath);
+  } catch (cause) {
+    await unlink(tmpPath).catch(() => {});
+    throw fsError(tmpPath, "reading sanitized temporary video", cause);
+  }
+
+  if (outStat.size === 0) {
+    await unlink(tmpPath).catch(() => {});
+    throw new PubKitError("media.processingFailed", `Sanitized video "${baseFilename}" produced 0 bytes.`);
+  }
+
+  if (options.maxBytes !== undefined && outStat.size > options.maxBytes) {
+    await unlink(tmpPath).catch(() => {});
+    throw new PubKitError(
+      "validation.failed",
+      `Sanitized video "${baseFilename}" (${outStat.size} bytes) exceeds platform limit (${options.maxBytes} bytes).`,
+    );
+  }
+
+  let cleaned = false;
+  const cleanup = async (): Promise<void> => {
+    if (cleaned) return;
+    cleaned = true;
+    await unlink(tmpPath).catch(() => {});
+  };
+
+  return {
+    path: tmpPath,
+    bytes: outStat.size,
+    mimeType: outputMime,
+    filename: replaceFilenameExt(baseFilename, outputExt),
+    width: probe.width,
+    height: probe.height,
+    durationSec: probe.durationSec,
+    sanitized: true,
+    cleanup,
+  };
+}

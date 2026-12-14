@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../../src/cli.ts";
-import type { InstagramCredentials } from "../../../src/core/index.ts";
+import { resolveFfmpegBinary, type InstagramCredentials } from "../../../src/core/index.ts";
 import { createInstagramClient, validateInstagramPost } from "../../../src/platforms/instagram/index.ts";
 
 const tempDirs: string[] = [];
@@ -84,7 +85,21 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
   it("streams local video via rupload.facebook.com with lowercase upload_type=resumable, sends Trial Reels trial_params, posts firstComment, and classifies subcode 2207085", async () => {
     const dir = makeTmp();
     const mp4 = path.join(dir, "trial.mp4");
-    writeFileSync(mp4, Buffer.from("FAKE-REEL-MP4-CONTENT"));
+    execFileSync(resolveFfmpegBinary(), [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=green:s=64x96:d=0.5",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      mp4,
+    ]);
 
     const calls: Array<{ url: string; method: string; body?: unknown; headers?: Record<string, string> }> = [];
 
@@ -158,7 +173,7 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     const ruploadCall = calls.find((c) => c.url.includes("rupload.facebook.com"));
     expect(ruploadCall?.headers?.["Authorization"]).toBe("OAuth ig-secret-token");
     expect(ruploadCall?.headers?.["offset"]).toBe("0");
-    expect(ruploadCall?.headers?.["file_size"]).toBe(String(Buffer.from("FAKE-REEL-MP4-CONTENT").byteLength));
+    expect(Number(ruploadCall?.headers?.["file_size"])).toBeGreaterThan(0);
 
     // Subcode 2207085 cleanly surfaces as api.tierRestricted
     await expect(client.delete("pub-reel-1")).rejects.toMatchObject({ code: "api.tierRestricted" });

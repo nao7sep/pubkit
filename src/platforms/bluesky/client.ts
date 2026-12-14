@@ -6,8 +6,7 @@
  */
 
 import { createReadStream } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import {
   HttpTransport,
@@ -21,6 +20,8 @@ import {
   mergeExistingMediaList,
   normalizeUtcTimestamp,
   persistRefreshedMetrics,
+  prepareOutboundImage,
+  prepareOutboundVideo,
   readSyncState,
   redactString,
   resolveStorageLayout,
@@ -59,20 +60,17 @@ import type {
   BlueskySyncResult,
   BlueskyThreadOptions,
 } from "./types.ts";
-import { validateBlueskyPost } from "./validate.ts";
+import {
+  BSKY_MAX_EXTERNAL_THUMB_BYTES,
+  BSKY_MAX_IMAGE_BYTES,
+  BSKY_MAX_VIDEO_BYTES,
+  validateBlueskyPost,
+} from "./validate.ts";
 
 const DEFAULT_ENTRYWAY = "https://bsky.social";
 const DEFAULT_PUBLIC_API = "https://public.api.bsky.app";
 const DEFAULT_VIDEO_SERVICE = "https://video.bsky.app";
 const DEFAULT_PLC_DIRECTORY = "https://plc.directory";
-
-function mimeForImagePath(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  if (ext === ".png") return "image/png";
-  if (ext === ".webp") return "image/webp";
-  if (ext === ".gif") return "image/gif";
-  return "image/jpeg";
-}
 
 function extForMime(mime: string): string {
   const clean = mime.toLowerCase().split(";")[0]?.trim() ?? "";
@@ -479,88 +477,106 @@ export class BlueskyClient {
    * - Handles HTTP 409 `already_exists` by reusing the returned `jobId`
    * - Uses exact `getServiceAuth` quirk (`aud: did:web:<USER_PDS_HOST>`, `lxm: com.atproto.repo.uploadBlob`)
    */
-  private async uploadVideo(filePath: string, signal?: AbortSignal): Promise<BlueskyBlobRef> {
-    const identity = await this.resolveIdentity(signal);
-    const session = await this.ensureSession(signal);
-    const pdsHost = new URL(identity.pdsEndpoint).hostname;
-    const exp = Math.floor(this.now() / 1000) + 30 * 60;
-
-    const authQuery = new URLSearchParams({
-      aud: `did:web:${pdsHost}`,
-      lxm: "com.atproto.repo.uploadBlob",
-      exp: String(exp),
-    });
-    const { data: authData } = await this.xrpc<{ token?: string }>(
-      "GET",
-      identity.pdsEndpoint,
-      "com.atproto.server.getServiceAuth",
-      { query: authQuery, bearer: session.accessToken, signal },
-    );
-    if (!authData?.token) {
-      throw new PubKitError("auth.failed", "Bluesky getServiceAuth response missing token.");
-    }
-
-    const fileInfo = await stat(filePath);
-    const streamBody = Readable.toWeb(createReadStream(filePath)) as ReadableStream;
-    const uploadUrl = `${this.videoServiceUrl}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(identity.did)}&name=${encodeURIComponent(path.basename(filePath))}`;
-    const upRes = await this.http.requestJson<Record<string, unknown>>(uploadUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${authData.token}`,
-        "Content-Type": "video/mp4",
-        "Content-Length": String(fileInfo.size),
-      },
-      body: streamBody,
-      timeoutMs: this.uploadTimeoutMs,
+  private async uploadVideo(
+    filePath: string,
+    rawMedia: boolean | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ blob: BlueskyBlobRef; aspectRatio?: { width: number; height: number } }> {
+    const prepared = await prepareOutboundVideo(filePath, {
+      maxBytes: BSKY_MAX_VIDEO_BYTES,
+      rawMedia,
       signal,
     });
+    try {
+      const identity = await this.resolveIdentity(signal);
+      const session = await this.ensureSession(signal);
+      const pdsHost = new URL(identity.pdsEndpoint).hostname;
+      const exp = Math.floor(this.now() / 1000) + 30 * 60;
 
-    const jobId = String(
-      upRes.data?.["jobId"] ?? (upRes.data?.["jobStatus"] as Record<string, unknown> | undefined)?.["jobId"] ?? "",
-    );
-    const isAlreadyExists = upRes.status === 409 && jobId.length > 0;
-    if (!isAlreadyExists && (upRes.status < 200 || upRes.status >= 300)) {
-      throw classifyBskyError(upRes.status, upRes.data, this.http.getSecrets(), upRes.rateLimit);
-    }
-    if (!jobId) {
-      throw new PubKitError("media.processingFailed", "Bluesky uploadVideo response missing jobId.");
-    }
-
-    // Poll getJobStatus with tolerance for isolated transient 5xx/network blips.
-    let consecutivePollErrors = 0;
-    for (let poll = 0; poll < 150; poll += 1) {
-      try {
-        const { data: stData } = await this.xrpc<{ jobStatus?: Record<string, unknown> }>(
-          "GET",
-          this.videoServiceUrl,
-          "app.bsky.video.getJobStatus",
-          { query: new URLSearchParams({ jobId }), signal },
-        );
-        consecutivePollErrors = 0;
-        const js = stData?.jobStatus;
-        const state = String(js?.["state"] ?? "");
-        if (state === "JOB_STATE_COMPLETED" && js?.["blob"]) {
-          return js["blob"] as BlueskyBlobRef;
-        }
-        if (state === "JOB_STATE_FAILED") {
-          throw new PubKitError(
-            "media.processingFailed",
-            `Bluesky video transcoding failed (${jobId}): ${String(js?.["message"] ?? js?.["error"] ?? "unknown")}`,
-          );
-        }
-      } catch (err) {
-        const transient =
-          isPubKitError(err) &&
-          (err.code === "api.network" ||
-            err.code === "api.timeout" ||
-            (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
-        if (!transient || consecutivePollErrors >= 2) throw err;
-        consecutivePollErrors += 1;
+      const authQuery = new URLSearchParams({
+        aud: `did:web:${pdsHost}`,
+        lxm: "com.atproto.repo.uploadBlob",
+        exp: String(exp),
+      });
+      const { data: authData } = await this.xrpc<{ token?: string }>(
+        "GET",
+        identity.pdsEndpoint,
+        "com.atproto.server.getServiceAuth",
+        { query: authQuery, bearer: session.accessToken, signal },
+      );
+      if (!authData?.token) {
+        throw new PubKitError("auth.failed", "Bluesky getServiceAuth response missing token.");
       }
-      await this.sleep(2_000, signal);
-    }
 
-    throw new PubKitError("api.timeout", `Timed out waiting for Bluesky video job ${jobId}.`);
+      const streamBody = Readable.toWeb(createReadStream(prepared.path)) as ReadableStream;
+      const uploadUrl = `${this.videoServiceUrl}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(identity.did)}&name=${encodeURIComponent(prepared.filename)}`;
+      const upRes = await this.http.requestJson<Record<string, unknown>>(uploadUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${authData.token}`,
+          "Content-Type": prepared.mimeType,
+          "Content-Length": String(prepared.bytes),
+        },
+        body: streamBody,
+        timeoutMs: this.uploadTimeoutMs,
+        signal,
+      });
+
+      const jobId = String(
+        upRes.data?.["jobId"] ?? (upRes.data?.["jobStatus"] as Record<string, unknown> | undefined)?.["jobId"] ?? "",
+      );
+      const isAlreadyExists = upRes.status === 409 && jobId.length > 0;
+      if (!isAlreadyExists && (upRes.status < 200 || upRes.status >= 300)) {
+        throw classifyBskyError(upRes.status, upRes.data, this.http.getSecrets(), upRes.rateLimit);
+      }
+      if (!jobId) {
+        throw new PubKitError("media.processingFailed", "Bluesky uploadVideo response missing jobId.");
+      }
+
+      const detectedAspect =
+        prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : undefined;
+
+      // Poll getJobStatus with tolerance for isolated transient 5xx/network blips.
+      let consecutivePollErrors = 0;
+      for (let poll = 0; poll < 150; poll += 1) {
+        try {
+          const { data: stData } = await this.xrpc<{ jobStatus?: Record<string, unknown> }>(
+            "GET",
+            this.videoServiceUrl,
+            "app.bsky.video.getJobStatus",
+            { query: new URLSearchParams({ jobId }), signal },
+          );
+          consecutivePollErrors = 0;
+          const js = stData?.jobStatus;
+          const state = String(js?.["state"] ?? "");
+          if (state === "JOB_STATE_COMPLETED" && js?.["blob"]) {
+            return {
+              blob: js["blob"] as BlueskyBlobRef,
+              ...(detectedAspect ? { aspectRatio: detectedAspect } : {}),
+            };
+          }
+          if (state === "JOB_STATE_FAILED") {
+            throw new PubKitError(
+              "media.processingFailed",
+              `Bluesky video transcoding failed (${jobId}): ${String(js?.["message"] ?? js?.["error"] ?? "unknown")}`,
+            );
+          }
+        } catch (err) {
+          const transient =
+            isPubKitError(err) &&
+            (err.code === "api.network" ||
+              err.code === "api.timeout" ||
+              (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
+          if (!transient || consecutivePollErrors >= 2) throw err;
+          consecutivePollErrors += 1;
+        }
+        await this.sleep(2_000, signal);
+      }
+
+      throw new PubKitError("api.timeout", `Timed out waiting for Bluesky video job ${jobId}.`);
+    } finally {
+      await prepared.cleanup();
+    }
   }
 
   async post(input: BlueskyPostInput, signal?: AbortSignal): Promise<BlueskyPostRecord> {
@@ -598,17 +614,22 @@ export class BlueskyClient {
     if (input.images && input.images.length > 0) {
       const uploadedImages: Array<Record<string, unknown>> = [];
       for (const img of input.images) {
-        const bytes = await readFile(img.path);
-        const blob = await this.uploadBlob(bytes, mimeForImagePath(img.path), signal);
+        const prepared = await prepareOutboundImage(img.path, {
+          maxBytes: BSKY_MAX_IMAGE_BYTES,
+          rawMedia: input.rawMedia,
+        });
+        const blob = await this.uploadBlob(prepared.bytes, prepared.mimeType, signal);
+        const aspectRatio =
+          img.aspectRatio ?? (prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : undefined);
         uploadedImages.push({
           alt: img.alt,
           image: blob,
-          ...(img.aspectRatio ? { aspectRatio: img.aspectRatio } : {}),
+          ...(aspectRatio ? { aspectRatio } : {}),
         });
       }
       mediaEmbed = { $type: "app.bsky.embed.images", images: uploadedImages };
     } else if (input.video) {
-      const videoBlob = await this.uploadVideo(input.video.path, signal);
+      const uploadedVideo = await this.uploadVideo(input.video.path, input.rawMedia, signal);
       const captions: Array<{ lang: string; file: BlueskyBlobRef }> = [];
       if (input.video.captions) {
         for (const cap of input.video.captions) {
@@ -617,18 +638,22 @@ export class BlueskyClient {
           captions.push({ lang: cap.lang, file: capBlob });
         }
       }
+      const videoAspect = input.video.aspectRatio ?? uploadedVideo.aspectRatio;
       mediaEmbed = {
         $type: "app.bsky.embed.video",
-        video: videoBlob,
+        video: uploadedVideo.blob,
         ...(input.video.alt ? { alt: input.video.alt } : {}),
-        ...(input.video.aspectRatio ? { aspectRatio: input.video.aspectRatio } : {}),
+        ...(videoAspect ? { aspectRatio: videoAspect } : {}),
         ...(captions.length > 0 ? { captions } : {}),
       };
     } else if (input.external) {
       let thumb: BlueskyBlobRef | undefined;
       if (input.external.thumbPath) {
-        const thumbBytes = await readFile(input.external.thumbPath);
-        thumb = await this.uploadBlob(thumbBytes, mimeForImagePath(input.external.thumbPath), signal);
+        const preparedThumb = await prepareOutboundImage(input.external.thumbPath, {
+          maxBytes: BSKY_MAX_EXTERNAL_THUMB_BYTES,
+          rawMedia: input.rawMedia,
+        });
+        thumb = await this.uploadBlob(preparedThumb.bytes, preparedThumb.mimeType, signal);
       }
       mediaEmbed = {
         $type: "app.bsky.embed.external",

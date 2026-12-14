@@ -54,6 +54,8 @@ export interface InstagramPostInput {
   locationId?: string;
   collaborators?: string[];
   userTags?: Array<{ username: string; x: number; y: number }>;
+  /** Skip default local video metadata stripping; upload untouched file bytes. */
+  rawMedia?: boolean;
 }
 
 export interface InstagramMediaRecord {

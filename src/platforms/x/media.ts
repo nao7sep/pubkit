@@ -3,19 +3,21 @@
  * and media normalization/download URL helpers (requesting `name=orig` for photos).
  */
 
-import { open, readFile, stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   PubKitError,
   fsError,
   isPubKitError,
+  prepareOutboundImage,
+  prepareOutboundVideo,
   throwIfAborted,
   type HttpTransport,
   type RateLimitInfo,
 } from "../../core/index.ts";
 import type { XAuthProvider } from "./auth.ts";
 import type { XMediaCategory, XMediaInput, XMediaRecord } from "./types.ts";
-import { inferXMediaCategory } from "./validate.ts";
+import { X_MAX_IMAGE_BYTES, X_MAX_VIDEO_BYTES, inferXMediaCategory } from "./validate.ts";
 
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB (< 5 MB recommended chunk ceiling)
 
@@ -42,6 +44,7 @@ export interface XMediaUploadDeps {
   classifyError: (status: number, data: unknown, rateLimit?: RateLimitInfo) => PubKitError;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   uploadTimeoutMs?: number;
+  rawMedia?: boolean;
   signal?: AbortSignal;
 }
 
@@ -72,13 +75,31 @@ export async function uploadXMedia(item: XMediaInput, deps: XMediaUploadDeps): P
   if (!category) {
     throw new PubKitError("validation.failed", `Unsupported X media file: ${item.path}`);
   }
-  const mime = mimeForFile(item.path, category);
-  const info = await stat(item.path);
 
-  const uploaded =
-    category === "tweet_image"
-      ? await uploadSimpleImage(item.path, mime, category, deps)
-      : await uploadChunkedMedia(item.path, info.size, mime, category, deps);
+  let uploaded: UploadedXMedia;
+  if (category === "tweet_image") {
+    const prepared = await prepareOutboundImage(item.path, {
+      maxBytes: X_MAX_IMAGE_BYTES,
+      rawMedia: deps.rawMedia,
+    });
+    uploaded = await uploadSimpleImageBytes(prepared.bytes, prepared.mimeType, prepared.filename, category, deps);
+  } else if (category === "tweet_video") {
+    const prepared = await prepareOutboundVideo(item.path, {
+      maxBytes: X_MAX_VIDEO_BYTES,
+      rawMedia: deps.rawMedia,
+      allowMovFallback: true,
+      signal: deps.signal,
+    });
+    try {
+      uploaded = await uploadChunkedMedia(prepared.path, prepared.bytes, prepared.mimeType, category, deps);
+    } finally {
+      await prepared.cleanup();
+    }
+  } else {
+    const mime = mimeForFile(item.path, category);
+    const info = await stat(item.path);
+    uploaded = await uploadChunkedMedia(item.path, info.size, mime, category, deps);
+  }
 
   if (item.altText && item.altText.trim().length > 0) {
     await xMediaRequest("POST", `${deps.baseUrl}/2/media/metadata`, deps, {
@@ -93,15 +114,15 @@ export async function uploadXMedia(item: XMediaInput, deps: XMediaUploadDeps): P
   return uploaded;
 }
 
-async function uploadSimpleImage(
-  filePath: string,
+async function uploadSimpleImageBytes(
+  bytes: Buffer,
   mime: string,
+  filename: string,
   category: XMediaCategory,
   deps: XMediaUploadDeps,
 ): Promise<UploadedXMedia> {
-  const bytes = await readFile(filePath);
   const form = new FormData();
-  form.append("media", new Blob([bytes], { type: mime }), path.basename(filePath));
+  form.append("media", new Blob([new Uint8Array(bytes)], { type: mime }), filename);
   form.append("media_category", category);
 
   const res = await xMediaRequest("POST", `${deps.baseUrl}/2/media/upload`, deps, { body: form });

@@ -1,6 +1,7 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { CLI_EXIT_CODES, isPubKitError, type XCredentials } from "../../../src/core/index.ts";
 import { runCli } from "../../../src/cli.ts";
@@ -36,7 +37,9 @@ describe("XClient publishing, threads, and entity decoding", () => {
   it("uploads image + alt text via v2 endpoints and decodes code-point entities before HTML unescaping", async () => {
     const dir = await makeTempDir();
     const imgFile = path.join(dir, "chart.png");
-    await writeFile(imgFile, Buffer.from("png-bytes"));
+    await sharp({ create: { width: 32, height: 24, channels: 3, background: { r: 30, g: 120, b: 210 } } })
+      .png()
+      .toFile(imgFile);
 
     const calls: Array<{ method: string; url: string }> = [];
     const client = createXClient({

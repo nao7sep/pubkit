@@ -71,6 +71,7 @@ const IG_FLAG_HELP: Record<string, string> = {
   "no-share-to-feed": "--no-share-to-feed           Keep reel off main profile grid",
   file: "--file <post.json>           Path to JSON InstagramPostInput object (required for carousel)",
   "hashtag-policy": "--hashtag-policy <mode>      warn-5 | strict-5 | legacy-30",
+  "raw-media": "--raw-media                  Upload local video bytes untouched (skip metadata stripping)",
   since: "--since <iso-utc|unix>       Start timestamp for account-insights",
   until: "--until <iso-utc|unix>       End timestamp for account-insights",
   mode: "--mode <top|recent>          Hashtag media ranking mode (default: top)",
@@ -105,6 +106,7 @@ const POST_FLAGS = [
   "no-share-to-feed",
   "file",
   "hashtag-policy",
+  "raw-media",
   "no-file-check",
 ];
 
@@ -179,6 +181,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     "no-share-to-feed": { type: "boolean" },
     file: { type: "string" },
     "dry-run": { type: "boolean" },
+    "raw-media": { type: "boolean" },
     "no-file-check": { type: "boolean" },
     "max-items": { type: "string" },
     "max-pages": { type: "string" },
@@ -236,7 +239,8 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       if (!loaded || typeof loaded !== "object" || Array.isArray(loaded)) {
         throw new PubKitError("args.invalid", "Instagram --file must contain a JSON object.");
       }
-      return loaded as InstagramPostInput;
+      const loadedObj = loaded as InstagramPostInput;
+      return v["raw-media"] ? { ...loadedObj, rawMedia: true } : loadedObj;
     }
 
     const inferredKind: InstagramPostKind =
@@ -257,6 +261,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       trialGraduationStrategy: trialStrategy,
       firstComment: v["first-comment"],
       firstCommentDelayMs: intOpt(v["first-comment-delay-ms"], "first-comment-delay-ms"),
+      ...(v["raw-media"] ? { rawMedia: true } : {}),
     };
   };
 

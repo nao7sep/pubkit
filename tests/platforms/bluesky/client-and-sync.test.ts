@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveFfmpegBinary } from "../../../src/core/index.ts";
 import { runCli } from "../../../src/cli.ts";
 import {
   SESSION_FORMAT,
@@ -240,7 +242,21 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
   it("uploads video using exact getServiceAuth aud=did:web:<USER_PDS_HOST> & lxm=com.atproto.repo.uploadBlob", async () => {
     const dir = makeTmp();
     const mp4 = path.join(dir, "clip.mp4");
-    writeFileSync(mp4, Buffer.from("fake-mp4-bytes"));
+    execFileSync(resolveFfmpegBinary(), [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=blue:s=64x48:d=0.5",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      mp4,
+    ]);
     const nowMs = Date.parse("2026-12-08T12:00:00Z");
 
     let seenServiceAuthUrl = "";

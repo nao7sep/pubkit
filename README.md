@@ -1,18 +1,28 @@
 # PubKit
 
-A zero-runtime-dependency Node.js / TypeScript CLI and library for deterministic social media publishing, thread composition, curation discovery, and idempotent local archiving across four official-API platforms: **X**, **Bluesky**, **Threads**, and **Instagram**.
+A Node.js / TypeScript CLI and library for deterministic social media publishing, thread composition, curation discovery, batteries-included media sanitization, and idempotent local archiving across four official-API platforms: **X**, **Bluesky**, **Threads**, and **Instagram**.
 
-PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, and Git-friendly Canonical JSON local archives with per-post media deduplication.
+PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, automatic privacy-safe media preparation, and Git-friendly Canonical JSON local archives with per-post media deduplication.
 
-> **Official APIs only:** PubKit interacts exclusively with documented official APIs. It does not scrape web sessions or automate browsers, and it ships as a source-only Node.js/TypeScript repository (no npm registry package or OS binary installer).
+> **Official APIs only:** PubKit talks directly to documented official HTTP APIs across all four platforms—no web scraping, no browser automation, and no sprawling per-platform SDK dependency trees. It ships as a source-only Node.js/TypeScript repository (no npm registry package or OS binary installer).
+
+## Why PubKit?
+
+Platform SDKs (where they even exist—Threads and Instagram lack official Node publishing SDKs) wrap raw endpoints, leaving every script or agent to rebuild the operational safeguards around them. PubKit focuses strictly on the publishing, curation, and archiving layer with consistent cross-platform guarantees:
+
+- **Direct, minimal official-API coverage:** One thin HTTP transport across X, Bluesky, Threads, and Instagram with structured error codes, secret redaction, timeout/abort propagation, and rate-limit parsing.
+- **Offline pre-flight validation:** Catch weighted character limits, X Pay-Per-Use URL surcharges, Bluesky grapheme/byte/facet rules, and Meta aspect-ratio/hashtag constraints via `validate` or `--dry-run` before touching any API.
+- **Batteries-included outbound media sanitization:** Local images and videos are automatically cleaned and sized before upload (using bundled `sharp` and `ffmpeg-static`, with no OS-installed FFmpeg required), while leaving source files on disk untouched.
+- **Crash-safe threads and session rotation:** Multi-post threads pre-validate all items before post #1 and emit partial-completion receipts on mid-chain failure; rotating OAuth/JWT tokens use process-locked atomic `--session-file` storage.
+- **Git-friendly idempotent local sync:** `sync` and `refresh-metrics` write recursive sorted-key Canonical JSON with byte-equality no-op writes and zero-HTTP media deduplication (`media_key`, `cid`, `media_id`).
 
 ## Requirements
 
-- **Node.js `>=24.15.0`** (uses built-in `fetch` and `util.parseArgs`)
+- **Node.js `>=24.15.0`** (uses built-in `fetch` and `util.parseArgs`; `npm install` fetches platform-matched `sharp` and `ffmpeg-static` binaries automatically)
 
 ## Quickstart
 
-Clone, install dev dependencies, and build:
+Clone, install dependencies, and build:
 
 ```bash
 git clone https://github.com/nao7sep/pubkit.git
@@ -72,6 +82,14 @@ node dist/cli.js x sync --help
 | **Threads** (`threads`) | OAuth 2.0 + proactive 60-day token refresh | `validate`, `me`, `post`, `thread`, `delete`, `sync` (posts + replies), `refresh-metrics`, `account-insights`, `search`, `profile` | In Meta Development Mode, `search` is scoped to your own tester posts and `profile` requires App Review / Advanced Access; `saves` is unavailable (`null`). |
 | **Instagram** (`instagram`) | Facebook Login (`graph.facebook.com` + `rupload.facebook.com`) | `validate`, `post` (photo + `--first-comment`, carousel, local MP4/MOV `reel`, `trial-reel`), `delete`, `sync`, `refresh-metrics` (unified `views`), `account-insights`, `discover-profile`, `hashtag-search` | `trial-reel` requires 1,000+ followers; `hashtag-search` requires Meta App Review (`Instagram Public Content Access`). |
 
+## Outbound Media Sanitization and Optimization
+
+For every platform that accepts local binary uploads (**X** images/videos, **Bluesky** images/external thumbnails/videos, and **Instagram** local Reels/carousel videos), PubKit sanitizes and optimizes media by default without modifying your original files on disk:
+
+- **Images (`sharp`, in memory):** Bakes EXIF orientation upright, converts any embedded ICC profile (such as Display P3) into independently valid sRGB, strips all EXIF/XMP/IPTC/ICC metadata (including GPS coordinates and timestamps), bounds dimensions inside `3840 × 3840` without enlargement, and encodes as WebP (`quality 82`, `effort 4`, `smartSubsample`, `alphaQuality 100`). If the encoded WebP still exceeds the platform's hard byte cap (e.g. Bluesky `2 MB`, Bluesky external thumbnail `1 MB`, X `5 MB`), quality stays fixed at `82` while the bounding box steps down in `1/8` increments (`3360 → 2880 → 2400 → 1920 → 1440 → 960` px) until it fits. Animated GIFs pass through untouched, and Bluesky automatically populates `aspectRatio` from the prepared dimensions.
+- **Videos (`ffmpeg-static`, lossless stream copy):** Inspects duration and dimensions and remuxes via `-map_metadata -1 -map_chapters -1 -map 0:v -map 0:a? -c copy -movflags +faststart` into a temporary file cleaned up immediately after upload, stripping container GPS, timestamps, and non-AV telemetry tracks without re-encoding.
+- **Raw opt-out (`--raw-media` / `rawMedia: true`):** Pass `--raw-media` on CLI (`post`, `thread`, `validate`) or `rawMedia: true` in library inputs to bypass resizing, color conversion, and metadata stripping and upload the original file bytes untouched.
+
 ## Local Archive Storage Layout
 
 `sync` and `refresh-metrics` write deterministic, recursive sorted-key Canonical JSON (2-space indent, LF, trailing newline) with atomic byte-equality no-op writes so unchanged archives produce zero Git diff.
@@ -119,6 +137,7 @@ if (check.valid) {
 ## Documentation
 
 - [docs/credentials-format.md](docs/credentials-format.md) — credential file schemas and `obf:` encoding for all four platforms
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — licences and source routes for bundled runtime packages (`sharp` / `libvips`, `ffmpeg-static` / FFmpeg)
 - [CHANGELOG.md](CHANGELOG.md) — release history
 
 ## Development
@@ -132,7 +151,7 @@ npm run test:live   # Opt-in live smoke tests (requires explicit env vars and re
 
 ## License
 
-[MIT License](LICENSE) © 2026 Yoshinao Inoguchi
+[GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE) © 2026 Yoshinao Inoguchi — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled `sharp` (`libvips`) and `ffmpeg-static` (FFmpeg) notices and source routes.
 
 ## Contact
 

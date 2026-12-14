@@ -63,6 +63,7 @@ const X_FLAG_HELP: Record<string, string> = {
   quote: "--quote <tweet-id>           Quote-post <tweet-id>",
   "reply-settings": "--reply-settings <mode>      following | mentionedUsers | verified | subscribers",
   "long-form": "--long-form                  Allow long-form Premium post length (>280 weighted chars)",
+  "raw-media": "--raw-media                  Upload local image/video bytes untouched (skip sanitization & resize)",
   file: "--file <items.json>          Path to JSON array of XPostInput items for thread",
   "include-media": "--include-media              Include attached media metadata/URLs",
   "include-private-metrics": "--include-private-metrics    Include non_public_metrics / organic_metrics (<=30d; default: off for get/sync, on for refresh-metrics)",
@@ -93,10 +94,10 @@ const COMMON_FLAGS = ["credentials", "timeout-ms"];
 const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  validate: new Set(["text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "no-file-check"]),
+  validate: new Set(["text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "raw-media", "no-file-check"]),
   me: new Set(COMMON_FLAGS),
-  post: new Set([...COMMON_FLAGS, "text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "dry-run", "no-file-check"]),
-  thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run", "no-file-check"]),
+  post: new Set([...COMMON_FLAGS, "text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "raw-media", "dry-run", "no-file-check"]),
+  thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "raw-media", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set([...COMMON_FLAGS, "include-media", "include-private-metrics"]),
   sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "user-id", "since-id", "since-time", "until-time", "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "include-private-metrics", "max-items", "max-pages"]),
@@ -169,6 +170,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     quote: { type: "string" },
     "reply-settings": { type: "string" },
     "long-form": { type: "boolean" },
+    "raw-media": { type: "boolean" },
     "dry-run": { type: "boolean" },
     "no-file-check": { type: "boolean" },
     file: { type: "string" },
@@ -218,6 +220,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
       quoteTweetId: v.quote,
       replySettings,
       longForm: v["long-form"],
+      ...(v["raw-media"] ? { rawMedia: true } : {}),
     };
     const result = validateXPost(input, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout(result);
@@ -234,6 +237,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
       quoteTweetId: v.quote,
       replySettings,
       longForm: v["long-form"],
+      ...(v["raw-media"] ? { rawMedia: true } : {}),
     };
     const check = validateXPost(input, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
@@ -248,7 +252,10 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     if (!Array.isArray(items) || items.length === 0) {
       throw new PubKitError("args.invalid", "Thread file must contain a non-empty JSON array of post objects.");
     }
-    const results = (items as XPostInput[]).map((item) => validateXPost(item, { checkFiles: !v["no-file-check"] }));
+    const normalizedItems = (items as XPostInput[]).map((item) =>
+      v["raw-media"] ? { ...item, rawMedia: true } : item,
+    );
+    const results = normalizedItems.map((item) => validateXPost(item, { checkFiles: !v["no-file-check"] }));
     const valid = results.every((r) => r.valid);
     ctx.writeStdout({ dryRun: true, valid, results });
     return valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
@@ -270,6 +277,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
         quoteTweetId: v.quote,
         replySettings,
         longForm: v["long-form"],
+        ...(v["raw-media"] ? { rawMedia: true } : {}),
       };
       ctx.writeStdout(await client.post(input, ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
@@ -282,7 +290,10 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
       if (!Array.isArray(items)) {
         throw new PubKitError("args.invalid", "Thread file must contain a JSON array of post objects.");
       }
-      const receipt = await client.thread(items as XPostInput[], {
+      const normalizedItems = (items as XPostInput[]).map((item) =>
+        v["raw-media"] ? { ...item, rawMedia: true } : item,
+      );
+      const receipt = await client.thread(normalizedItems, {
         delayMs: intOpt(v["delay-ms"], "delay-ms"),
         signal: ctx.signal,
       });

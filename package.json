@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "Multi-platform official-API social publishing, thread composition, delta sync, and validation CLI and library for X, Bluesky, Threads, and Instagram.",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "author": {
     "name": "Yoshinao Inoguchi",
     "email": "yoshinao@inoguchi.com"
@@ -47,7 +47,8 @@
     "dist",
     "docs",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"if(process.platform!=='win32')require('node:fs').chmodSync('dist/cli.js',0o755)\"",
@@ -65,6 +66,11 @@
     "vitest": "^5.1.2"
   },
   "allowScripts": {
+    "ffmpeg-static@5.3.0": true,
     "fsevents@2.3.3": false
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.3.0",
+    "sharp": "^0.35.6"
   }
 }

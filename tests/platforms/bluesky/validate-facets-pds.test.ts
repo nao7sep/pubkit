@@ -68,16 +68,27 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
       }).valid,
     ).toBe(true);
 
+    // Default mode allows oversized source images with a warning (auto-sanitized/resized on upload)
+    const autoOptImg = validateBlueskyPost({
+      text: "Photo auto-opt",
+      images: [{ path: img21Mb, alt: "2.1 MB image" }],
+    });
+    expect(autoOptImg.valid).toBe(true);
+    expect(autoOptImg.issues.some((i) => i.code === "bluesky.images.willOptimize")).toBe(true);
+
+    // rawMedia: true enforces the strict 2 MB image limit vs 1 MB external card thumbnail asymmetry
     const badImg = validateBlueskyPost({
       text: "Photo too big",
       images: [{ path: img21Mb, alt: "2.1 MB image" }],
+      rawMedia: true,
     });
     expect(badImg.valid).toBe(false);
     expect(badImg.issues.some((i) => i.code === "bluesky.images.tooLarge")).toBe(true);
 
-    // 1.5 MB fails as an external link card thumb (> 1 MB asymmetry!)
+    // 1.5 MB fails as an external link card thumb (> 1 MB asymmetry!) under rawMedia
     const badThumb = validateBlueskyPost({
       text: "Card",
+      rawMedia: true,
       external: {
         uri: "https://example.com",
         title: "Example",
