@@ -6,14 +6,14 @@ X、Bluesky、Threads、Instagram での投稿・キュレーション・アー�
 
 PubKit は、予測可能な JSON 出力、API クォータ消費前の厳密なオフライン事前検証、複数投稿スレッドにおける部分失敗レシート、プライバシーに配慮した自動メディア最適化、投稿ごとのメディア重複排除を備えた Git で扱いやすい Canonical JSON ローカルアーカイブを必要とする自動化パイプライン、スクリプト、エージェント向けに設計されています。
 
-> **公式 API のみを使用：** PubKit は 4 つのプラットフォームすべてでドキュメント化された公式 HTTP API と直接通信します。Web スクレイピングやブラウザ自動化、プラットフォームごとの肥大な SDK 依存ツリーは一切ありません。配布形式は、単体で動作するポータブル CLI アーカイブ（macOS Apple Silicon および Windows x64）と Node.js / TypeScript ソースリポジトリの両方に対応しています。
+> **公式 API のみを使用：** PubKit は 4 つのプラットフォームすべてでドキュメント化された公式 HTTP API と直接通信します。Web スクレイピングやブラウザ自動化、プラットフォームごとの肥大化した SDK 依存ツリーは一切ありません。配布形式は、単体で動作するポータブル CLI アーカイブ（macOS Apple Silicon および Windows x64）と Node.js / TypeScript ソースリポジトリの両方に対応しています。
 
 ## PubKit を選ぶ理由
 
 各プラットフォームの SDK（Threads と Instagram に至っては公式の Node 向け投稿 SDK 自体がありません）は生のエンドポイントをラップするだけで、運用上の安全対策はスクリプトやエージェント側で毎回作り直す必要があります。PubKit は投稿・キュレーション・アーカイブのレイヤーに特化し、プラットフォーム横断で一貫した保証を提供します。
 
 - **最小限で直接的な公式 API 対応：** X、Bluesky、Threads、Instagram に共通の薄い HTTP トランスポートを備え、構造化エラーコード、機密情報のマスキング、タイムアウト・中断（abort）の伝播、レート制限ヘッダーの解析を統一的に扱います。
-- **オフライン事前検証：** API を叩く前に、`validate` または `--dry-run` で重み付き文字数制限、X の従量課金（Pay-Per-Use）URL 割増料金、Bluesky の書記素・バイト数・ファセット規則、Meta のアスペクト比やハッシュタグ制約を検出します。
+- **オフライン事前検証：** API を呼び出す前に、`validate` または `--dry-run` で重み付き文字数制限、X の従量課金（Pay-Per-Use）URL 割増料金、Bluesky の書記素・バイト数・ファセット規則、Meta のアスペクト比やハッシュタグ制約を検出します。
 - **標準搭載の送信メディア最適化・メタデータ除去：** 同梱の `sharp` と pure-GPLv3 FFmpeg `9.1`（OS 側の FFmpeg インストール不要）を使い、ディスク上の元ファイルを変更せずにアップロード前の画像・動画を自動で最適化・メタデータ除去します。
 - **事前検証済みスレッドと部分失敗レシート：** 複数投稿スレッドでは 1 件目の投稿前に全項目の本文・ファセット・制約を検証し、途中で失敗した場合は完了分を含む構造化レシートを返します。ローテーションする OAuth / JWT トークンはプロセスロック付きの原子的な `--session-file` に保存します。
 - **Git で扱いやすい冪等なローカル同期：** `sync` と `refresh-metrics` はキーを再帰的にソートした Canonical JSON を書き出し、バイト単位で同一なら書き込みをスキップし、`media_key`・`cid`・`media_id` による HTTP リクエストゼロのメディア重複排除を行います。
@@ -190,7 +190,7 @@ npm run test:full      # オフラインテスト（npm test）とライブス�
 
 ## リンク
 
-- **リポジトリ：** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
+- **GitHub：** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
 - **開発者：** Yoshinao Inoguchi
 - **メール：** [yoshinao@inoguchi.com](mailto:yoshinao@inoguchi.com)
 - **X：** [@nao7sep](https://x.com/nao7sep)

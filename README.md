@@ -190,7 +190,7 @@ npm run test:full      # Run both the offline suite (npm test) and opt-in live s
 
 ## Links
 
-- **Repository:** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
+- **GitHub:** [nao7sep/pubkit](https://github.com/nao7sep/pubkit)
 - **Developer:** Yoshinao Inoguchi
 - **Email:** [yoshinao@inoguchi.com](mailto:yoshinao@inoguchi.com)
 - **X:** [@nao7sep](https://x.com/nao7sep)
