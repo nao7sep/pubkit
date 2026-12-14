@@ -122,6 +122,15 @@ export function validateXPost(
   const checkFiles = options.checkFiles ?? true;
   const issues: ValidationIssue[] = [];
 
+  if (input.rawMedia !== undefined && typeof input.rawMedia !== "boolean") {
+    issues.push({
+      severity: "error",
+      code: "x.rawMedia.invalid",
+      field: "rawMedia",
+      message: `rawMedia must be a boolean (got ${typeof input.rawMedia}).`,
+    });
+  }
+
   const { weightedLength, urls, normalizedText } = computeXWeightedLength(input.text ?? "");
   const maxWeighted = input.longForm ? X_LONG_FORM_MAX_WEIGHTED : X_STANDARD_MAX_WEIGHTED;
   const hasMedia = (input.media?.length ?? 0) > 0;
@@ -216,7 +225,7 @@ export function validateXPost(
 
   let altCount = 0;
   if (input.media && input.media.length > 0) {
-    validateMediaList(input.media, checkFiles, Boolean(input.rawMedia), issues);
+    validateMediaList(input.media, checkFiles, input.rawMedia === true, issues);
     altCount = input.media.filter((m) => Boolean(m.altText?.trim())).length;
   }
 

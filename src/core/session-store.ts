@@ -4,10 +4,10 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, stat, unlink, utimes } from "node:fs/promises";
+import { mkdir, open, readFile, stat, unlink, utimes, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
-import { decodeStoredSecret, encodeObfSecret, warnIfLoosePosixPermissions } from "./credentials.ts";
+import { decodeStoredSecret, encodeObfSecret, tightenOpenFilePermissions } from "./credentials.ts";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
 import { sleep } from "./sleep.ts";
 import type { PlatformId } from "./types.ts";
@@ -181,19 +181,27 @@ export class SessionStore {
     }
     if (!this.sessionFile) return null;
     const targetFile = await resolveSymlinkTarget(this.sessionFile);
+    let fh: FileHandle;
     try {
-      const raw = await readFile(targetFile, "utf8");
-      const decoded = decodeSessionFromDisk(raw, targetFile, this.platform, this.binding);
-      // Tighten loose POSIX permissions only after verifying the file carries a valid PubKit session header.
-      await warnIfLoosePosixPermissions(targetFile, this.onWarn);
-      this.cached = decoded;
-      return this.cached;
+      fh = await open(targetFile, "r");
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         return null;
       }
+      throw fsError(targetFile, "reading session file", err);
+    }
+    try {
+      const raw = await fh.readFile("utf8");
+      const decoded = decodeSessionFromDisk(raw, targetFile, this.platform, this.binding);
+      // Tighten loose POSIX permissions on the exact same open FD only after verifying the PubKit session header.
+      await tightenOpenFilePermissions(fh, targetFile, this.onWarn);
+      this.cached = decoded;
+      return this.cached;
+    } catch (err) {
       if (err instanceof PubKitError) throw err;
       throw fsError(targetFile, "reading session file", err);
+    } finally {
+      await fh.close();
     }
   }
 

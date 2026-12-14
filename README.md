@@ -13,12 +13,12 @@ Platform SDKs (where they even exist—Threads and Instagram lack official Node 
 - **Direct, minimal official-API coverage:** One thin HTTP transport across X, Bluesky, Threads, and Instagram with structured error codes, secret redaction, timeout/abort propagation, and rate-limit parsing.
 - **Offline pre-flight validation:** Catch weighted character limits, X Pay-Per-Use URL surcharges, Bluesky grapheme/byte/facet rules, and Meta aspect-ratio/hashtag constraints via `validate` or `--dry-run` before touching any API.
 - **Batteries-included outbound media sanitization:** Local images and videos are automatically cleaned and sized before upload (using bundled `sharp` and `ffmpeg-static`, with no OS-installed FFmpeg required), while leaving source files on disk untouched.
-- **Crash-safe threads and session rotation:** Multi-post threads pre-validate all items before post #1 and emit partial-completion receipts on mid-chain failure; rotating OAuth/JWT tokens use process-locked atomic `--session-file` storage.
+- **Pre-validated threads with partial-failure receipts:** Multi-post threads validate text, facets, and constraints across all items before post #1 and return structured partial-completion receipts if a later post fails; rotating OAuth/JWT tokens use process-locked atomic `--session-file` storage.
 - **Git-friendly idempotent local sync:** `sync` and `refresh-metrics` write recursive sorted-key Canonical JSON with byte-equality no-op writes and zero-HTTP media deduplication (`media_key`, `cid`, `media_id`).
 
 ## Requirements
 
-- **Node.js `>=24.15.0`** (uses built-in `fetch` and `util.parseArgs`; `npm install` fetches platform-matched `sharp` and `ffmpeg-static` binaries automatically)
+- **Node.js `>=24.15.0`** (uses built-in `fetch` and `util.parseArgs`; `npm install` fetches platform-matched `sharp` and `ffmpeg-static` binaries automatically on supported host targets: macOS arm64/x64, Windows x64/ia32, and Linux x64/arm64)
 
 ## Quickstart
 
@@ -86,9 +86,9 @@ node dist/cli.js x sync --help
 
 For every platform that accepts local binary uploads (**X** images/videos, **Bluesky** images/external thumbnails/videos, and **Instagram** local Reels/carousel videos), PubKit sanitizes and optimizes media by default without modifying your original files on disk:
 
-- **Images (`sharp`, in memory):** Bakes EXIF orientation upright, converts any embedded ICC profile (such as Display P3) into independently valid sRGB, strips all EXIF/XMP/IPTC/ICC metadata (including GPS coordinates and timestamps), bounds dimensions inside `3840 × 3840` without enlargement, and encodes as WebP (`quality 82`, `effort 4`, `smartSubsample`, `alphaQuality 100`). If the encoded WebP still exceeds the platform's hard byte cap (e.g. Bluesky `2 MB`, Bluesky external thumbnail `1 MB`, X `5 MB`), quality stays fixed at `82` while the bounding box steps down in `1/8` increments (`3360 → 2880 → 2400 → 1920 → 1440 → 960` px) until it fits. Animated GIFs pass through untouched, and Bluesky automatically populates `aspectRatio` from the prepared dimensions.
-- **Videos (`ffmpeg-static`, lossless stream copy):** Inspects duration and dimensions and remuxes via `-map_metadata -1 -map_chapters -1 -map 0:v -map 0:a? -c copy -movflags +faststart` into a temporary file cleaned up immediately after upload, stripping container GPS, timestamps, and non-AV telemetry tracks without re-encoding.
-- **Raw opt-out (`--raw-media` / `rawMedia: true`):** Pass `--raw-media` on CLI (`post`, `thread`, `validate`) or `rawMedia: true` in library inputs to bypass resizing, color conversion, and metadata stripping and upload the original file bytes untouched.
+- **Images (`sharp`, in memory):** Bakes EXIF orientation upright, converts any embedded ICC profile (such as Display P3) into independently valid sRGB, strips all EXIF/XMP/IPTC/ICC metadata (including GPS coordinates and timestamps), bounds dimensions inside `3840 × 3840` without enlargement, and encodes as WebP (`quality 82`, `effort 4`, `smartSubsample`, `alphaQuality 100`). If the encoded WebP still exceeds the platform's hard byte cap (e.g. Bluesky `2 MB`, Bluesky external thumbnail `1 MB`, X `5 MB`), quality stays fixed at `82` while the bounding box steps down in `1/8` increments (`3360 → 2880 → 2400 → 1920 → 1440 → 960` px) until it fits. Animated GIFs and animated WebP pass through untouched, and Bluesky automatically populates `aspectRatio` from the prepared single-frame dimensions.
+- **Videos (`ffmpeg-static`, lossless stream copy):** Inspects duration and dimensions and remuxes via `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1 -map 0:v -map 0:a? -c copy -movflags +faststart` inside a private (`0700`) temporary directory cleaned up immediately after upload, stripping global and stream-level GPS, timestamps, and non-AV telemetry tracks without re-encoding.
+- **Raw opt-out (`--raw-media` / `rawMedia: true`):** Pass `--raw-media` on CLI (`post`, `thread`, `validate`) or `rawMedia: true` in library inputs to bypass resizing, color conversion, metadata stripping, and ffmpeg invocation and upload the original file bytes untouched.
 
 ## Local Archive Storage Layout
 
@@ -130,7 +130,7 @@ if (check.valid) {
 
 ## Security and Diagnostics
 
-- **Credential hygiene:** Keep credential and `--session-file` files `chmod 600` on POSIX systems (PubKit warns on `stderr` if group or world bits are set). Rotating session tokens stay in lock-protected `--session-file` files rather than mutating static credential files.
+- **Credential hygiene:** Keep credential and `--session-file` files `chmod 600` on POSIX systems (after verifying a valid PubKit format header, PubKit warns on `stderr` and automatically tightens group/world-readable files to `chmod 600`). Rotating session tokens stay in lock-protected `--session-file` files rather than mutating static credential files.
 - **Structured logging:** Pass `--log-file <path>` to append Universal JSON Lines diagnostics (`0600` on POSIX). Registered secrets, OAuth parameters, Bearer/OAuth headers, and sensitive query parameters are redacted automatically, and user post text/captions are excluded from logs.
 - **Deterministic exit codes:** `0` success, `1` runtime/API error, `2` usage or validation error, `3` authentication error, `4` rate limit, `5` partial failure (e.g., mid-thread failure or per-item sync errors), `130` cancelled (`SIGINT`/`SIGTERM`).
 

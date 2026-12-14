@@ -76,6 +76,24 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
     expect(autoOptImg.valid).toBe(true);
     expect(autoOptImg.issues.some((i) => i.code === "bluesky.images.willOptimize")).toBe(true);
 
+    // Oversized GIF stays a hard error even in default mode (animated GIFs pass through untouched)
+    const bigGif = path.join(dir, "2_1mb.gif");
+    writeFileSync(bigGif, Buffer.alloc(BSKY_MAX_IMAGE_BYTES + 1, 1));
+    const badGif = validateBlueskyPost({
+      text: "GIF too big",
+      images: [{ path: bigGif, alt: "2.1 MB gif" }],
+    });
+    expect(badGif.valid).toBe(false);
+    expect(badGif.issues.some((i) => i.code === "bluesky.images.tooLarge")).toBe(true);
+
+    // Non-boolean rawMedia is rejected at validation time
+    const badRawFlag = validateBlueskyPost({
+      text: "Bad flag",
+      rawMedia: "false" as unknown as boolean,
+    });
+    expect(badRawFlag.valid).toBe(false);
+    expect(badRawFlag.issues.some((i) => i.code === "bluesky.rawMedia.invalid")).toBe(true);
+
     // rawMedia: true enforces the strict 2 MB image limit vs 1 MB external card thumbnail asymmetry
     const badImg = validateBlueskyPost({
       text: "Photo too big",

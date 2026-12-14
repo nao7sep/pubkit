@@ -76,6 +76,15 @@ export function validateBlueskyPost(
     }
   }
 
+  if (input.rawMedia !== undefined && typeof input.rawMedia !== "boolean") {
+    issues.push({
+      severity: "error",
+      code: "bluesky.rawMedia.invalid",
+      field: "rawMedia",
+      message: `rawMedia must be a boolean (got ${typeof input.rawMedia}).`,
+    });
+  }
+
   const normalizedText = normalizeText(input.text ?? "");
   const graphemes = countGraphemes(normalizedText);
   const bytes = utf8ByteLength(normalizedText);
@@ -218,7 +227,9 @@ export function validateBlueskyPost(
           message: `Unsupported Bluesky image format "${ext}" (expected jpg, jpeg, png, webp, or gif).`,
         });
       } else if (checkFiles) {
-        checkFileSize(img.path, BSKY_MAX_IMAGE_BYTES, `images[${i}].path`, "bluesky.images", issues, !input.rawMedia);
+        // Animated GIFs pass through untouched, so keep strict byte-cap enforcement for `.gif`.
+        const willAutoOptimize = input.rawMedia !== true && ext !== ".gif";
+        checkFileSize(img.path, BSKY_MAX_IMAGE_BYTES, `images[${i}].path`, "bluesky.images", issues, willAutoOptimize);
       }
     }
   }
@@ -241,13 +252,14 @@ export function validateBlueskyPost(
       });
     }
     if (input.external.thumbPath && checkFiles) {
+      const thumbExt = path.extname(input.external.thumbPath).toLowerCase();
       checkFileSize(
         input.external.thumbPath,
         BSKY_MAX_EXTERNAL_THUMB_BYTES,
         "external.thumbPath",
         "bluesky.external.thumb",
         issues,
-        !input.rawMedia,
+        input.rawMedia !== true && thumbExt !== ".gif",
       );
     }
   }

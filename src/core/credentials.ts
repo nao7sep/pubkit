@@ -3,7 +3,7 @@
  * POSIX permission checks, and secret-value collection for redaction.
  */
 
-import { chmod, readFile, stat } from "node:fs/promises";
+import { chmod, open, stat, type FileHandle } from "node:fs/promises";
 import { PubKitError, fsError } from "./errors.ts";
 import type { PlatformId } from "./types.ts";
 
@@ -36,6 +36,35 @@ export function decodeStoredSecret(raw: unknown): string | null {
   return decoded;
 }
 
+export async function tightenOpenFilePermissions(
+  fh: FileHandle,
+  filePath: string,
+  onWarn?: (message: string) => void,
+): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  try {
+    const info = await fh.stat();
+    if (info.isFile() && (info.mode & 0o077) !== 0) {
+      let tightened = false;
+      try {
+        await fh.chmod(0o600);
+        tightened = true;
+      } catch {
+        // Best effort: report warning even if filesystem forbids chmod.
+      }
+      onWarn?.(
+        tightened
+          ? `Credential/session file "${filePath}" had group- or world-readable permissions; tightened to chmod 600.`
+          : `Credential/session file "${filePath}" has group- or world-readable permissions; run chmod 600.`,
+      );
+      return true;
+    }
+  } catch {
+    // Ignore stat errors; readFile surfaces real FS failures.
+  }
+  return false;
+}
+
 export async function warnIfLoosePosixPermissions(
   filePath: string,
   onWarn?: (message: string) => void,
@@ -43,7 +72,7 @@ export async function warnIfLoosePosixPermissions(
   if (process.platform === "win32") return false;
   try {
     const info = await stat(filePath);
-    if ((info.mode & 0o077) !== 0) {
+    if (info.isFile() && (info.mode & 0o077) !== 0) {
       let tightened = false;
       try {
         await chmod(filePath, 0o600);
@@ -143,26 +172,36 @@ async function readCredentialJson(
   platform: PlatformId,
   onWarn?: (message: string) => void,
 ): Promise<Record<string, unknown>> {
-  let text: string;
+  let fh: FileHandle;
   try {
-    text = await readFile(filePath, "utf8");
+    fh = await open(filePath, "r");
   } catch (cause) {
     throw fsError(filePath, "reading credentials file", cause);
   }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
-  } catch {
-    // Do NOT attach raw V8 SyntaxError cause, which quotes raw file fragments (potential secrets).
-    throw new PubKitError("store.invalid", `Credentials file is not valid JSON: ${filePath}`, {
-      details: { path: filePath },
-    });
+    let text: string;
+    try {
+      text = await fh.readFile("utf8");
+    } catch (cause) {
+      throw fsError(filePath, "reading credentials file", cause);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // Do NOT attach raw V8 SyntaxError cause, which quotes raw file fragments (potential secrets).
+      throw new PubKitError("store.invalid", `Credentials file is not valid JSON: ${filePath}`, {
+        details: { path: filePath },
+      });
+    }
+    const obj = asObject(parsed, filePath, "Credentials file");
+    assertCredentialFormat(obj, platform, filePath);
+    // Tighten loose POSIX permissions on the exact same open FD only after format-header validation.
+    await tightenOpenFilePermissions(fh, filePath, onWarn);
+    return obj;
+  } finally {
+    await fh.close();
   }
-  const obj = asObject(parsed, filePath, "Credentials file");
-  assertCredentialFormat(obj, platform, filePath);
-  // Tighten loose POSIX permissions only after verifying the file carries a valid PubKit format header.
-  await warnIfLoosePosixPermissions(filePath, onWarn);
-  return obj;
 }
 
 export interface XCredentials {

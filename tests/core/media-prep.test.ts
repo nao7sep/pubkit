@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -130,10 +130,10 @@ describe("outbound media preparation (images and video)", () => {
     expect(stepped.resized).toBe(true);
   });
 
-  it("passes animated GIFs through untouched instead of flattening animation", async () => {
+  it("passes animated GIFs and animated WebP through untouched with single-frame height (not stacked)", async () => {
     const dir = await makeTempDir();
     const gifPath = path.join(dir, "anim.gif");
-    // Build a real multi-frame animated GIF via bundled ffmpeg-static
+    // Build a real multi-frame 32x16 animated GIF via bundled ffmpeg-static
     execFileSync(resolveFfmpegBinary(), [
       "-y",
       "-hide_banner",
@@ -142,18 +142,31 @@ describe("outbound media preparation (images and video)", () => {
       "-f",
       "lavfi",
       "-i",
-      "testsrc=duration=0.4:size=16x16:rate=5",
+      "testsrc=duration=0.4:size=32x16:rate=5",
       gifPath,
     ]);
 
-    const original = await readFile(gifPath);
-    const prepared = await prepareOutboundImage(gifPath, { maxBytes: 2_000_000 });
-    expect(prepared.sanitized).toBe(false);
-    expect(prepared.mimeType).toBe("image/gif");
-    expect(prepared.bytes.equals(original)).toBe(true);
+    const originalGif = await readFile(gifPath);
+    const preparedGif = await prepareOutboundImage(gifPath, { maxBytes: 2_000_000 });
+    expect(preparedGif.sanitized).toBe(false);
+    expect(preparedGif.mimeType).toBe("image/gif");
+    expect(preparedGif.width).toBe(32);
+    expect(preparedGif.height).toBe(16);
+    expect(preparedGif.bytes.equals(originalGif)).toBe(true);
+
+    // Animated WebP must also pass through untouched with single-frame height
+    const animWebpPath = path.join(dir, "anim.webp");
+    await sharp(originalGif, { animated: true }).webp().toFile(animWebpPath);
+    const originalWebp = await readFile(animWebpPath);
+    const preparedWebp = await prepareOutboundImage(animWebpPath, { maxBytes: 2_000_000 });
+    expect(preparedWebp.sanitized).toBe(false);
+    expect(preparedWebp.mimeType).toBe("image/webp");
+    expect(preparedWebp.width).toBe(32);
+    expect(preparedWebp.height).toBe(16);
+    expect(preparedWebp.bytes.equals(originalWebp)).toBe(true);
   });
 
-  it("inspects video and strips GPS/creation_time metadata losslessly via bundled ffmpeg-static", async () => {
+  it("inspects video and strips global + stream-level GPS/handler/creation_time metadata into a 0700 temp dir", async () => {
     const dir = await makeTempDir();
     const mp4Path = path.join(dir, "gps-clip.mp4");
     const ffmpegBin = resolveFfmpegBinary();
@@ -175,6 +188,10 @@ describe("outbound media preparation (images and video)", () => {
       "location=+35.6812+139.7671/",
       "-metadata",
       "creation_time=2026-12-14T00:00:00Z",
+      "-metadata:s:v:0",
+      "handler_name=PrivateCameraHandler",
+      "-metadata:s:v:0",
+      "creation_time=2026-12-14T00:00:00Z",
       mp4Path,
     ]);
 
@@ -185,6 +202,7 @@ describe("outbound media preparation (images and video)", () => {
     expect(probeBefore.hasPrivacyMetadata).toBe(true);
 
     const prepared = await prepareOutboundVideo(mp4Path, { maxBytes: 10_000_000 });
+    const stagedDir = path.dirname(prepared.path);
     try {
       expect(prepared.sanitized).toBe(true);
       expect(prepared.path).not.toBe(mp4Path);
@@ -193,27 +211,45 @@ describe("outbound media preparation (images and video)", () => {
       expect(prepared.height).toBe(64);
       expect(prepared.bytes).toBeGreaterThan(0);
 
+      if (process.platform !== "win32") {
+        expect((await stat(stagedDir)).mode & 0o777).toBe(0o700);
+      }
+
       const probeAfter = await inspectOutboundVideo(prepared.path);
       expect(probeAfter.hasPrivacyMetadata).toBe(false);
       expect(probeAfter.width).toBe(96);
       expect(probeAfter.height).toBe(64);
+
+      // Verify stream-level custom handler_name was stripped as well
+      const outBytes = await readFile(prepared.path);
+      expect(outBytes.includes(Buffer.from("PrivateCameraHandler"))).toBe(false);
     } finally {
       await prepared.cleanup();
     }
-    expect(existsSync(prepared.path)).toBe(false);
+    expect(existsSync(stagedDir)).toBe(false);
 
-    // rawMedia: true returns original path untouched
-    const rawPrepared = await prepareOutboundVideo(mp4Path, { maxBytes: 10_000_000, rawMedia: true });
+    // rawMedia: true bypasses ffmpeg completely (works even when ffmpegPath does not exist)
+    const rawPrepared = await prepareOutboundVideo(mp4Path, {
+      maxBytes: 10_000_000,
+      rawMedia: true,
+      ffmpegPath: "/nonexistent/ffmpeg-binary",
+    });
     expect(rawPrepared.sanitized).toBe(false);
     expect(rawPrepared.path).toBe(mp4Path);
     await rawPrepared.cleanup();
     expect(existsSync(mp4Path)).toBe(true);
   });
 
-  it("rejects unreadable non-image files in sanitized mode while allowing rawMedia error checks", async () => {
+  it("rejects non-boolean rawMedia values (e.g. string 'false') and unreadable non-image files", async () => {
     const dir = await makeTempDir();
     const junk = path.join(dir, "junk.jpg");
     await writeFile(junk, Buffer.from("not-an-image"));
     await expect(prepareOutboundImage(junk, { maxBytes: 1000 })).rejects.toThrow(/Unable to decode image/);
+    await expect(
+      prepareOutboundImage(junk, { maxBytes: 1000, rawMedia: "false" as unknown as boolean }),
+    ).rejects.toThrow(/rawMedia must be a boolean/);
+    await expect(
+      prepareOutboundVideo(junk, { maxBytes: 1000, rawMedia: "false" as unknown as boolean }),
+    ).rejects.toThrow(/rawMedia must be a boolean/);
   });
 });

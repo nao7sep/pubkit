@@ -147,7 +147,7 @@ export interface DiagnosticLogEntry {
 export interface DiagnosticLogger {
   addSecrets(secrets: readonly string[]): void;
   log(level: LogLevel, event: string, message: string, data?: Record<string, unknown>, err?: unknown): void;
-  debug(event: string, message: string, data?: Record<string, unknown>): void;
+  debug?(event: string, message: string, data?: Record<string, unknown>): void;
   info(event: string, message: string, data?: Record<string, unknown>): void;
   warn(event: string, message: string, data?: Record<string, unknown>, err?: unknown): void;
   error(event: string, message: string, data?: Record<string, unknown>, err?: unknown): void;

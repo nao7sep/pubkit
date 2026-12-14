@@ -5,7 +5,7 @@ PubKit uses **one JSON file per account** so callers select the exact target acc
 ## Shared Rules
 
 - **Versioned format header**: Every file includes `"format": "pubkit/<platform>-credentials@1"` (written first by PubKit, accepted regardless of key order on read). Unknown formats or unsupported newer major versions are rejected immediately.
-- **Secret encoding**: Any secret field accepts either an `obf:` value (`obf:` followed by standard Base64 of the reversed UTF-8 byte sequence of the plaintext secret) or an unmarked plaintext string. `obf:` only prevents accidental secret-scanner matches in private repositories; protect credential files with `chmod 600` on POSIX systems (PubKit warns on `stderr` when group or other permission bits are set).
+- **Secret encoding**: Any secret field accepts either an `obf:` value (`obf:` followed by standard Base64 of the reversed UTF-8 byte sequence of the plaintext secret) or an unmarked plaintext string. `obf:` only prevents accidental secret-scanner matches in private repositories; protect credential files with `chmod 600` on POSIX systems (after verifying the format header, PubKit warns on `stderr` and tightens loose POSIX permissions to `chmod 600`).
 - **Capability-based optional blocks**: Missing optional auth blocks never prevent a credential file from loading. Each command validates only the capability required for the operation it executes.
 - **Short-lived sessions stay separate**: Rotating session tokens (Bluesky `accessJwt`/`refreshJwt`, Threads refreshed 60-day tokens) belong in a caller-supplied `--session-file` so credential files remain static.
 - **Unknown metadata fields**: Extra non-reserved fields are ignored rather than rejected so callers may attach personal notes or tags safely.

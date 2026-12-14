@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseDownloadMediaFlag, parseStorage } from "../../src/cli-shared.ts";
 import { isDirectInvocation, runCli } from "../../src/cli.ts";
@@ -266,12 +266,13 @@ describe("JsonlLogger and CLI runner", () => {
   it("matches direct CLI invocation case-insensitively on win32 and case-sensitively on POSIX", () => {
     const fakeResolve = (p: string) => p;
     const sampleUrl = pathToFileURL("/opt/pubkit/dist/cli.js").href;
+    const selfPath = fileURLToPath(sampleUrl);
     expect(
       isDirectInvocation(
         "c:\\work\\pubkit\\dist\\cli.js",
         sampleUrl,
         "win32",
-        (p) => (p.startsWith("/") ? "C:\\Work\\pubkit\\dist\\cli.js" : p),
+        (p) => (p === selfPath ? "C:\\Work\\pubkit\\dist\\cli.js" : p),
       ),
     ).toBe(true);
     expect(

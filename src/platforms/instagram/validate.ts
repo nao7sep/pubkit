@@ -195,6 +195,15 @@ export function validateInstagramPost(
   const checkFiles = options.checkFiles ?? true;
   const hashtagPolicy = options.hashtagPolicy ?? "warn-5";
 
+  if (input.rawMedia !== undefined && typeof input.rawMedia !== "boolean") {
+    issues.push({
+      severity: "error",
+      code: "instagram.rawMedia.invalid",
+      field: "rawMedia",
+      message: `rawMedia must be a boolean (got ${typeof input.rawMedia}).`,
+    });
+  }
+
   const normalizedCaption = normalizeText(input.caption ?? "");
   const captionLen = Array.from(normalizedCaption).length;
   const hashtags = [...normalizedCaption.matchAll(HASHTAG_RE)].map((m) => m[1]!);

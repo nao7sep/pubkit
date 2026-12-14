@@ -1,23 +1,24 @@
 /**
- * Batteries-included outbound social media preparation (`media-encoding-conventions`,
- * `content-lifecycle-conventions`):
+ * Batteries-included outbound social media preparation:
  *
  * - Images (in memory, source file untouched): bakes EXIF orientation, transforms any embedded
  *   ICC profile into independently valid sRGB, strips all EXIF/XMP/IPTC/ICC metadata, bounds
- *   inside 3840x3840 (`withoutEnlargement`), encodes as `Standard` WebP (quality 82, effort 4,
+ *   inside 3840x3840 (`withoutEnlargement`), encodes as WebP (quality 82, effort 4,
  *   alphaQuality 100, smartSubsample), and if the encoded output exceeds the platform's hard byte
  *   cap, steps down the bounding box in 1/8 increments of 3840 (3360 -> 2880 -> 2400 -> 1920 ->
- *   1440 -> 960) while keeping WebP quality fixed at 82. Animated GIFs pass through untouched.
+ *   1440 -> 960) while keeping WebP quality fixed at 82. Animated GIFs and animated WebP pass
+ *   through untouched.
  * - Videos (lossless stream copy via bundled `ffmpeg-static`): inspects duration/dimensions and
- *   remuxes into a temporary clean `faststart` MP4 (or MOV fallback when permitted) with
- *   `-map_metadata -1 -map_chapters -1 -map 0:v -map 0:a? -c copy` to strip GPS, timestamps, and
- *   non-AV telemetry tracks without re-encoding.
- * - Single opt-out (`rawMedia: true`): sends untouched source bytes without resize or stripping.
+ *   remuxes into a private (`0700`) temporary clean `faststart` MP4 (or MOV fallback when
+ *   permitted) with `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1
+ *   -map 0:v -map 0:a? -c copy` to strip global and stream-level GPS, timestamps, and non-AV
+ *   telemetry tracks without re-encoding.
+ * - Single opt-out (`rawMedia: true`): sends untouched source bytes without resize, stripping, or
+ *   invoking ffmpeg.
  */
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFile, stat, unlink } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import ffmpegStatic from "ffmpeg-static";
@@ -147,6 +148,11 @@ export async function prepareOutboundImage(
   filePath: string,
   options: PrepareOutboundImageOptions,
 ): Promise<PreparedOutboundImage> {
+  if (options.rawMedia !== undefined && typeof options.rawMedia !== "boolean") {
+    throw new PubKitError("args.invalid", `rawMedia must be a boolean (got ${typeof options.rawMedia}).`);
+  }
+  const rawMode = options.rawMedia === true;
+
   let raw: Buffer;
   try {
     raw = await readFile(filePath);
@@ -159,17 +165,20 @@ export async function prepareOutboundImage(
   try {
     meta = await sharp(raw, { animated: true }).metadata();
   } catch (cause) {
-    if (!options.rawMedia) {
+    if (!rawMode) {
       throw new PubKitError("media.processingFailed", `Unable to decode image "${baseFilename}".`, {
         cause,
       });
     }
   }
 
-  const upright = uprightDimensions(meta?.width, meta?.height, meta?.orientation);
-  const isAnimatedGif = meta?.format === "gif" && (meta.pages ?? 1) > 1;
+  // With `animated: true`, sharp reports stacked frame height in `meta.height` and single-frame
+  // height in `meta.pageHeight`; always use `pageHeight ?? height` for true display dimensions.
+  const frameHeight = meta?.pageHeight ?? meta?.height;
+  const upright = uprightDimensions(meta?.width, frameHeight, meta?.orientation);
+  const isAnimated = (meta?.pages ?? 1) > 1 && (meta?.format === "gif" || meta?.format === "webp");
 
-  if (options.rawMedia || isAnimatedGif) {
+  if (rawMode || isAnimated) {
     if (raw.byteLength > options.maxBytes) {
       throw new PubKitError(
         "validation.failed",
@@ -266,19 +275,46 @@ function runFfmpeg(
       }
     });
 
+    let settled = false;
+    let aborted = false;
+    let abortTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (err?: unknown, result?: { code: number | null; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      if (abortTimer) clearTimeout(abortTimer);
+      signal?.removeEventListener("abort", onAbort);
+      if (err !== undefined) reject(err);
+      else resolve(result!);
+    };
+
     const onAbort = () => {
-      child.kill("SIGKILL");
-      reject(new PubKitError("cancelled", "Video preparation cancelled."));
+      aborted = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Child may already have exited.
+      }
+      // Wait briefly for `close` so Windows releases output file handles before callers delete temp dirs.
+      abortTimer = setTimeout(() => {
+        finish(new PubKitError("cancelled", "Video preparation cancelled."));
+      }, 2_000);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
     child.on("error", (cause) => {
-      signal?.removeEventListener("abort", onAbort);
-      reject(new PubKitError("media.processingFailed", `Failed to launch ffmpeg: ${cause.message}`, { cause }));
+      if (aborted) {
+        finish(new PubKitError("cancelled", "Video preparation cancelled."));
+      } else {
+        finish(new PubKitError("media.processingFailed", `Failed to launch ffmpeg: ${cause.message}`, { cause }));
+      }
     });
     child.on("close", (code) => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve({ code, stderr: Buffer.concat(chunks).toString("utf8") });
+      if (aborted) {
+        finish(new PubKitError("cancelled", "Video preparation cancelled."));
+      } else {
+        finish(undefined, { code, stderr: Buffer.concat(chunks).toString("utf8") });
+      }
     });
   });
 }
@@ -347,6 +383,11 @@ export async function prepareOutboundVideo(
   filePath: string,
   options: PrepareOutboundVideoOptions = {},
 ): Promise<PreparedOutboundVideo> {
+  if (options.rawMedia !== undefined && typeof options.rawMedia !== "boolean") {
+    throw new PubKitError("args.invalid", `rawMedia must be a boolean (got ${typeof options.rawMedia}).`);
+  }
+  const rawMode = options.rawMedia === true;
+
   let fileInfo;
   try {
     fileInfo = await stat(filePath);
@@ -355,12 +396,7 @@ export async function prepareOutboundVideo(
   }
 
   const baseFilename = path.basename(filePath);
-  const probe = await inspectOutboundVideo(filePath, {
-    ffmpegPath: options.ffmpegPath,
-    signal: options.signal,
-  });
-
-  if (options.rawMedia) {
+  if (rawMode) {
     if (options.maxBytes !== undefined && fileInfo.size > options.maxBytes) {
       throw new PubKitError(
         "validation.failed",
@@ -372,19 +408,26 @@ export async function prepareOutboundVideo(
       bytes: fileInfo.size,
       mimeType: inferVideoMime(filePath),
       filename: baseFilename,
-      width: probe.width,
-      height: probe.height,
-      durationSec: probe.durationSec,
       sanitized: false,
       cleanup: async () => {},
     };
   }
 
-  const ffmpegBin = resolveFfmpegBinary(options.ffmpegPath);
-  const makeTmpPath = (ext: string) =>
-    path.join(os.tmpdir(), `.pubkit-video-${process.pid}-${randomBytes(6).toString("hex")}${ext}`);
+  const probe = await inspectOutboundVideo(filePath, {
+    ffmpegPath: options.ffmpegPath,
+    signal: options.signal,
+  });
 
-  let tmpPath = makeTmpPath(".mp4");
+  const ffmpegBin = resolveFfmpegBinary(options.ffmpegPath);
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pubkit-video-"));
+  if (process.platform !== "win32") {
+    await chmod(tmpDir, 0o700).catch(() => {});
+  }
+  const removeTmpDir = async () => {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  };
+
+  let tmpPath = path.join(tmpDir, "sanitized.mp4");
   let outputExt = ".mp4";
   let outputMime = "video/mp4";
 
@@ -396,6 +439,10 @@ export async function prepareOutboundVideo(
     "-i",
     filePath,
     "-map_metadata",
+    "-1",
+    "-map_metadata:s:v",
+    "-1",
+    "-map_metadata:s:a",
     "-1",
     "-map_chapters",
     "-1",
@@ -414,19 +461,19 @@ export async function prepareOutboundVideo(
   try {
     res = await runFfmpeg(ffmpegBin, remuxArgs(tmpPath), options.signal);
     if (res.code !== 0 && options.allowMovFallback && path.extname(filePath).toLowerCase() === ".mov") {
-      await unlink(tmpPath).catch(() => {});
-      tmpPath = makeTmpPath(".mov");
+      await rm(tmpPath, { force: true }).catch(() => {});
+      tmpPath = path.join(tmpDir, "sanitized.mov");
       outputExt = ".mov";
       outputMime = "video/quicktime";
       res = await runFfmpeg(ffmpegBin, remuxArgs(tmpPath), options.signal);
     }
   } catch (err) {
-    await unlink(tmpPath).catch(() => {});
+    await removeTmpDir();
     throw err;
   }
 
   if (res.code !== 0) {
-    await unlink(tmpPath).catch(() => {});
+    await removeTmpDir();
     throw new PubKitError(
       "media.processingFailed",
       `Failed to strip metadata from video "${baseFilename}" via ffmpeg: ${res.stderr.trim() || `exit ${String(res.code)}`}`,
@@ -437,17 +484,17 @@ export async function prepareOutboundVideo(
   try {
     outStat = await stat(tmpPath);
   } catch (cause) {
-    await unlink(tmpPath).catch(() => {});
+    await removeTmpDir();
     throw fsError(tmpPath, "reading sanitized temporary video", cause);
   }
 
   if (outStat.size === 0) {
-    await unlink(tmpPath).catch(() => {});
+    await removeTmpDir();
     throw new PubKitError("media.processingFailed", `Sanitized video "${baseFilename}" produced 0 bytes.`);
   }
 
   if (options.maxBytes !== undefined && outStat.size > options.maxBytes) {
-    await unlink(tmpPath).catch(() => {});
+    await removeTmpDir();
     throw new PubKitError(
       "validation.failed",
       `Sanitized video "${baseFilename}" (${outStat.size} bytes) exceeds platform limit (${options.maxBytes} bytes).`,
@@ -458,7 +505,7 @@ export async function prepareOutboundVideo(
   const cleanup = async (): Promise<void> => {
     if (cleaned) return;
     cleaned = true;
-    await unlink(tmpPath).catch(() => {});
+    await removeTmpDir();
   };
 
   return {
