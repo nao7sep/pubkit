@@ -10,3 +10,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - First public release.
+
+[1.0.0]: https://github.com/nao7sep/pubkit/releases/tag/v1.0.0

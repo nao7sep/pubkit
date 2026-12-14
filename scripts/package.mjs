@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -108,6 +108,24 @@ function assertSeaCapableNode(nodeBin) {
   }
 }
 
+function resolveNodeLicensePath(nodeBin) {
+  const resolvedBin = existsSync(nodeBin) ? realpathSync(nodeBin) : nodeBin;
+  const binDir = path.dirname(resolvedBin);
+  const candidates = [
+    path.resolve(binDir, "LICENSE"),
+    path.resolve(binDir, "..", "LICENSE"),
+    path.resolve(binDir, "..", "share", "doc", "node", "LICENSE"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    `Could not locate upstream Node.js LICENSE file beside "${resolvedBin}" (checked: ${candidates.join(", ")}).`,
+  );
+}
+
 async function main() {
   const platformKey = currentFfmpegPlatformKey();
   const target = targetMetadata(platformKey);
@@ -140,6 +158,7 @@ async function main() {
 
   const seaNodeBin = process.env.PUBKIT_NODE_SEA_BIN?.trim() || process.execPath;
   assertSeaCapableNode(seaNodeBin);
+  const nodeLicenseSrc = resolveNodeLicensePath(seaNodeBin);
 
   const distReleaseDir = path.join(repoRoot, "dist-release");
   const bundleName = `pubkit-${version}-${target.suffix}`;
@@ -214,6 +233,7 @@ async function main() {
       mkdirSync(path.dirname(destDoc), { recursive: true });
       cpSync(srcDoc, destDoc);
     }
+    cpSync(nodeLicenseSrc, path.join(bundleDir, "NODE-LICENSE.txt"));
 
     if (target.platform === "darwin") {
       execFileSync("ditto", ["-c", "-k", "--keepParent", bundleDir, zipPath], { stdio: "inherit" });

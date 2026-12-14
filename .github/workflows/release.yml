@@ -9,18 +9,43 @@ permissions:
   contents: read
 
 jobs:
+  resolve-appkit-ts:
+    name: Resolve sibling appkit-ts revision
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/appkit-ts
+          path: appkit-ts
+          persist-credentials: false
+
+      - id: resolve
+        name: Record appkit-ts HEAD SHA
+        working-directory: appkit-ts
+        shell: bash
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "appkit-ts HEAD=${sha}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
   package-mac:
     name: Package macOS (arm64)
+    needs: resolve-appkit-ts
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
         with:
           path: pubkit
+          persist-credentials: false
 
       - uses: actions/checkout@v7
         with:
           repository: ${{ github.repository_owner }}/appkit-ts
+          ref: ${{ needs.resolve-appkit-ts.outputs.sha }}
           path: appkit-ts
+          persist-credentials: false
 
       - name: Log appkit-ts HEAD SHA
         working-directory: appkit-ts
@@ -67,6 +92,7 @@ jobs:
           "$bundle_dir/pubkit" --help >/dev/null
           "$bundle_dir/pubkit" x validate --text "hello" >/dev/null
           "$bundle_dir/ffmpeg" -version >/dev/null
+          test -s "$bundle_dir/NODE-LICENSE.txt"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -76,16 +102,20 @@ jobs:
 
   package-win:
     name: Package Windows (x64)
+    needs: resolve-appkit-ts
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           path: pubkit
+          persist-credentials: false
 
       - uses: actions/checkout@v7
         with:
           repository: ${{ github.repository_owner }}/appkit-ts
+          ref: ${{ needs.resolve-appkit-ts.outputs.sha }}
           path: appkit-ts
+          persist-credentials: false
 
       - name: Log appkit-ts HEAD SHA
         working-directory: appkit-ts
@@ -143,6 +173,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bundleDir/ffmpeg.exe" -version | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath "$bundleDir/NODE-LICENSE.txt") -or (Get-Item -LiteralPath "$bundleDir/NODE-LICENSE.txt").Length -le 0) {
+            Write-Error "Missing or empty NODE-LICENSE.txt in Windows portable bundle."
+            exit 1
+          }
           Remove-Item -Recurse -Force $stage
 
       - uses: actions/upload-artifact@v7
@@ -153,7 +187,7 @@ jobs:
 
   release:
     name: Create draft GitHub Release
-    needs: [package-mac, package-win]
+    needs: [resolve-appkit-ts, package-mac, package-win]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -190,6 +224,8 @@ jobs:
           files: release-assets/pubkit-*.zip
           body: |
             **PubKit ${{ github.ref_name }}** ([English](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.md), [日本語](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/README.ja.md))
+
+            Built with [appkit-ts@${{ needs.resolve-appkit-ts.outputs.sha }}](https://github.com/${{ github.repository_owner }}/appkit-ts/commit/${{ needs.resolve-appkit-ts.outputs.sha }}).
 
             ## Standalone Portable Binaries
 
