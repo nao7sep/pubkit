@@ -4,6 +4,7 @@
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const UTF8_ENCODER = new TextEncoder();
+const DEFAULT_TRAILING_URL_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】…：]+$/;
 
 export interface NormalizeTextOptions {
   trimTrailingWhitespace?: boolean;
@@ -21,12 +22,37 @@ export function normalizeText(text: string, options: NormalizeTextOptions = {}):
   return out;
 }
 
+export function segmentGraphemes(text: string): Iterable<Intl.SegmentData> {
+  return GRAPHEME_SEGMENTER.segment(text);
+}
+
 export function countGraphemes(text: string): number {
   let count = 0;
-  for (const _seg of GRAPHEME_SEGMENTER.segment(text)) {
+  for (const _seg of segmentGraphemes(text)) {
     count += 1;
   }
   return count;
+}
+
+/**
+ * Trims trailing sentence punctuation from a matched URL while keeping balanced
+ * inner parentheses such as Wikipedia links (`.../Foo_(bar)`).
+ */
+export function trimUrlTrailingPunct(
+  raw: string,
+  trailingPunctRe: RegExp = DEFAULT_TRAILING_URL_PUNCT_RE,
+): string {
+  let s = raw.replace(trailingPunctRe, "");
+  while (s.endsWith(")")) {
+    const opens = (s.match(/\(/g) ?? []).length;
+    const closes = (s.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      s = s.slice(0, -1).replace(trailingPunctRe, "");
+    } else {
+      break;
+    }
+  }
+  return s;
 }
 
 export function utf8ByteLength(text: string): number {

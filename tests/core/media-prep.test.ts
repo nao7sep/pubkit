@@ -133,7 +133,7 @@ describe("outbound media preparation (images and video)", () => {
   it("passes animated GIFs and animated WebP through untouched with single-frame height (not stacked)", async () => {
     const dir = await makeTempDir();
     const gifPath = path.join(dir, "anim.gif");
-    // Build a real multi-frame 32x16 animated GIF via bundled ffmpeg-static
+    // Build a real multi-frame 32x16 animated GIF via bundled ffmpeg
     execFileSync(resolveFfmpegBinary(), [
       "-y",
       "-hide_banner",

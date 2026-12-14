@@ -3,37 +3,34 @@
  * POSIX permission checks, and secret-value collection for redaction.
  */
 
-import { chmod, open, stat, type FileHandle } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
+import { isRecord } from "appkit-ts/core";
+import {
+  deobfuscateSecret,
+  obfuscateSecret,
+  tightenOpenFilePermissions as appkitTightenOpenFilePermissions,
+} from "appkit-ts/node";
+import { assertPubKitFileHeader } from "./canonical.ts";
 import { PubKitError, fsError } from "./errors.ts";
 import type { PlatformId } from "./types.ts";
 
-const OBF_PREFIX = "obf:";
-
 export function encodeObfSecret(plaintext: string): string {
-  const bytes = Buffer.from(plaintext, "utf8");
-  bytes.reverse();
-  return `${OBF_PREFIX}${bytes.toString("base64")}`;
+  return obfuscateSecret(plaintext);
 }
 
 /**
  * Decodes an `obf:` value (base64 of reversed UTF-8 bytes) or accepts an unmarked plaintext string.
- * Rejects malformed `obf:` payloads by returning null.
+ * Rejects malformed `obf:` payloads, empty values, and UTF-8 replacement characters by returning null.
  */
 export function decodeStoredSecret(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (!trimmed.startsWith(OBF_PREFIX)) return trimmed;
-  const payload = trimmed.slice(OBF_PREFIX.length);
-  if (!payload || payload.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(payload)) {
-    return null;
-  }
-  const bytes = Buffer.from(payload, "base64");
-  if (bytes.length === 0) return null;
-  bytes.reverse();
-  const decoded = bytes.toString("utf8").trim();
-  if (!decoded || decoded.includes("\ufffd")) return null;
-  return decoded;
+  const decoded = deobfuscateSecret(trimmed);
+  if (decoded === null) return null;
+  const clean = decoded.trim();
+  if (!clean || clean.includes("\ufffd")) return null;
+  return clean;
 }
 
 export async function tightenOpenFilePermissions(
@@ -45,43 +42,9 @@ export async function tightenOpenFilePermissions(
   try {
     const info = await fh.stat();
     if (info.isFile() && (info.mode & 0o077) !== 0) {
-      let tightened = false;
-      try {
-        await fh.chmod(0o600);
-        tightened = true;
-      } catch {
-        // Best effort: report warning even if filesystem forbids chmod.
-      }
+      const errMsg = await appkitTightenOpenFilePermissions(fh, `Credential/session file "${filePath}"`);
       onWarn?.(
-        tightened
-          ? `Credential/session file "${filePath}" had group- or world-readable permissions; tightened to chmod 600.`
-          : `Credential/session file "${filePath}" has group- or world-readable permissions; run chmod 600.`,
-      );
-      return true;
-    }
-  } catch {
-    // Ignore stat errors; readFile surfaces real FS failures.
-  }
-  return false;
-}
-
-export async function warnIfLoosePosixPermissions(
-  filePath: string,
-  onWarn?: (message: string) => void,
-): Promise<boolean> {
-  if (process.platform === "win32") return false;
-  try {
-    const info = await stat(filePath);
-    if (info.isFile() && (info.mode & 0o077) !== 0) {
-      let tightened = false;
-      try {
-        await chmod(filePath, 0o600);
-        tightened = true;
-      } catch {
-        // Best effort: report warning even if filesystem forbids chmod.
-      }
-      onWarn?.(
-        tightened
+        errMsg === null
           ? `Credential/session file "${filePath}" had group- or world-readable permissions; tightened to chmod 600.`
           : `Credential/session file "${filePath}" has group- or world-readable permissions; run chmod 600.`,
       );
@@ -94,12 +57,12 @@ export async function warnIfLoosePosixPermissions(
 }
 
 function asObject(value: unknown, filePath: string, label: string): Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new PubKitError("store.invalid", `${label} must be a JSON object: ${filePath}`, {
       details: { path: filePath },
     });
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 function asOptionalObject(value: unknown, filePath: string, field: string): Record<string, unknown> | undefined {
@@ -141,30 +104,7 @@ function optionalStringArray(obj: Record<string, unknown> | undefined, key: stri
 }
 
 function assertCredentialFormat(raw: Record<string, unknown>, platform: PlatformId, filePath: string): void {
-  const format = raw["format"];
-  if (typeof format !== "string") {
-    throw new PubKitError(
-      "store.invalid",
-      `Credential file is missing required "format" header ("pubkit/${platform}-credentials@1"): ${filePath}`,
-      { details: { path: filePath } },
-    );
-  }
-  const match = new RegExp(`^pubkit/${platform}-credentials@([1-9][0-9]*)$`).exec(format);
-  if (!match) {
-    throw new PubKitError(
-      "store.invalid",
-      `Unexpected credential format "${format}" (expected "pubkit/${platform}-credentials@1"): ${filePath}`,
-      { details: { path: filePath, format } },
-    );
-  }
-  const version = Number(match[1]);
-  if (version > 1) {
-    throw new PubKitError(
-      "store.newerFormat",
-      `Credential file uses newer unsupported format "${format}": ${filePath}`,
-      { details: { path: filePath, format } },
-    );
-  }
+  assertPubKitFileHeader(raw, `${platform}-credentials`, filePath, "Credential file");
 }
 
 async function readCredentialJson(

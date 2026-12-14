@@ -5,7 +5,13 @@
 
 import { statSync } from "node:fs";
 import path from "node:path";
-import { normalizeText, type ValidationIssue, type ValidationResult } from "../../core/index.ts";
+import {
+  normalizeText,
+  segmentGraphemes,
+  trimUrlTrailingPunct,
+  type ValidationIssue,
+  type ValidationResult,
+} from "../../core/index.ts";
 import type { XMediaCategory, XMediaInput, XPostInput } from "./types.ts";
 
 export const X_STANDARD_MAX_WEIGHTED = 280;
@@ -22,7 +28,6 @@ export const X_PPU_POST_NO_URL_USD = 0.015;
 export const X_PPU_POST_WITH_URL_USD = 0.2;
 export const X_PPU_MEDIA_METADATA_USD = 0.005;
 
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 // Matches actual emoji graphemes (pictographs, regional flags, keycap sequences) while excluding
 // plain Latin/BMP text symbols like © (U+00A9) and ® (U+00AE) unless paired with U+FE0F.
 const EMOJI_GRAPHEME_RE = /(?:\p{Emoji_Presentation}|[\u{1F1E6}-\u{1F1FF}]|\u20E3|(?:\p{Extended_Pictographic}\uFE0F))/u;
@@ -31,23 +36,6 @@ const EMOJI_GRAPHEME_RE = /(?:\p{Emoji_Presentation}|[\u{1F1E6}-\u{1F1FF}]|\u20E
 // with a proper TLD end boundary (so `vite.config.ts` does not match `vite.co`, and `example.co.uk/a` matches in full).
 const URL_SPAN_RE =
   /(?:(?<![A-Za-z0-9_])https?:\/\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]+)|(?:(?<![@\w.])(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|co|jp|dev|app|ai|edu|gov|me|tv|gg|xyz|news|info)(?:\.(?:uk|jp|au|nz|kr|in|za|br|mx|cn|tw|hk|sg))?(?![A-Za-z0-9-])(?:\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]*)?)/giu;
-
-const TRAILING_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】]+$/;
-
-function trimUrlTrailingPunct(raw: string): string {
-  let s = raw.replace(TRAILING_PUNCT_RE, "");
-  // Keep balanced parentheses inside URLs like Wikipedia `.../Foo_(bar)`, trim unmatched trailing `)`.
-  while (s.endsWith(")")) {
-    const opens = (s.match(/\(/g) ?? []).length;
-    const closes = (s.match(/\)/g) ?? []).length;
-    if (closes > opens) {
-      s = s.slice(0, -1).replace(TRAILING_PUNCT_RE, "");
-    } else {
-      break;
-    }
-  }
-  return s;
-}
 
 export interface XWeightedLengthResult {
   weightedLength: number;
@@ -92,7 +80,7 @@ export function computeXWeightedLength(rawText: string): XWeightedLengthResult {
 
   let weightedLength = urls.length * X_TCO_URL_LENGTH;
 
-  for (const { segment } of GRAPHEME_SEGMENTER.segment(remaining)) {
+  for (const { segment } of segmentGraphemes(remaining)) {
     if (EMOJI_GRAPHEME_RE.test(segment)) {
       weightedLength += 2;
       continue;

@@ -1,21 +1,23 @@
 /**
- * Deterministic Canonical JSON serialization, safe JSON reading, and durable write-flush-rename helpers.
+ * Deterministic Canonical JSON serialization, safe JSON reading, header checks,
+ * and durable atomic write helpers backed by `appkit-ts`.
  * Preserves remote string bytes verbatim (no global NFC mutation on archived content).
  */
 
-import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
-import path from "node:path";
-import { PubKitError, fsError } from "./errors.ts";
-import { sleep } from "./sleep.ts";
+import { readFile, realpath, type rename } from "node:fs/promises";
+import { checkFileHeader, isRecord } from "appkit-ts/core";
+import {
+  renameWithRetry as appkitRenameWithRetry,
+  tempPathFor,
+  writeFileAtomic,
+} from "appkit-ts/node";
+import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
 
-const WINDOWS_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
-const DEFAULT_WINDOWS_RENAME_DELAYS_MS = [25, 50, 100, 200] as const;
+export { tempPathFor };
 
 /**
- * Atomically renames `srcPath` onto `destPath`, retrying transient Windows NTFS lock errors
- * (`EPERM`/`EBUSY`/`EACCES`, e.g. from antivirus scanners or sync clients) a few times with
- * short backoff. Fails immediately on non-Windows platforms or non-transient errors.
+ * Atomically renames `srcPath` onto `destPath`, delegating transient Windows NTFS lock
+ * retries to `appkit-ts/node`.
  */
 export async function renameWithRetry(
   srcPath: string,
@@ -27,22 +29,54 @@ export async function renameWithRetry(
     delaysMs?: readonly number[];
   },
 ): Promise<void> {
-  const platform = options?.platform ?? process.platform;
-  const renameFn = options?.renameFn ?? rename;
-  const delays = options?.delaysMs ?? DEFAULT_WINDOWS_RENAME_DELAYS_MS;
+  throwIfAborted(options?.signal);
+  await appkitRenameWithRetry(srcPath, destPath, {
+    platform: options?.platform,
+    renameImpl: options?.renameFn,
+  });
+  throwIfAborted(options?.signal);
+}
 
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await renameFn(srcPath, destPath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (platform !== "win32" || !code || !WINDOWS_TRANSIENT_RENAME_CODES.has(code) || attempt >= delays.length) {
-        throw err;
-      }
-      await sleep(delays[attempt]!, options?.signal);
-    }
+/**
+ * Validates that `doc` is a JSON object carrying `"format": "pubkit/<kind>@1"` (or older),
+ * throwing structured `store.invalid` / `store.newerFormat` `PubKitError`s.
+ */
+export function assertPubKitFileHeader(
+  doc: unknown,
+  kind: string,
+  filePath: string,
+  label: string,
+  supportedVersion = 1,
+): Record<string, unknown> {
+  if (!isRecord(doc)) {
+    throw new PubKitError("store.invalid", `${label} must be a JSON object: ${filePath}`, {
+      details: { path: filePath },
+    });
   }
+  const check = checkFileHeader(doc, { owner: "pubkit", kind, supportedVersion });
+  if (check.status === "newer") {
+    throw new PubKitError(
+      "store.newerFormat",
+      `${label} uses newer unsupported format "${String(doc["format"])}": ${filePath}`,
+      { details: { path: filePath, format: doc["format"] } },
+    );
+  }
+  if (check.status === "invalid") {
+    const format = doc["format"];
+    if (typeof format !== "string") {
+      throw new PubKitError(
+        "store.invalid",
+        `${label} is missing required "format" header ("pubkit/${kind}@${supportedVersion}"): ${filePath}`,
+        { details: { path: filePath } },
+      );
+    }
+    throw new PubKitError(
+      "store.invalid",
+      `Unexpected format "${format}" in ${label} (expected "pubkit/${kind}@${supportedVersion}"): ${filePath}`,
+      { details: { path: filePath, format } },
+    );
+  }
+  return doc;
 }
 
 export function codePointCompare(a: string, b: string): number {
@@ -99,17 +133,9 @@ export async function writeBytesAtomic(
   mode?: number,
 ): Promise<void> {
   const targetPath = await resolveSymlinkTarget(filePath);
-  const dir = path.dirname(targetPath);
-  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   try {
-    await mkdir(dir, { recursive: true });
-    await writeFile(tmpPath, bytes, mode !== undefined ? { mode, flush: true } : { flush: true });
-    if (mode !== undefined && process.platform !== "win32") {
-      await chmod(tmpPath, mode);
-    }
-    await renameWithRetry(tmpPath, targetPath);
+    await writeFileAtomic(targetPath, bytes, { mode, knownChanged: true });
   } catch (cause) {
-    await unlink(tmpPath).catch(() => {});
     throw fsError(targetPath, "writing file atomically", cause);
   }
 }
@@ -131,20 +157,13 @@ export async function writeCanonicalJsonIfChanged(
 ): Promise<WriteIfChangedResult> {
   const serialized = canonicalJson(value);
   const targetBytes = Buffer.from(serialized, "utf8");
-
+  const targetPath = await resolveSymlinkTarget(filePath);
   try {
-    const existing = await readFile(filePath);
-    if (existing.equals(targetBytes)) {
-      return { path: filePath, written: false, bytes: targetBytes.byteLength };
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      throw fsError(filePath, "reading existing file for comparison", err);
-    }
+    const written = await writeFileAtomic(targetPath, targetBytes, { mode });
+    return { path: filePath, written, bytes: targetBytes.byteLength };
+  } catch (cause) {
+    throw fsError(targetPath, "writing file atomically", cause);
   }
-
-  await writeBytesAtomic(filePath, targetBytes, mode);
-  return { path: filePath, written: true, bytes: targetBytes.byteLength };
 }
 
 /**
@@ -170,10 +189,10 @@ export async function readJsonObjectOrNull(filePath: string): Promise<Record<str
       details: { path: filePath },
     });
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new PubKitError("store.invalid", `Expected a JSON object in ${filePath}`, {
       details: { path: filePath },
     });
   }
-  return parsed as Record<string, unknown>;
+  return parsed;
 }

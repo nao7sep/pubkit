@@ -4,13 +4,13 @@
  * with non-empty / non-HTML validation and durable flush-before-rename.
  */
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { renameWithRetry } from "./canonical.ts";
+import { renameWithRetry, tempPathFor } from "appkit-ts/node";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
 import { maskUrlCredentials, redactString } from "./redact.ts";
 import type { DiagnosticLogger, FetchLike, RateLimitInfo } from "./types.ts";
@@ -330,7 +330,7 @@ export class HttpTransport {
     }
 
     const dir = path.dirname(destPath);
-    const tmpPath = path.join(dir, `.${path.basename(destPath)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+    const tmpPath = tempPathFor(destPath);
     const hash = createHash("sha256");
     let bytes = 0;
 
@@ -368,7 +368,8 @@ export class HttpTransport {
       }
 
       stage = "rename";
-      await renameWithRetry(tmpPath, destPath, { signal: options.signal });
+      throwIfAborted(options.signal);
+      await renameWithRetry(tmpPath, destPath);
     } catch (cause) {
       await unlink(tmpPath).catch(() => {});
       if (cause instanceof PubKitError) throw cause;

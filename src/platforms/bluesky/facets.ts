@@ -2,7 +2,12 @@
  * AT Protocol rich-text facet detection and validation using exact UTF-8 byte offsets.
  */
 
-import { countGraphemes, utf8ByteLength, type ValidationIssue } from "../../core/index.ts";
+import {
+  countGraphemes,
+  trimUrlTrailingPunct,
+  utf8ByteLength,
+  type ValidationIssue,
+} from "../../core/index.ts";
 import type { BlueskyFacet } from "./types.ts";
 
 const UTF8 = new TextEncoder();
@@ -15,26 +20,11 @@ const MENTION_RE =
   /(^|[^\w.-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)/gu;
 const HASHTAG_RE = /(^|[\s\u3000「『（(【\[])([#＃]([^\s\u3000#＃]+))/gu;
 
-const TRAILING_URL_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】…：]+$/;
 const TRAILING_TAG_PUNCT_RE = /[.,;:!?)'"\]}。、！？）」』】…：]+$/;
 const DIGITS_OR_PUNCT_ONLY_RE = /^[\d\p{P}\p{S}\uFE0F\u20E3]+$/u;
 
 function utf8OffsetAt(text: string, charIndex: number): number {
   return UTF8.encode(text.slice(0, charIndex)).byteLength;
-}
-
-function trimBalancedUrl(raw: string): string {
-  let s = raw.replace(TRAILING_URL_PUNCT_RE, "");
-  while (s.endsWith(")")) {
-    const opens = (s.match(/\(/g) ?? []).length;
-    const closes = (s.match(/\)/g) ?? []).length;
-    if (closes > opens) {
-      s = s.slice(0, -1).replace(TRAILING_URL_PUNCT_RE, "");
-    } else {
-      break;
-    }
-  }
-  return s;
 }
 
 /**
@@ -66,7 +56,7 @@ export async function detectBlueskyFacets(
     if (m.index > 0 && /[A-Za-z0-9]/.test(normalizedText[m.index - 1]!)) {
       continue;
     }
-    const cleanUrl = trimBalancedUrl(m[1]!);
+    const cleanUrl = trimUrlTrailingPunct(m[1]!);
     if (!cleanUrl) continue;
     const byteStart = utf8OffsetAt(normalizedText, m.index);
     const byteEnd = byteStart + UTF8.encode(cleanUrl).byteLength;

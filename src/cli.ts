@@ -4,6 +4,7 @@
  */
 
 import { realpathSync } from "node:fs";
+import { isSea } from "node:sea";
 import { fileURLToPath } from "node:url";
 import {
   CLI_EXIT_CODES,
@@ -215,7 +216,7 @@ export function isDirectInvocation(
   }
 }
 
-if (isDirectInvocation()) {
+if (isSea() || isDirectInvocation()) {
   process.stdout.on("error", (err: NodeJS.ErrnoException) => {
     if (err.code === "EPIPE") process.exit(0);
   });

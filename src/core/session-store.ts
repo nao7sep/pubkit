@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, stat, unlink, utimes, type FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
+import { assertPubKitFileHeader, resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
 import { decodeStoredSecret, encodeObfSecret, tightenOpenFilePermissions } from "./credentials.ts";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
 import { sleep } from "./sleep.ts";
@@ -72,21 +72,7 @@ function decodeSessionFromDisk(
       details: { path: filePath },
     });
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new PubKitError("store.invalid", `Session file must be a JSON object: ${filePath}`);
-  }
-  const obj = parsed as Record<string, unknown>;
-  const format = obj["format"];
-  if (typeof format !== "string") {
-    throw new PubKitError("store.invalid", `Session file is missing format header: ${filePath}`);
-  }
-  const match = /^pubkit\/session@([1-9][0-9]*)$/.exec(format);
-  if (!match) {
-    throw new PubKitError("store.invalid", `Unexpected session format "${format}": ${filePath}`);
-  }
-  if (Number(match[1]) > 1) {
-    throw new PubKitError("store.newerFormat", `Session file uses newer format "${format}": ${filePath}`);
-  }
+  const obj = assertPubKitFileHeader(parsed, "session", filePath, "Session file");
   if (obj["platform"] !== expectedPlatform) {
     throw new PubKitError(
       "store.invalid",

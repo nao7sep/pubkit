@@ -1,10 +1,9 @@
 /**
- * Best-effort Universal JSON Lines diagnostic logger.
+ * Best-effort Universal JSON Lines diagnostic logger backed by `appkit-ts/node`.
  * Never throws into primary callers, never logs user post content, and redacts credentials.
  */
 
-import { appendFile, chmod, mkdir } from "node:fs/promises";
-import path from "node:path";
+import { createSessionLogger, type SessionLogger } from "appkit-ts/node";
 import { isPubKitError } from "./errors.ts";
 import { redactString, sanitizeDiagnosticValue } from "./redact.ts";
 import type { DiagnosticErrorPayload, DiagnosticLogEntry, DiagnosticLogger, LogLevel } from "./types.ts";
@@ -19,7 +18,7 @@ export interface LoggerOptions {
   debug?: boolean;
 }
 
-function serializeError(err: unknown, secrets: readonly string[], depth = 0): DiagnosticErrorPayload {
+function prepareDiagnosticError(err: unknown, secrets: readonly string[], depth = 0): DiagnosticErrorPayload {
   if (depth > 4) {
     return { name: "Error", message: "[Cause chain truncated]" };
   }
@@ -39,7 +38,7 @@ function serializeError(err: unknown, secrets: readonly string[], depth = 0): Di
     if ("cause" in err && err.cause !== undefined) {
       payload.cause =
         err.cause instanceof Error
-          ? serializeError(err.cause, secrets, depth + 1)
+          ? prepareDiagnosticError(err.cause, secrets, depth + 1)
           : sanitizeDiagnosticValue(err.cause, secrets);
     }
     return payload;
@@ -50,36 +49,86 @@ function serializeError(err: unknown, secrets: readonly string[], depth = 0): Di
   };
 }
 
+function toDiagnosticEntry(raw: Record<string, unknown>): DiagnosticLogEntry {
+  if (
+    raw["event"] === "log.serialization_failed" &&
+    raw["data"] === undefined &&
+    "originalEvent" in raw
+  ) {
+    return {
+      time: String(raw["time"] ?? ""),
+      level: "warn",
+      event: "log.serialization_failed",
+      message: String(raw["message"] ?? "Failed to serialize log data"),
+      data: {
+        originalEvent: raw["originalEvent"],
+        ...(raw["reason"] !== undefined ? { serializationError: raw["reason"] } : {}),
+      },
+    };
+  }
+  return raw as unknown as DiagnosticLogEntry;
+}
+
 export class JsonlLogger implements DiagnosticLogger {
-  private readonly logFile?: string;
-  private readonly onLog?: (entry: DiagnosticLogEntry) => void;
-  private readonly secrets: string[];
-  private readonly now: () => number;
+  private readonly session: SessionLogger;
   private readonly stderr: (line: string) => void;
   private readonly debugEnabled: boolean;
-  private writeChain: Promise<void> = Promise.resolve();
-  private filePrepared = false;
   private writeFailureWarned = false;
 
   constructor(options: LoggerOptions = {}) {
-    this.logFile = options.logFile;
-    this.onLog = options.onLog;
-    this.secrets = options.secrets ? [...options.secrets] : [];
-    this.now = options.now ?? (() => Date.now());
     this.stderr = options.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
     this.debugEnabled = options.debug ?? process.env["PUBKIT_DEBUG"] === "1";
+
+    const hasFile = Boolean(options.logFile);
+    this.session = createSessionLogger({
+      logFile: options.logFile ?? null,
+      debugEnabled: this.debugEnabled,
+      now: options.now ? () => new Date(options.now!()) : undefined,
+      // Suppress stderr fallback when no --log-file was requested; latch file-write warnings once.
+      writeStderr: hasFile
+        ? (line) => {
+            if (!this.writeFailureWarned) {
+              this.writeFailureWarned = true;
+              this.stderr(`pubkit: failed to write log file: ${line}`);
+            }
+          }
+        : () => {},
+      onLog: options.onLog
+        ? (entry) => {
+            const normalized = toDiagnosticEntry(entry);
+            try {
+              options.onLog!(normalized);
+            } catch (cbErr) {
+              const reason = redactString(
+                cbErr instanceof Error ? cbErr.message : String(cbErr),
+                this.getSecrets(),
+              );
+              this.stderr(`pubkit: log callback failed for ${normalized.event}: ${reason}`);
+            }
+          }
+        : undefined,
+      maskMessage: (message, secrets) => redactString(message, secrets),
+      sanitizeData: (data, secrets) => {
+        const sanitized = sanitizeDiagnosticValue(data, secrets) as Record<string, unknown>;
+        return sanitized && Object.keys(sanitized).length > 0 ? sanitized : undefined;
+      },
+    });
+
+    if (options.secrets) {
+      this.addSecrets(options.secrets);
+    }
   }
 
   addSecrets(secrets: readonly string[]): void {
     for (const s of secrets) {
-      if (s && s.length >= 4 && !this.secrets.includes(s)) {
-        this.secrets.push(s);
+      if (s && s.length >= 4) {
+        this.session.maskSecret(s);
       }
     }
   }
 
   getSecrets(): readonly string[] {
-    return this.secrets;
+    return this.session.getSecrets();
   }
 
   log(
@@ -92,84 +141,8 @@ export class JsonlLogger implements DiagnosticLogger {
     if (level === "debug" && !this.debugEnabled) {
       return;
     }
-
-    const entry: DiagnosticLogEntry = {
-      time: new Date(this.now()).toISOString(),
-      level,
-      event,
-      message: redactString(message, this.secrets),
-    };
-
-    if (data !== undefined) {
-      try {
-        const sanitized = sanitizeDiagnosticValue(data, this.secrets) as Record<string, unknown>;
-        if (sanitized && Object.keys(sanitized).length > 0) {
-          entry.data = sanitized;
-        }
-      } catch (serErr) {
-        entry.level = "warn";
-        entry.event = "log.serialization_failed";
-        entry.message = `Failed to serialize log data for ${event}`;
-        entry.data = {
-          originalEvent: event,
-          serializationError: redactString(serErr instanceof Error ? serErr.message : String(serErr), this.secrets),
-        };
-      }
-    }
-
-    if (err !== undefined) {
-      entry.error = serializeError(err, this.secrets);
-    }
-
-    if (this.onLog) {
-      try {
-        this.onLog(entry);
-      } catch (cbErr) {
-        this.stderr(
-          `pubkit: log callback failed for ${event}: ${redactString(cbErr instanceof Error ? cbErr.message : String(cbErr), this.secrets)}`,
-        );
-      }
-    }
-
-    if (this.logFile) {
-      let line: string;
-      try {
-        line = `${JSON.stringify(entry)}\n`;
-      } catch (serErr) {
-        const fallback: DiagnosticLogEntry = {
-          time: entry.time,
-          level: "warn",
-          event: "log.serialization_failed",
-          message: `Failed to serialize log entry for ${event}`,
-          data: {
-            originalEvent: event,
-            serializationError: redactString(serErr instanceof Error ? serErr.message : String(serErr), this.secrets),
-          },
-        };
-        line = `${JSON.stringify(fallback)}\n`;
-      }
-      const targetFile = this.logFile;
-      this.writeChain = this.writeChain.then(async () => {
-        try {
-          if (!this.filePrepared) {
-            await mkdir(path.dirname(targetFile), { recursive: true, mode: 0o700 });
-            await appendFile(targetFile, line, { encoding: "utf8", mode: 0o600 });
-            if (process.platform !== "win32") {
-              await chmod(targetFile, 0o600).catch(() => {});
-            }
-            this.filePrepared = true;
-          } else {
-            await appendFile(targetFile, line, "utf8");
-          }
-        } catch (ioErr) {
-          if (!this.writeFailureWarned) {
-            this.writeFailureWarned = true;
-            const reason = redactString(ioErr instanceof Error ? ioErr.message : String(ioErr), this.secrets);
-            this.stderr(`pubkit: failed to write log file (${reason}): ${line.trimEnd()}`);
-          }
-        }
-      });
-    }
+    const safeErr = err !== undefined ? prepareDiagnosticError(err, this.getSecrets()) : undefined;
+    void this.session.log?.(level, event, message, data, safeErr);
   }
 
   debug(event: string, message: string, data?: Record<string, unknown>): void {
@@ -189,7 +162,7 @@ export class JsonlLogger implements DiagnosticLogger {
   }
 
   async flush(): Promise<void> {
-    await this.writeChain;
+    await this.session.flush();
   }
 }
 

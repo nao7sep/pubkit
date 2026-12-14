@@ -8,7 +8,7 @@
  *   cap, steps down the bounding box in 1/8 increments of 3840 (3360 -> 2880 -> 2400 -> 1920 ->
  *   1440 -> 960) while keeping WebP quality fixed at 82. Animated GIFs and animated WebP pass
  *   through untouched.
- * - Videos (lossless stream copy via bundled `ffmpeg-static`): inspects duration/dimensions and
+ * - Videos (lossless stream copy via bundled pure-GPLv3 `ffmpeg`): inspects duration/dimensions and
  *   remuxes into a private (`0700`) temporary clean `faststart` MP4 (or MOV fallback when
  *   permitted) with `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1
  *   -map 0:v -map 0:a? -c copy` to strip global and stream-level GPS, timestamps, and non-AV
@@ -19,11 +19,49 @@
 
 import { spawn } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import ffmpegStatic from "ffmpeg-static";
-import sharp, { type Metadata, type OutputInfo } from "sharp";
+import { isSea } from "node:sea";
+import { fileURLToPath } from "node:url";
+import { resolveBundledFfmpegBinary, standardBundledFfmpegSearchDirs } from "appkit-ts/node";
+import type sharpModule from "sharp";
+import type { Metadata, OutputInfo } from "sharp";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
+
+let cachedSharp: typeof sharpModule | undefined;
+
+async function getSharp(): Promise<typeof sharpModule> {
+  if (cachedSharp) return cachedSharp;
+  try {
+    if (isSea()) {
+      const requireFromExe = createRequire(process.execPath);
+      const loaded = requireFromExe("sharp") as typeof sharpModule & {
+        default?: typeof sharpModule;
+      };
+      cachedSharp = loaded.default ?? loaded;
+      return cachedSharp;
+    }
+    const mod = await import("sharp");
+    cachedSharp = (mod.default ?? mod) as typeof sharpModule;
+    return cachedSharp;
+  } catch (cause) {
+    throw new PubKitError("media.processingFailed", "Failed to load sharp image processor.", {
+      cause,
+    });
+  }
+}
+
+function resolveAppRoot(): string {
+  if (isSea()) {
+    return path.dirname(process.execPath);
+  }
+  const metaUrl = import.meta.url;
+  if (typeof metaUrl === "string" && metaUrl.startsWith("file:")) {
+    return path.resolve(path.dirname(fileURLToPath(metaUrl)), "..", "..");
+  }
+  return path.dirname(process.execPath);
+}
 
 export const OUTBOUND_IMAGE_MAX_EDGE = 3840;
 export const OUTBOUND_IMAGE_STEP_NUMERATORS = [8, 7, 6, 5, 4, 3, 2] as const;
@@ -69,7 +107,7 @@ export interface PrepareOutboundVideoOptions {
   rawMedia?: boolean;
   /** Allow falling back to MOV container stream-copy if a `.mov` input cannot mux into MP4. */
   allowMovFallback?: boolean;
-  /** Override path to the ffmpeg executable (defaults to bundled `ffmpeg-static`). */
+  /** Override path to the ffmpeg executable (defaults to bundled `ffmpeg`). */
   ffmpegPath?: string;
   signal?: AbortSignal;
 }
@@ -160,6 +198,7 @@ export async function prepareOutboundImage(
     throw fsError(filePath, "reading image for upload", cause);
   }
 
+  const sharp = await getSharp();
   const baseFilename = path.basename(filePath);
   let meta: Metadata | undefined;
   try {
@@ -243,14 +282,21 @@ export async function prepareOutboundImage(
 }
 
 export function resolveFfmpegBinary(overridePath?: string): string {
-  const candidate = overridePath ?? (typeof ffmpegStatic === "string" ? ffmpegStatic : null);
-  if (!candidate) {
+  try {
+    return resolveBundledFfmpegBinary("ffmpeg", {
+      overridePath,
+      searchDirs: standardBundledFfmpegSearchDirs({
+        execPath: process.execPath,
+        appRoot: resolveAppRoot(),
+      }),
+    });
+  } catch (cause) {
     throw new PubKitError(
       "media.processingFailed",
-      "Bundled ffmpeg binary is unavailable for this platform/architecture.",
+      cause instanceof Error ? cause.message : String(cause),
+      { cause },
     );
   }
-  return candidate;
 }
 
 function runFfmpeg(
@@ -395,6 +441,7 @@ export async function prepareOutboundVideo(
     throw fsError(filePath, "reading video for upload", cause);
   }
 
+  const sharp = await getSharp();
   const baseFilename = path.basename(filePath);
   if (rawMode) {
     if (options.maxBytes !== undefined && fileInfo.size > options.maxBytes) {

@@ -5,6 +5,8 @@
 
 import {
   normalizeText,
+  segmentGraphemes,
+  trimUrlTrailingPunct,
   utf8ByteLength,
   type ValidationIssue,
   type ValidationResult,
@@ -18,7 +20,6 @@ export const THREADS_MAX_TOPIC_TAG = 50;
 export const THREADS_MIN_CAROUSEL_ITEMS = 2;
 export const THREADS_MAX_CAROUSEL_ITEMS = 20;
 
-const GRAPHEME_SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 // Match actual emoji graphemes (pictographs, regional flags, keycap sequences, emoji presentation)
 // without misclassifying plain text symbols (©, ™) or Indic ZWJ clusters.
 const EMOJI_GRAPHEME_RE =
@@ -26,7 +27,6 @@ const EMOJI_GRAPHEME_RE =
 
 const URL_RE =
   /(?:https?:\/\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]+)|(?:(?<![@\w.])(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|co|jp|dev|app|ai|edu|gov|me|tv|gg|xyz|news|info)(?:\.(?:uk|jp|au|nz|kr|in|za|br|mx|cn|tw|hk|sg))?(?![A-Za-z0-9-])(?:\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]*)?)/giu;
-const TRAILING_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】…：]+$/;
 
 /**
  * Computes Meta Threads' documented 500-character length where emojis count as UTF-8 bytes
@@ -34,7 +34,7 @@ const TRAILING_PUNCT_RE = /[.,;:!?'"\]}。、！？）」』】…：]+$/;
  */
 export function countThreadsTextLength(normalizedText: string): number {
   let count = 0;
-  for (const { segment } of GRAPHEME_SEG.segment(normalizedText)) {
+  for (const { segment } of segmentGraphemes(normalizedText)) {
     if (EMOJI_GRAPHEME_RE.test(segment)) {
       count += utf8ByteLength(segment);
     } else {
@@ -45,16 +45,7 @@ export function countThreadsTextLength(normalizedText: string): number {
 }
 
 function canonicalizeUrlKey(raw: string): string {
-  let clean = raw.replace(TRAILING_PUNCT_RE, "");
-  while (clean.endsWith(")")) {
-    const opens = (clean.match(/\(/g) ?? []).length;
-    const closes = (clean.match(/\)/g) ?? []).length;
-    if (closes > opens) {
-      clean = clean.slice(0, -1).replace(TRAILING_PUNCT_RE, "");
-    } else {
-      break;
-    }
-  }
+  const clean = trimUrlTrailingPunct(raw);
   if (!clean) return "";
   try {
     const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);

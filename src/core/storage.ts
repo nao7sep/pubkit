@@ -5,7 +5,13 @@
 
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { codePointCompare, readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
+import { isRecord } from "appkit-ts/core";
+import {
+  assertPubKitFileHeader,
+  codePointCompare,
+  readJsonObjectOrNull,
+  writeCanonicalJsonIfChanged,
+} from "./canonical.ts";
 import { PubKitError } from "./errors.ts";
 import { normalizeUtcTimestamp } from "./text.ts";
 import {
@@ -215,17 +221,7 @@ export async function readSyncState(
   const obj = await readJsonObjectOrNull(stateFile);
   if (!obj) return null;
 
-  const format = obj["format"];
-  if (typeof format !== "string") {
-    throw new PubKitError("store.invalid", `Sync state file is missing format header: ${stateFile}`);
-  }
-  const match = /^pubkit\/sync-state@([1-9][0-9]*)$/.exec(format);
-  if (!match) {
-    throw new PubKitError("store.invalid", `Unexpected sync state format "${format}": ${stateFile}`);
-  }
-  if (Number(match[1]) > 1) {
-    throw new PubKitError("store.newerFormat", `Sync state uses newer format "${format}": ${stateFile}`);
-  }
+  assertPubKitFileHeader(obj, "sync-state", stateFile, "Sync state");
   if (opts.platform && obj["platform"] !== opts.platform) {
     throw new PubKitError(
       "store.invalid",
@@ -253,9 +249,9 @@ export async function readSyncState(
   }
 
   let knownTimestamps: Record<string, string> | undefined;
-  if (obj["knownTimestamps"] && typeof obj["knownTimestamps"] === "object" && !Array.isArray(obj["knownTimestamps"])) {
+  if (isRecord(obj["knownTimestamps"])) {
     knownTimestamps = {};
-    for (const [k, v] of Object.entries(obj["knownTimestamps"] as Record<string, unknown>)) {
+    for (const [k, v] of Object.entries(obj["knownTimestamps"])) {
       const norm = normalizeUtcTimestamp(v);
       if (norm) knownTimestamps[k] = norm;
     }

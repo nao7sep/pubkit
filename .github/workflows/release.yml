@@ -9,14 +9,21 @@ permissions:
   contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  package-mac:
+    name: Package macOS (arm64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          path: pubkit
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/appkit-ts
+          path: appkit-ts
 
       - name: Verify tag matches package.json version
+        working-directory: pubkit
         shell: bash
         run: |
           pkg_version="$(node -p "require('./package.json').version")"
@@ -26,27 +33,114 @@ jobs:
             exit 1
           fi
 
-      - name: Read minimum Node.js version from package.json
-        id: node-version
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: pubkit/package-lock.json
+
+      - name: Build sibling AppKit-TS
+        working-directory: appkit-ts
+        run: npm ci && npm run build
+
+      - name: Install, fetch FFmpeg, test, and package macOS portable binary
+        working-directory: pubkit
+        run: |
+          npm ci
+          npm run fetch:ffmpeg
+          npm test
+          npm run package:binary
+
+      - name: Smoke-test extracted macOS portable binary
+        working-directory: pubkit
         shell: bash
         run: |
-          node_ver="$(node -p "const m = String(require('./package.json').engines?.node ?? '').match(/\d+\.\d+\.\d+/); if (!m) process.exit(1); m[0]")"
-          echo "version=${node_ver}" >> "${GITHUB_OUTPUT}"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          ditto -x -k dist-release/pubkit-*-mac.zip "$stage"
+          bundle_dir="$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          "$bundle_dir/pubkit" --help >/dev/null
+          "$bundle_dir/pubkit" x validate --text "hello" >/dev/null
+          "$bundle_dir/ffmpeg" -version >/dev/null
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pubkit-mac
+          path: pubkit/dist-release/pubkit-*-mac.zip
+          if-no-files-found: error
+
+  package-win:
+    name: Package Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pubkit
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/appkit-ts
+          path: appkit-ts
+
+      - name: Verify tag matches package.json version
+        working-directory: pubkit
+        shell: pwsh
+        run: |
+          $pkgVersion = node -p "require('./package.json').version"
+          $expectedTag = "v$pkgVersion"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            Write-Error "Tag $env:GITHUB_REF_NAME does not match package.json version $pkgVersion (expected $expectedTag)."
+            exit 1
+          }
 
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ steps.node-version.outputs.version }}
+          node-version: "26"
           cache: npm
+          cache-dependency-path: pubkit/package-lock.json
 
-      - run: npm ci
-      - run: npm test
+      - name: Build sibling AppKit-TS
+        working-directory: appkit-ts
+        run: npm ci && npm run build
 
-      - name: Pack distributable tarball
-        shell: bash
+      - name: Install, fetch FFmpeg, test, and package Windows portable binary
+        working-directory: pubkit
         run: |
-          rm -rf dist-pack
-          mkdir -p dist-pack
-          npm pack --pack-destination dist-pack
+          npm ci
+          npm run fetch:ffmpeg
+          npm test
+          npm run package:binary
+
+      - name: Smoke-test extracted Windows portable binary
+        working-directory: pubkit
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "pubkit-smoke"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          Expand-Archive -Path (Get-Item "dist-release/pubkit-*-win.zip").FullName -DestinationPath $stage
+          $bundleDir = (Get-ChildItem -Directory $stage | Select-Object -First 1).FullName
+          & "$bundleDir/pubkit.exe" --help | Out-Null
+          & "$bundleDir/pubkit.exe" x validate --text "hello" | Out-Null
+          & "$bundleDir/ffmpeg.exe" -version | Out-Null
+          Remove-Item -Recurse -Force $stage
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pubkit-win
+          path: pubkit/dist-release/pubkit-*-win.zip
+          if-no-files-found: error
+
+  release:
+    name: Create draft GitHub Release
+    needs: [package-mac, package-win]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -54,4 +148,18 @@ jobs:
           draft: true
           prerelease: false
           fail_on_unmatched_files: true
-          files: dist-pack/pubkit-*.tgz
+          files: release-assets/pubkit-*.zip
+          body: |
+            ## Standalone Portable Binaries
+
+            Extract the archive for your platform and run `pubkit` directly (no Node.js installation required; `ffmpeg` and `sharp` are bundled alongside the executable):
+
+            - **macOS (Apple Silicon, arm64):** `pubkit-<version>-mac.zip` (unzip with Archive Utility or `ditto -x -k`)
+            - **Windows (x64):** `pubkit-<version>-win.zip`
+
+            ### First-Launch Security Notice (Unsigned Builds)
+
+            Release binaries are **unsigned** (ad-hoc signed on macOS; no Apple Developer ID or Windows Authenticode certificate):
+
+            - **macOS:** After extracting, clear Gatekeeper quarantine on the extracted directory (`xattr -dr com.apple.quarantine pubkit-<version>-mac`), or run `./pubkit` once and click **Open Anyway** under **System Settings → Privacy & Security**.
+            - **Windows:** If Microsoft Defender SmartScreen warns on first launch, click **More info** → **Run anyway**.

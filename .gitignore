@@ -1,6 +1,8 @@
 node_modules/
 dist/
 dist-pack/
+dist-release/
+vendor/ffmpeg/
 coverage/
 .DS_Store
 *.tsbuildinfo
