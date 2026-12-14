@@ -1,8 +1,17 @@
+# Dependencies
 node_modules/
+
+# Build and packaging output
 dist/
 dist-pack/
 dist-release/
-vendor/ffmpeg/
-coverage/
-.DS_Store
 *.tsbuildinfo
+
+# Bundled FFmpeg binary (fetched via npm run fetch:ffmpeg)
+vendor/ffmpeg/
+
+# Test coverage reports
+coverage/
+
+# OS metadata
+.DS_Store
