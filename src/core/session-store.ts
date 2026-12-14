@@ -122,8 +122,14 @@ function decodeSessionFromDisk(
   if (!accessToken) {
     throw new PubKitError("store.invalid", `Session file has invalid accessToken: ${filePath}`);
   }
-  const refreshToken =
-    obj["refreshToken"] !== undefined ? decodeStoredSecret(obj["refreshToken"]) ?? undefined : undefined;
+  let refreshToken: string | undefined;
+  if (obj["refreshToken"] !== undefined) {
+    const decodedRefresh = decodeStoredSecret(obj["refreshToken"]);
+    if (!decodedRefresh) {
+      throw new PubKitError("store.invalid", `Session file has invalid refreshToken: ${filePath}`);
+    }
+    refreshToken = decodedRefresh;
+  }
 
   return {
     format: SESSION_FORMAT,
@@ -175,10 +181,12 @@ export class SessionStore {
     }
     if (!this.sessionFile) return null;
     const targetFile = await resolveSymlinkTarget(this.sessionFile);
-    await warnIfLoosePosixPermissions(targetFile, this.onWarn);
     try {
       const raw = await readFile(targetFile, "utf8");
-      this.cached = decodeSessionFromDisk(raw, targetFile, this.platform, this.binding);
+      const decoded = decodeSessionFromDisk(raw, targetFile, this.platform, this.binding);
+      // Tighten loose POSIX permissions only after verifying the file carries a valid PubKit session header.
+      await warnIfLoosePosixPermissions(targetFile, this.onWarn);
+      this.cached = decoded;
       return this.cached;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {

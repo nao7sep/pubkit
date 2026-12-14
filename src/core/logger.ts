@@ -15,6 +15,8 @@ export interface LoggerOptions {
   secrets?: readonly string[];
   now?: () => number;
   stderr?: (line: string) => void;
+  /** Enable `debug` level events (defaults to `process.env.PUBKIT_DEBUG === "1"`). */
+  debug?: boolean;
 }
 
 function serializeError(err: unknown, secrets: readonly string[], depth = 0): DiagnosticErrorPayload {
@@ -54,8 +56,10 @@ export class JsonlLogger implements DiagnosticLogger {
   private readonly secrets: string[];
   private readonly now: () => number;
   private readonly stderr: (line: string) => void;
+  private readonly debugEnabled: boolean;
   private writeChain: Promise<void> = Promise.resolve();
   private filePrepared = false;
+  private writeFailureWarned = false;
 
   constructor(options: LoggerOptions = {}) {
     this.logFile = options.logFile;
@@ -63,6 +67,7 @@ export class JsonlLogger implements DiagnosticLogger {
     this.secrets = options.secrets ? [...options.secrets] : [];
     this.now = options.now ?? (() => Date.now());
     this.stderr = options.stderr ?? ((line: string) => process.stderr.write(`${line}\n`));
+    this.debugEnabled = options.debug ?? process.env["PUBKIT_DEBUG"] === "1";
   }
 
   addSecrets(secrets: readonly string[]): void {
@@ -84,6 +89,10 @@ export class JsonlLogger implements DiagnosticLogger {
     data?: Record<string, unknown>,
     err?: unknown,
   ): void {
+    if (level === "debug" && !this.debugEnabled) {
+      return;
+    }
+
     const entry: DiagnosticLogEntry = {
       time: new Date(this.now()).toISOString(),
       level,
@@ -99,6 +108,8 @@ export class JsonlLogger implements DiagnosticLogger {
         }
       } catch (serErr) {
         entry.level = "warn";
+        entry.event = "log.serialization_failed";
+        entry.message = `Failed to serialize log data for ${event}`;
         entry.data = {
           originalEvent: event,
           serializationError: redactString(serErr instanceof Error ? serErr.message : String(serErr), this.secrets),
@@ -121,12 +132,27 @@ export class JsonlLogger implements DiagnosticLogger {
     }
 
     if (this.logFile) {
-      const line = `${JSON.stringify(entry)}\n`;
+      let line: string;
+      try {
+        line = `${JSON.stringify(entry)}\n`;
+      } catch (serErr) {
+        const fallback: DiagnosticLogEntry = {
+          time: entry.time,
+          level: "warn",
+          event: "log.serialization_failed",
+          message: `Failed to serialize log entry for ${event}`,
+          data: {
+            originalEvent: event,
+            serializationError: redactString(serErr instanceof Error ? serErr.message : String(serErr), this.secrets),
+          },
+        };
+        line = `${JSON.stringify(fallback)}\n`;
+      }
       const targetFile = this.logFile;
       this.writeChain = this.writeChain.then(async () => {
         try {
           if (!this.filePrepared) {
-            await mkdir(path.dirname(targetFile), { recursive: true });
+            await mkdir(path.dirname(targetFile), { recursive: true, mode: 0o700 });
             await appendFile(targetFile, line, { encoding: "utf8", mode: 0o600 });
             if (process.platform !== "win32") {
               await chmod(targetFile, 0o600).catch(() => {});
@@ -136,11 +162,18 @@ export class JsonlLogger implements DiagnosticLogger {
             await appendFile(targetFile, line, "utf8");
           }
         } catch (ioErr) {
-          const reason = redactString(ioErr instanceof Error ? ioErr.message : String(ioErr), this.secrets);
-          this.stderr(`pubkit: failed to write log file (${reason}): ${line.trimEnd()}`);
+          if (!this.writeFailureWarned) {
+            this.writeFailureWarned = true;
+            const reason = redactString(ioErr instanceof Error ? ioErr.message : String(ioErr), this.secrets);
+            this.stderr(`pubkit: failed to write log file (${reason}): ${line.trimEnd()}`);
+          }
         }
       });
     }
+  }
+
+  debug(event: string, message: string, data?: Record<string, unknown>): void {
+    this.log("debug", event, message, data);
   }
 
   info(event: string, message: string, data?: Record<string, unknown>): void {

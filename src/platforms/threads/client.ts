@@ -203,7 +203,7 @@ export class ThreadsClient {
       now: this.now,
     });
     this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "threads", now: this.now });
-    // Anchor session binding to immutable identity (never hash rotating access tokens so re-auth succeeds, N2).
+    // Anchor session binding to immutable identity (never hash rotating access tokens so re-auth succeeds).
     this.sessionAccountId = this.credentials.account?.userId
       ? this.credentials.account.userId
       : this.credentials.account?.username

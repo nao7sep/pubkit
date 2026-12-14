@@ -32,7 +32,7 @@ afterEach(async () => {
   }
 });
 
-describe("Follow-up Claude review regressions", () => {
+describe("Sync, watermark, and protocol regressions", () => {
   it("X watermark respects bounded windows, failed older items, and full-sync recovery across skippedKnown", async () => {
     const dir = await makeTempDir("pubkit-x-wm-");
     const postsDir = path.join(dir, "posts");
@@ -466,7 +466,7 @@ describe("Follow-up Claude review regressions", () => {
       http.downloadBinaryAtomic("https://cdn.example.com/a.jpg", path.join(dir, "a.jpg")),
     ).rejects.toMatchObject({ code: "api.network" });
 
-    // N4: Meta code 10 permission error naming instagram_manage_insights MUST stay auth.scopeMissing!
+    // Meta code 10 permission error naming instagram_manage_insights MUST stay auth.scopeMissing!
     const permErr = classifyMetaGraphError(
       "Instagram",
       400,

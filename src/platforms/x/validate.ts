@@ -27,7 +27,7 @@ const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "graphem
 // plain Latin/BMP text symbols like © (U+00A9) and ® (U+00AE) unless paired with U+FE0F.
 const EMOJI_GRAPHEME_RE = /(?:\p{Emoji_Presentation}|[\u{1F1E6}-\u{1F1FF}]|\u20E3|(?:\p{Extended_Pictographic}\uFE0F))/u;
 
-// Matches explicit http(s):// URLs (even immediately after Japanese/CJK text, #17) and bare domains
+// Matches explicit http(s):// URLs (even immediately after Japanese/CJK text) and bare domains
 // with a proper TLD end boundary (so `vite.config.ts` does not match `vite.co`, and `example.co.uk/a` matches in full).
 const URL_SPAN_RE =
   /(?:(?<![A-Za-z0-9_])https?:\/\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]+)|(?:(?<![@\w.])(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|co|jp|dev|app|ai|edu|gov|me|tv|gg|xyz|news|info)(?:\.(?:uk|jp|au|nz|kr|in|za|br|mx|cn|tw|hk|sg))?(?![A-Za-z0-9-])(?:\/[^\s\u1100-\u11FF\u3000-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF\u{1F000}-\u{1FAFF}<>[\]"'`]*)?)/giu;

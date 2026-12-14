@@ -178,9 +178,9 @@ describe("JsonlLogger and CLI runner", () => {
   });
 
   it("parses --dir shorthand alongside explicit storage overrides, rejects empty overrides, and handles --no-download-media", () => {
-    const basic = parseStorage({ dir: "/tmp/pub/sns/x" });
+    const basic = parseStorage({ dir: "/tmp/archive/x" });
     expect(basic).toEqual({
-      dir: "/tmp/pub/sns/x",
+      dir: "/tmp/archive/x",
       metadataDir: undefined,
       stateFile: undefined,
       mediaDir: undefined,
@@ -189,14 +189,14 @@ describe("JsonlLogger and CLI runner", () => {
       grouping: "ym",
     });
 
-    const withOverride = parseStorage({ dir: "/tmp/pub/sns/x", "posts-dir": "/tmp/custom/posts", grouping: "flat" });
-    expect(withOverride.dir).toBe("/tmp/pub/sns/x");
+    const withOverride = parseStorage({ dir: "/tmp/archive/x", "posts-dir": "/tmp/custom/posts", grouping: "flat" });
+    expect(withOverride.dir).toBe("/tmp/archive/x");
     expect(withOverride.postsDir).toBe("/tmp/custom/posts");
     expect(withOverride.grouping).toBe("flat");
 
     expect(() => parseStorage({ dir: "  " })).toThrowError();
-    expect(() => parseStorage({ dir: "/tmp/pub/sns/x", "posts-dir": "" })).toThrowError();
-    expect(() => parseStorage({ dir: "/tmp/pub/sns/x", "videos-dir": "   " })).toThrowError();
+    expect(() => parseStorage({ dir: "/tmp/archive/x", "posts-dir": "" })).toThrowError();
+    expect(() => parseStorage({ dir: "/tmp/archive/x", "videos-dir": "   " })).toThrowError();
     expect(() => parseStorage({})).toThrowError();
 
     expect(parseDownloadMediaFlag({})).toBeUndefined();
@@ -283,5 +283,51 @@ describe("JsonlLogger and CLI runner", () => {
       ),
     ).toBe(false);
     expect(isDirectInvocation(undefined, sampleUrl, "win32", fakeResolve)).toBe(false);
+  });
+
+  it("gates debug logs, emits log.serialization_failed on getter throws, latches write-failure stderr once, and scrubs user content keys", async () => {
+    const captured: DiagnosticLogEntry[] = [];
+    const stderrLines: string[] = [];
+    const dir = await makeTempDir();
+    // Point logFile at a directory path so appendFile fails deterministically on every write.
+    const logger = createLogger({
+      logFile: dir,
+      debug: false,
+      onLog: (e) => captured.push(e),
+      stderr: (line) => stderrLines.push(line),
+    });
+
+    logger.debug("internal.tick", "Hidden by default");
+    expect(captured).toHaveLength(0);
+
+    logger.info("post.check", "Sanitized data", {
+      id: "1",
+      title: "Private title",
+      altText: "Private alt",
+      firstComment: "Private first comment",
+    });
+    expect(captured[0]?.data).toEqual({ id: "1" });
+
+    const throwingObj: Record<string, unknown> = {};
+    Object.defineProperty(throwingObj, "boom", {
+      enumerable: true,
+      get() {
+        throw new Error("getter exploded");
+      },
+    });
+    logger.info("orig.event", "Boom", throwingObj);
+    expect(captured[1]?.level).toBe("warn");
+    expect(captured[1]?.event).toBe("log.serialization_failed");
+    expect(captured[1]?.data?.["originalEvent"]).toBe("orig.event");
+
+    await logger.flush();
+    // Two writes failed against directory target, but stderr warning is latched once.
+    expect(stderrLines).toHaveLength(1);
+
+    const debugCaptured: DiagnosticLogEntry[] = [];
+    const debugLogger = createLogger({ debug: true, onLog: (e) => debugCaptured.push(e) });
+    debugLogger.debug("internal.tick", "Visible when enabled");
+    expect(debugCaptured).toHaveLength(1);
+    expect(debugCaptured[0]?.level).toBe("debug");
   });
 });

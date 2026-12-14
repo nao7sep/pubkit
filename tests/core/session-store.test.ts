@@ -102,4 +102,23 @@ describe("SessionStore", () => {
     );
     expect(res.accessToken).toBe("fresh-token");
   });
+
+  it("rejects malformed obf: refreshToken with store.invalid instead of silently dropping it", async () => {
+    const dir = await makeTempDir();
+    const sessionFile = path.join(dir, "bad-refresh.json");
+    await writeFile(
+      sessionFile,
+      JSON.stringify({
+        format: SESSION_FORMAT,
+        platform: "bluesky",
+        accountId: "did:plc:abc",
+        accessToken: "valid-access",
+        refreshToken: "obf:!!!not-base64!!!",
+      }),
+      { mode: 0o600 },
+    );
+
+    const store = new SessionStore({ platform: "bluesky", sessionFile });
+    await expect(store.load()).rejects.toMatchObject({ code: "store.invalid" });
+  });
 });

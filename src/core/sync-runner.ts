@@ -399,7 +399,7 @@ export async function runArchiveSync<TItem>(
       mediaUnavailable += prepared.mediaUnavailable;
       if (prepared.itemErrors.length > 0) {
         itemErrors.push(...prepared.itemErrors);
-        // Only block watermark advance on transient errors; permanent 404/deleted media must not wedge delta sync forever (N3).
+        // Only block watermark advance on transient errors; permanent 404/deleted media must not wedge delta sync forever.
         const hasTransientError = prepared.itemErrors.some(
           (e) => e.code !== "api.notFound" && e.code !== "media.processingFailed",
         );

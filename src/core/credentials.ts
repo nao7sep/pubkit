@@ -3,7 +3,7 @@
  * POSIX permission checks, and secret-value collection for redaction.
  */
 
-import { readFile, stat } from "node:fs/promises";
+import { chmod, readFile, stat } from "node:fs/promises";
 import { PubKitError, fsError } from "./errors.ts";
 import type { PlatformId } from "./types.ts";
 
@@ -44,8 +44,17 @@ export async function warnIfLoosePosixPermissions(
   try {
     const info = await stat(filePath);
     if ((info.mode & 0o077) !== 0) {
+      let tightened = false;
+      try {
+        await chmod(filePath, 0o600);
+        tightened = true;
+      } catch {
+        // Best effort: report warning even if filesystem forbids chmod.
+      }
       onWarn?.(
-        `Credential/session file "${filePath}" has group- or world-readable permissions; run chmod 600.`,
+        tightened
+          ? `Credential/session file "${filePath}" had group- or world-readable permissions; tightened to chmod 600.`
+          : `Credential/session file "${filePath}" has group- or world-readable permissions; run chmod 600.`,
       );
       return true;
     }
@@ -134,7 +143,6 @@ async function readCredentialJson(
   platform: PlatformId,
   onWarn?: (message: string) => void,
 ): Promise<Record<string, unknown>> {
-  await warnIfLoosePosixPermissions(filePath, onWarn);
   let text: string;
   try {
     text = await readFile(filePath, "utf8");
@@ -152,6 +160,8 @@ async function readCredentialJson(
   }
   const obj = asObject(parsed, filePath, "Credentials file");
   assertCredentialFormat(obj, platform, filePath);
+  // Tighten loose POSIX permissions only after verifying the file carries a valid PubKit format header.
+  await warnIfLoosePosixPermissions(filePath, onWarn);
   return obj;
 }
 

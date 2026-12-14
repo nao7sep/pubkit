@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -97,6 +97,22 @@ describe("1-file-per-account credential loaders", () => {
     expect(bsky.auth?.appPassword).toBe("abcd-efgh-ijkl-mnop");
     if (process.platform !== "win32") {
       expect(warnings.length).toBe(1);
+      expect((await stat(looseFile)).mode & 0o777).toBe(0o600);
+    }
+
+    // Non-PubKit loose files must fail format validation WITHOUT having their permissions mutated.
+    const foreignFile = path.join(dir, "foreign.json");
+    await writeFile(foreignFile, JSON.stringify({ hello: "world" }));
+    if (process.platform !== "win32") {
+      await chmod(foreignFile, 0o644);
+    }
+    const foreignWarnings: string[] = [];
+    await expect(loadBlueskyCredentials(foreignFile, (w) => foreignWarnings.push(w))).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "store.invalid",
+    );
+    if (process.platform !== "win32") {
+      expect(foreignWarnings).toEqual([]);
+      expect((await stat(foreignFile)).mode & 0o777).toBe(0o644);
     }
 
     const newerFile = path.join(dir, "newer.json");

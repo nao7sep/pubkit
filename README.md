@@ -147,6 +147,7 @@ npm run typecheck   # Type-check src/ and tests/
 npm run build       # Emit dist/ and mark dist/cli.js executable
 npm test            # Type-check, build, and run the offline test suite
 npm run test:live   # Opt-in live smoke tests (requires explicit env vars and real accounts)
+npm run test:full   # Run both the offline suite (npm test) and opt-in live smoke tests
 ```
 
 ## License

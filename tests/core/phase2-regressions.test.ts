@@ -34,7 +34,7 @@ afterEach(() => {
   }
 });
 
-describe("Phase 2 security, data-loss, and protocol regressions", () => {
+describe("Security, data-loss, and protocol regressions", () => {
   it("rejects reusing SessionStore or SyncState across different accounts or authModes", async () => {
     const dir = makeTmp();
     const sessionFile = path.join(dir, "sess.json");

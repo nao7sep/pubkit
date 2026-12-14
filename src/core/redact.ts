@@ -58,6 +58,9 @@ const EXCLUDED_USER_CONTENT_KEYS = new Set([
   "clipboard",
   "comment",
   "note_tweet",
+  "title",
+  "alttext",
+  "firstcomment",
 ]);
 
 // Redact Bearer/Basic tokens (including percent-encoded X bearer tokens like %2B/%2F/%3D).
