@@ -8,6 +8,9 @@
     "name": "Yoshinao Inoguchi",
     "email": "yoshinao@inoguchi.com"
   },
+  "bugs": {
+    "email": "yoshinao@inoguchi.com"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nao7sep/pubkit.git"
@@ -47,6 +50,7 @@
     "dist",
     "docs",
     "LICENSE",
+    "README.ja.md",
     "README.md",
     "THIRD_PARTY_NOTICES.md"
   ],

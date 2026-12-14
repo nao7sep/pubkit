@@ -1,5 +1,7 @@
 # PubKit
 
+[日本語](README.ja.md)
+
 Publish, curate, and archive posts across X, Bluesky, Threads, and Instagram directly through official APIs, with offline pre-flight validation and idempotent local sync.
 
 PubKit is built for automated pipelines, scripts, and agents that need predictable JSON output, strict offline pre-flight validation before spending API quota, partial-failure receipts on multi-post threads, automatic privacy-safe media preparation, and Git-friendly Canonical JSON local archives with per-post media deduplication.
