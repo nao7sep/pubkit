@@ -152,6 +152,8 @@ function isAnimatedPng(buf: Buffer): boolean {
     return false;
   }
   let offset = 8;
+  let seenSingleFrameAcTL = false;
+  let seenIdat = false;
   while (offset + 12 <= buf.byteLength) {
     const chunkLen = buf.readUInt32BE(offset);
     const chunkType = buf.toString("ascii", offset + 4, offset + 8);
@@ -161,10 +163,30 @@ function isAnimatedPng(buf: Buffer): boolean {
       return false;
     }
     if (chunkType === "acTL") {
-      return chunkLen >= 8 && buf.readUInt32BE(dataStart) > 1;
-    }
-    // Per APNG spec, acTL must precede the first IDAT chunk.
-    if (chunkType === "IDAT" || chunkType === "IEND") {
+      // Per APNG spec, acTL is 8 bytes (num_frames, num_plays) and must precede the first IDAT chunk.
+      if (seenIdat || chunkLen !== 8) {
+        return false;
+      }
+      const numFrames = buf.readUInt32BE(dataStart);
+      if (numFrames > 1) {
+        return true;
+      }
+      if (numFrames === 1) {
+        seenSingleFrameAcTL = true;
+      } else {
+        return false;
+      }
+    } else if (chunkType === "fdAT") {
+      // Single-frame APNG with an fdAT chunk has a distinct default IDAT fallback that must not overwrite the frame.
+      if (seenSingleFrameAcTL) {
+        return true;
+      }
+    } else if (chunkType === "IDAT") {
+      seenIdat = true;
+      if (!seenSingleFrameAcTL) {
+        return false;
+      }
+    } else if (chunkType === "IEND") {
       return false;
     }
     offset = nextOffset;
@@ -265,12 +287,17 @@ export async function prepareOutboundImage(
     };
   }
 
-  let decoded: { data: Buffer; info: OutputInfo };
+  const baseEdge = options.maxEdge ?? OUTBOUND_IMAGE_MAX_EDGE;
+
+  // Encode directly on the first pass so libvips shrink-on-load operates at `baseEdge` without
+  // materializing a full-resolution uncompressed pixel buffer in memory.
+  let firstEncoded: { data: Buffer; info: OutputInfo };
   try {
-    decoded = await sharp(raw)
+    firstEncoded = await sharp(raw)
       .rotate()
+      .resize({ width: baseEdge, height: baseEdge, fit: "inside", withoutEnlargement: true })
       .toColorspace("srgb")
-      .raw()
+      .webp(OUTBOUND_WEBP_STANDARD_OPTIONS)
       .toBuffer({ resolveWithObject: true });
   } catch (cause) {
     throw new PubKitError("media.processingFailed", `Failed to sanitize and encode image "${baseFilename}".`, {
@@ -278,24 +305,36 @@ export async function prepareOutboundImage(
     });
   }
 
-  const baseEdge = options.maxEdge ?? OUTBOUND_IMAGE_MAX_EDGE;
-  const srcLongEdge = Math.max(decoded.info.width, decoded.info.height);
-  const stepEdges = buildImageStepEdges(srcLongEdge, baseEdge);
-  const rawInput = {
-    raw: {
-      width: decoded.info.width,
-      height: decoded.info.height,
-      channels: decoded.info.channels,
-    },
-  };
+  const origWidth = upright.width ?? firstEncoded.info.width;
+  const origHeight = upright.height ?? firstEncoded.info.height;
+  let lastBytes = firstEncoded.data.byteLength;
+  if (lastBytes <= options.maxBytes) {
+    const resized = firstEncoded.info.width < origWidth || firstEncoded.info.height < origHeight;
+    return {
+      bytes: firstEncoded.data,
+      mimeType: "image/webp",
+      filename: replaceFilenameExt(baseFilename, ".webp"),
+      width: firstEncoded.info.width,
+      height: firstEncoded.info.height,
+      sanitized: true,
+      resized,
+      originalBytes: raw.byteLength,
+    };
+  }
 
-  let lastBytes = 0;
-  for (const edge of stepEdges) {
-    let encoded: { data: Buffer; info: OutputInfo };
+  const srcLongEdge = Math.max(origWidth, origHeight);
+  const stepEdges = buildImageStepEdges(srcLongEdge, baseEdge);
+  const retryEdges = stepEdges.slice(1);
+  if (retryEdges.length > 0) {
+    // Materialize a single `baseEdge`-capped raw pixel buffer for step-down retries, still
+    // preserving shrink-on-load while avoiding repeated source decodes.
+    let decoded: { data: Buffer; info: OutputInfo };
     try {
-      encoded = await sharp(decoded.data, rawInput)
-        .resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
-        .webp(OUTBOUND_WEBP_STANDARD_OPTIONS)
+      decoded = await sharp(raw)
+        .rotate()
+        .resize({ width: baseEdge, height: baseEdge, fit: "inside", withoutEnlargement: true })
+        .toColorspace("srgb")
+        .raw()
         .toBuffer({ resolveWithObject: true });
     } catch (cause) {
       throw new PubKitError("media.processingFailed", `Failed to sanitize and encode image "${baseFilename}".`, {
@@ -303,19 +342,41 @@ export async function prepareOutboundImage(
       });
     }
 
-    lastBytes = encoded.data.byteLength;
-    if (lastBytes <= options.maxBytes) {
-      const resized = encoded.info.width < decoded.info.width || encoded.info.height < decoded.info.height;
-      return {
-        bytes: encoded.data,
-        mimeType: "image/webp",
-        filename: replaceFilenameExt(baseFilename, ".webp"),
-        width: encoded.info.width,
-        height: encoded.info.height,
-        sanitized: true,
-        resized,
-        originalBytes: raw.byteLength,
-      };
+    const rawInput = {
+      raw: {
+        width: decoded.info.width,
+        height: decoded.info.height,
+        channels: decoded.info.channels,
+      },
+    };
+
+    for (const edge of retryEdges) {
+      let encoded: { data: Buffer; info: OutputInfo };
+      try {
+        encoded = await sharp(decoded.data, rawInput)
+          .resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
+          .webp(OUTBOUND_WEBP_STANDARD_OPTIONS)
+          .toBuffer({ resolveWithObject: true });
+      } catch (cause) {
+        throw new PubKitError("media.processingFailed", `Failed to sanitize and encode image "${baseFilename}".`, {
+          cause,
+        });
+      }
+
+      lastBytes = encoded.data.byteLength;
+      if (lastBytes <= options.maxBytes) {
+        const resized = encoded.info.width < origWidth || encoded.info.height < origHeight;
+        return {
+          bytes: encoded.data,
+          mimeType: "image/webp",
+          filename: replaceFilenameExt(baseFilename, ".webp"),
+          width: encoded.info.width,
+          height: encoded.info.height,
+          sanitized: true,
+          resized,
+          originalBytes: raw.byteLength,
+        };
+      }
     }
   }
 
@@ -427,7 +488,7 @@ export function parseFfmpegProbeStderr(stderr: string): VideoProbeInfo {
   let width: number | undefined;
   let height: number | undefined;
   const videoLines = stderr.match(/Stream #\d+:\d+[^\n]*Video:[^\n]+/gi) ?? [];
-  const videoLine = videoLines.find((line) => !/\(attached pic\)/i.test(line)) ?? videoLines[0];
+  const videoLine = videoLines.find((line) => !/\(attached pic\)/i.test(line));
   if (videoLine) {
     const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLine);
     if (dimMatch) {
@@ -510,6 +571,13 @@ export async function prepareOutboundVideo(
     ffmpegPath: options.ffmpegPath,
     signal: options.signal,
   });
+
+  if (probe.width === undefined || probe.height === undefined) {
+    throw new PubKitError(
+      "media.processingFailed",
+      `Video "${baseFilename}" does not contain a non-attached video stream.`,
+    );
+  }
 
   const ffmpegBin = resolveFfmpegBinary(options.ffmpegPath);
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pubkit-video-"));

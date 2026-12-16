@@ -519,7 +519,10 @@ export class InstagramClient {
     const maxItems = options.maxItems ?? 250;
     const items: InstagramPostRecord[] = [];
     const seen = new Set<string>();
-    let after: string | undefined = options.cursor?.trim() || undefined;
+    const seenCursors = new Set<string>();
+    const cursor = options.cursor?.trim() || undefined;
+    let after: string | undefined = cursor;
+    if (after) seenCursors.add(after);
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: InstagramFeedResult["rateLimit"];
@@ -543,15 +546,20 @@ export class InstagramClient {
         if (!rec.id || seen.has(rec.id)) continue;
         seen.add(rec.id);
         items.push(rec);
-        if (items.length >= maxItems) break;
       }
 
       const nextAfter = data?.paging?.cursors?.after;
-      if (!nextAfter || !data?.paging?.next || nextAfter === after) {
+      if (!nextAfter || !data?.paging?.next) {
         after = undefined;
         hasMore = false;
         break;
       }
+      if (seenCursors.has(nextAfter)) {
+        throw new PubKitError("api.http", "Instagram pagination cursor repeated.", {
+          details: { cursor: nextAfter },
+        });
+      }
+      seenCursors.add(nextAfter);
       after = nextAfter;
       hasMore = true;
     }
@@ -562,6 +570,7 @@ export class InstagramClient {
   async sync(storageInput: StorageLayout, options: InstagramSyncOptions = {}): Promise<InstagramSyncResult> {
     const fullSync = options.fullSync ?? false;
     const refreshExisting = options.refreshExisting ?? false;
+    const cursor = options.cursor?.trim() || undefined;
 
     return runArchiveSync<InstagramPostRecord>({
       platform: "instagram",
@@ -574,7 +583,7 @@ export class InstagramClient {
       signal: options.signal,
       fetchItems: async () => {
         const activity = await this.getActivity({
-          cursor: options.cursor,
+          cursor,
           maxPages: options.maxPages ?? (fullSync ? Number.POSITIVE_INFINITY : 5),
           maxItems: options.maxItems ?? (fullSync ? Number.POSITIVE_INFINITY : 250),
           signal: options.signal,
@@ -584,7 +593,7 @@ export class InstagramClient {
           pagesFetched: activity.pagesFetched,
           hasMore: activity.hasMore,
           nextCursor: activity.nextCursor,
-          boundedWindow: Boolean(options.cursor),
+          boundedWindow: Boolean(cursor),
         };
       },
       getId: (item) => item.id,

@@ -638,4 +638,102 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("keeps tail rows on already-fetched pages when maxItems is exceeded, rejects 2-token cursor cycles, and trims whitespace cursors once", async () => {
+    const dir = makeTmp();
+    const paged = createBlueskyClient({
+      credentials: {
+        format: "pubkit/bluesky-credentials@1",
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      },
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const cursor = new URL(String(input)).searchParams.get("cursor");
+        if (!cursor) {
+          return new Response(
+            JSON.stringify({
+              records: [
+                {
+                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk1",
+                  cid: "cid1",
+                  value: { $type: "app.bsky.feed.post", text: "one", createdAt: "2026-12-07T03:00:00.000Z" },
+                },
+                {
+                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk2",
+                  cid: "cid2",
+                  value: { $type: "app.bsky.feed.post", text: "two", createdAt: "2026-12-07T02:00:00.000Z" },
+                },
+              ],
+              cursor: "p2",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            records: [
+              {
+                uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk3",
+                cid: "cid3",
+                value: { $type: "app.bsky.feed.post", text: "three", createdAt: "2026-12-07T01:00:00.000Z" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    // Server returns 2 records despite maxItems=1 -> both kept so resuming at "p2" never skips rk2.
+    const p1 = await paged.listRepoRecords("app.bsky.feed.post", { maxItems: 1 });
+    expect(p1.items.map((i) => i.rkey)).toEqual(["rk1", "rk2"]);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextCursor).toBe("p2");
+
+    const p2 = await paged.listRepoRecords("app.bsky.feed.post", { cursor: p1.nextCursor!, maxItems: 1 });
+    expect(p2.items.map((i) => i.rkey)).toEqual(["rk3"]);
+    expect(p2.hasMore).toBe(false);
+
+    // Whitespace-only cursor normalizes to undefined (unbounded) so sync advances watermark cleanly.
+    const wsSync = await paged.sync({ postsDir: path.join(dir, "ws") }, { cursor: "   " });
+    expect(wsSync.discovered).toBe(3);
+    expect(wsSync.state.newestId).toBe("rk1");
+
+    // 2-token cursor cycle (cur-A -> cur-B -> cur-A) throws api.http.
+    const cyclic = createBlueskyClient({
+      credentials: {
+        format: "pubkit/bluesky-credentials@1",
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      },
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const cursor = new URL(String(input)).searchParams.get("cursor");
+        const next = !cursor ? "cur-A" : cursor === "cur-A" ? "cur-B" : "cur-A";
+        return new Response(
+          JSON.stringify({
+            records: [
+              {
+                uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/cy-${cursor ?? "0"}`,
+                cid: `cid-${cursor ?? "0"}`,
+                value: { $type: "app.bsky.feed.post", text: "loop", createdAt: "2026-12-07T00:00:00.000Z" },
+              },
+            ],
+            cursor: next,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    await expect(cyclic.listRepoRecords("app.bsky.feed.post", { maxPages: 5 })).rejects.toMatchObject({
+      code: "api.http",
+    });
+  });
 });

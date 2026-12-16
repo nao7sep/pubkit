@@ -895,7 +895,9 @@ export class BlueskyClient {
 
     const items: BlueskyPostRecord[] = [];
     const seen = new Set<string>();
-    let cursor = options.cursor;
+    const seenCursors = new Set<string>();
+    let cursor = options.cursor?.trim() || undefined;
+    if (cursor) seenCursors.add(cursor);
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: BlueskyFeedResult["rateLimit"];
@@ -919,14 +921,19 @@ export class BlueskyClient {
         if (seen.has(r.uri)) continue;
         seen.add(r.uri);
         items.push(normalizeRawRepoPost(r.uri, r.cid, r.value, identity.handle));
-        if (items.length >= maxItems) break;
       }
 
-      if (!data?.cursor || recs.length === 0 || data.cursor === cursor) {
+      if (!data?.cursor || recs.length === 0) {
         cursor = undefined;
         hasMore = false;
         break;
       }
+      if (seenCursors.has(data.cursor)) {
+        throw new PubKitError("api.http", "Bluesky pagination cursor repeated.", {
+          details: { collection, cursor: data.cursor },
+        });
+      }
+      seenCursors.add(data.cursor);
       cursor = data.cursor;
       hasMore = true;
     }
@@ -951,7 +958,9 @@ export class BlueskyClient {
     const maxItems = options.maxItems ?? 50;
     const items: BlueskyPostRecord[] = [];
     const seen = new Set<string>();
-    let cursor = options.cursor;
+    const seenCursors = new Set<string>();
+    let cursor = options.cursor?.trim() || undefined;
+    if (cursor) seenCursors.add(cursor);
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: BlueskyFeedResult["rateLimit"];
@@ -984,13 +993,18 @@ export class BlueskyClient {
         if (seen.has(rec.uri)) continue;
         seen.add(rec.uri);
         items.push(rec);
-        if (items.length >= maxItems) break;
       }
       if (!data?.cursor || posts.length === 0) {
         cursor = undefined;
         hasMore = false;
         break;
       }
+      if (seenCursors.has(data.cursor)) {
+        throw new PubKitError("api.http", "Bluesky search pagination cursor repeated.", {
+          details: { cursor: data.cursor },
+        });
+      }
+      seenCursors.add(data.cursor);
       cursor = data.cursor;
       hasMore = true;
     }
@@ -1039,7 +1053,9 @@ export class BlueskyClient {
     const maxItems = options.maxItems ?? 50;
     const items: BlueskyPostRecord[] = [];
     const seen = new Set<string>();
-    let cursor = options.cursor;
+    const seenCursors = new Set<string>();
+    let cursor = options.cursor?.trim() || undefined;
+    if (cursor) seenCursors.add(cursor);
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: BlueskyFeedResult["rateLimit"];
@@ -1061,13 +1077,18 @@ export class BlueskyClient {
         if (seen.has(rec.uri)) continue;
         seen.add(rec.uri);
         items.push(rec);
-        if (items.length >= maxItems) break;
       }
       if (!data?.cursor || feed.length === 0) {
         cursor = undefined;
         hasMore = false;
         break;
       }
+      if (seenCursors.has(data.cursor)) {
+        throw new PubKitError("api.http", `Bluesky ${nsid} pagination cursor repeated.`, {
+          details: { nsid, cursor: data.cursor },
+        });
+      }
+      seenCursors.add(data.cursor);
       cursor = data.cursor;
       hasMore = true;
     }
@@ -1080,6 +1101,7 @@ export class BlueskyClient {
     const collection = "app.bsky.feed.post";
     const fullSync = options.fullSync ?? false;
     const refreshExisting = options.refreshExisting ?? false;
+    const cursor = options.cursor?.trim() || undefined;
 
     const metricsByUri = new Map<string, BlueskyMetrics>();
 
@@ -1094,7 +1116,7 @@ export class BlueskyClient {
       signal: options.signal,
       fetchItems: async ({ existingState }) => {
         const listed = await this.listRepoRecords(collection, {
-          cursor: options.cursor,
+          cursor,
           maxPages: options.maxPages ?? (fullSync ? Number.POSITIVE_INFINITY : 10),
           maxItems: options.maxItems ?? (fullSync ? Number.POSITIVE_INFINITY : 500),
           signal: options.signal,
@@ -1119,7 +1141,7 @@ export class BlueskyClient {
           pagesFetched: listed.pagesFetched,
           hasMore: listed.hasMore,
           nextCursor: listed.nextCursor,
-          boundedWindow: Boolean(options.cursor),
+          boundedWindow: Boolean(cursor),
         };
       },
       getId: (item) => item.rkey,

@@ -589,7 +589,9 @@ export class ThreadsClient {
   ): Promise<ThreadsFeedResult> {
     const items: ThreadsPostRecord[] = [];
     const seen = new Set<string>();
-    let after: string | undefined = options.cursor;
+    const seenCursors = new Set<string>();
+    let after: string | undefined = options.cursor?.trim() || undefined;
+    if (after) seenCursors.add(after);
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: ThreadsFeedResult["rateLimit"];
@@ -617,15 +619,20 @@ export class ThreadsClient {
         if (!rec.id || seen.has(rec.id)) continue;
         seen.add(rec.id);
         items.push(rec);
-        if (items.length >= options.maxItems) break;
       }
 
       const nextAfter = data?.paging?.cursors?.after;
-      if (!nextAfter || !data?.paging?.next || nextAfter === after) {
+      if (!nextAfter || !data?.paging?.next) {
         after = undefined;
         hasMore = false;
         break;
       }
+      if (seenCursors.has(nextAfter)) {
+        throw new PubKitError("api.http", `Threads pagination cursor repeated on ${edgePath}.`, {
+          details: { edgePath, cursor: nextAfter },
+        });
+      }
+      seenCursors.add(nextAfter);
       after = nextAfter;
       hasMore = true;
     }
@@ -674,22 +681,15 @@ export class ThreadsClient {
     }
 
     if (includeReplies && cursorState.r !== null) {
-      const remainingPages = Number.isFinite(maxPages) ? maxPages - totalPages : Number.POSITIVE_INFINITY;
-      const remainingItems = Number.isFinite(maxItems) ? maxItems - byId.size : Number.POSITIVE_INFINITY;
-      if (remainingPages > 0 && remainingItems > 0) {
-        const repliesRes = await this.paginateEdge(`/${encodeURIComponent(userId)}/replies`, rangeParams, {
-          maxPages: remainingPages,
-          maxItems: remainingItems,
-          cursor: cursorState.r,
-          signal: options.signal,
-        });
-        mergeItems(repliesRes);
-        repliesHasMore = repliesRes.hasMore;
-        nextRepliesCursor = repliesRes.nextCursor;
-      } else {
-        repliesHasMore = true;
-        nextRepliesCursor = cursorState.r;
-      }
+      const repliesRes = await this.paginateEdge(`/${encodeURIComponent(userId)}/replies`, rangeParams, {
+        maxPages,
+        maxItems,
+        cursor: cursorState.r,
+        signal: options.signal,
+      });
+      mergeItems(repliesRes);
+      repliesHasMore = repliesRes.hasMore;
+      nextRepliesCursor = repliesRes.nextCursor;
     }
 
     const hasMore = threadsHasMore || repliesHasMore;
@@ -759,6 +759,7 @@ export class ThreadsClient {
     const userId = await this.resolveUserId(options.signal);
     const fullSync = options.fullSync ?? false;
     const refreshExisting = options.refreshExisting ?? false;
+    const cursor = options.cursor?.trim() || undefined;
 
     return runArchiveSync<ThreadsPostRecord>({
       platform: "threads",
@@ -774,7 +775,7 @@ export class ThreadsClient {
           includeReplies: options.includeReplies ?? true,
           since: options.since,
           until: options.until,
-          cursor: options.cursor,
+          cursor,
           maxPages: options.maxPages ?? (fullSync ? Number.POSITIVE_INFINITY : 5),
           maxItems: options.maxItems ?? (fullSync ? Number.POSITIVE_INFINITY : 250),
           signal: options.signal,
@@ -784,7 +785,7 @@ export class ThreadsClient {
           pagesFetched: activity.pagesFetched,
           hasMore: activity.hasMore,
           nextCursor: activity.nextCursor,
-          boundedWindow: Boolean(options.since || options.until || options.cursor),
+          boundedWindow: Boolean(options.since || options.until || cursor),
         };
       },
       getId: (item) => item.id,

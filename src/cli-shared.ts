@@ -43,7 +43,7 @@ export const SHARED_FLAG_HELP: Record<string, string> = {
   "hydrate-metrics": "--hydrate-metrics            Fetch engagement metrics/insights during sync",
   "recent-days": "--recent-days <n>            Only refresh locally synced posts from the last <n> days",
   "max-items": "--max-items <n>              Target max items per stream (already-fetched pages are kept)",
-  "max-pages": "--max-pages <n>              Max API pages to fetch",
+  "max-pages": "--max-pages <n>              Max API pages to fetch per stream",
   "dry-run": "--dry-run                    Validate locally and print normalized input without calling the API",
   "no-file-check": "--no-file-check              Skip local media file existence/size checks during validation",
   "delay-ms": "--delay-ms <ms>              Delay between consecutive thread posts in milliseconds",
@@ -126,7 +126,9 @@ export function resolvePlatformCommandHelp(
     throw new PubKitError("args.invalid", `Unknown ${platform} command "${command}". Run "pubkit ${platform} --help".`);
   }
 
-  if (rest.includes("-h") || rest.includes("--help")) {
+  const terminatorIdx = rest.indexOf("--");
+  const optionTokens = terminatorIdx === -1 ? rest : rest.slice(0, terminatorIdx);
+  if (optionTokens.includes("-h") || optionTokens.includes("--help")) {
     const flags = resolveHelpFlags ? resolveHelpFlags(command, allowed) : allowed;
     writeHelpText(ctx, formatCommandHelp(platform, command, commandHelp[command]!, flags, flagHelp));
     return { exitCode: CLI_EXIT_CODES.SUCCESS };

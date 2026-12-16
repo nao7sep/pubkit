@@ -66,6 +66,18 @@ function extractGlobalFlags(argv: readonly string[]): {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
+    if (arg === "--") {
+      if (platform) {
+        rest.push(...argv.slice(i));
+      } else {
+        const remaining = argv.slice(i + 1);
+        if (remaining.length > 0) {
+          platform = remaining[0];
+          rest.push(...remaining.slice(1));
+        }
+      }
+      break;
+    }
     if (arg === "--compact") {
       compact = true;
       continue;

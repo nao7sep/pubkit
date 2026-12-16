@@ -474,4 +474,67 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
       expect(errOut).toContain("Cannot combine --file");
     }
   });
+
+  it("keeps tail rows on already-fetched pages when maxItems is exceeded, rejects 2-token cursor cycles, and trims whitespace cursors once", async () => {
+    const dir = makeTmp();
+    const paged = createInstagramClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        const after = url.searchParams.get("after");
+        if (!after) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: "ig-1", media_type: "IMAGE", timestamp: "2026-12-07T03:00:00+0000" },
+                { id: "ig-2", media_type: "IMAGE", timestamp: "2026-12-07T02:00:00+0000" },
+              ],
+              paging: { cursors: { after: "p2" }, next: "https://graph.facebook.com/next?after=p2" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "ig-3", media_type: "IMAGE", timestamp: "2026-12-07T01:00:00+0000" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    // Server returns 2 rows despite maxItems=1 -> both rows kept so resuming at "p2" never skips ig-2.
+    const p1 = await paged.getActivity({ maxItems: 1 });
+    expect(p1.items.map((i) => i.id)).toEqual(["ig-1", "ig-2"]);
+    expect(p1.hasMore).toBe(true);
+    expect(p1.nextCursor).toBe("p2");
+
+    const p2 = await paged.getActivity({ cursor: p1.nextCursor!, maxItems: 1 });
+    expect(p2.items.map((i) => i.id)).toEqual(["ig-3"]);
+    expect(p2.hasMore).toBe(false);
+
+    // Whitespace-only cursor normalizes to undefined (unbounded) so sync advances watermark cleanly.
+    const wsSync = await paged.sync({ postsDir: path.join(dir, "ws") }, { cursor: "   " });
+    expect(wsSync.discovered).toBe(3);
+    expect(wsSync.state.newestId).toBe("ig-1");
+
+    // 2-token cycle (cur-A -> cur-B -> cur-A) throws api.http.
+    const cyclic = createInstagramClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const after = new URL(String(input)).searchParams.get("after");
+        const next = !after ? "cur-A" : after === "cur-A" ? "cur-B" : "cur-A";
+        return new Response(
+          JSON.stringify({
+            data: [{ id: `ig-${after ?? "0"}`, media_type: "IMAGE", timestamp: "2026-12-07T00:00:00+0000" }],
+            paging: { cursors: { after: next }, next: `https://graph.facebook.com/next?after=${next}` },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    await expect(cyclic.getActivity({ maxPages: 5 })).rejects.toMatchObject({ code: "api.http" });
+  });
 });

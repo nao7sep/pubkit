@@ -340,6 +340,73 @@ describe("JsonlLogger and CLI runner", () => {
     expect(logged).not.toContain(draftLeak);
   });
 
+  it("stops scanning -h/--help and global options after -- option terminator", async () => {
+    // `pubkit threads search -- --help` must pass `--help` as a positional query instead of showing help.
+    const dir = await makeTempDir();
+    const credsPath = path.join(dir, "threads-creds.json");
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(
+      credsPath,
+      JSON.stringify({
+        format: "pubkit/threads-credentials@1",
+        account: { userId: "th1" },
+        auth: { accessToken: "tok" },
+      }),
+      { mode: 0o600 },
+    );
+
+    const seenQueries: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input) => {
+      const url = new URL(String(input));
+      seenQueries.push(url.searchParams.get("q") ?? "");
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(
+        ["threads", "search", "--credentials", credsPath, "--", "--help"],
+        undefined,
+        {
+          stdout: (s) => {
+            stdout += s;
+          },
+          stderr: (s) => {
+            stderr += s;
+          },
+        },
+      );
+      expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
+      expect(stderr).toBe("");
+      expect(seenQueries).toEqual(["--help"]);
+      expect(JSON.parse(stdout)).toMatchObject({ items: [] });
+
+      // Global flags after `--` (e.g. `--compact`, `--log-file`) must not be consumed as global flags.
+      let compactOut = "";
+      const compactCode = await runCli(
+        ["threads", "search", "--credentials", credsPath, "--", "--compact"],
+        undefined,
+        {
+          stdout: (s) => {
+            compactOut += s;
+          },
+          stderr: () => {},
+        },
+      );
+      expect(compactCode).toBe(CLI_EXIT_CODES.SUCCESS);
+      expect(seenQueries).toEqual(["--help", "--compact"]);
+      // Pretty-printed JSON (contains newline indentation), proving `--compact` was not parsed globally.
+      expect(compactOut).toContain("\n  ");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   it("matches direct CLI invocation case-insensitively on win32 and case-sensitively on POSIX", () => {
     const fakeResolve = (p: string) => p;
     const sampleUrl = pathToFileURL("/opt/pubkit/dist/cli.js").href;

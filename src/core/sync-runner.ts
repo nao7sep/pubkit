@@ -244,6 +244,10 @@ export interface RunArchiveSyncParams<TItem> {
   fullSync?: boolean;
   refreshExisting?: boolean;
   downloadMedia?: boolean;
+  /**
+   * @deprecated No-op retained for v1.0.0 TypeScript compatibility; watermarks never advance when a sync window is truncated or bounded.
+   */
+  advanceWatermarkWhenTruncated?: boolean;
   now: () => number;
   signal?: AbortSignal;
   /** Platform-specific fetch callback; receives loaded state & layout so X can use `sinceId` when appropriate. */

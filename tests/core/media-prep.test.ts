@@ -10,6 +10,7 @@ import {
   OUTBOUND_IMAGE_MAX_EDGE,
   buildImageStepEdges,
   inspectOutboundVideo,
+  parseFfmpegProbeStderr,
   prepareOutboundImage,
   prepareOutboundVideo,
   resolveFfmpegBinary,
@@ -191,7 +192,79 @@ describe("outbound media preparation (images and video)", () => {
     expect(preparedApng.height).toBe(16);
     expect(preparedApng.bytes.equals(originalApng)).toBe(true);
 
-    // Single-frame PNG continues to sanitize and encode to WebP normally
+    // Single-frame APNG with a distinct fallback IDAT + fdAT must pass through untouched
+    const pngCrc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (let i = 0; i < buf.length; i += 1) {
+        crc ^= buf[i]!;
+        for (let b = 0; b < 8; b += 1) {
+          crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+        }
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+    const makePngChunk = (type: string, data: Buffer): Buffer => {
+      const lenBuf = Buffer.alloc(4);
+      lenBuf.writeUInt32BE(data.byteLength, 0);
+      const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE(pngCrc32(typeAndData), 0);
+      return Buffer.concat([lenBuf, typeAndData, crcBuf]);
+    };
+    const extractIdatData = (pngBuf: Buffer): Buffer => {
+      const parts: Buffer[] = [];
+      let off = 8;
+      while (off + 12 <= pngBuf.byteLength) {
+        const len = pngBuf.readUInt32BE(off);
+        const type = pngBuf.toString("ascii", off + 4, off + 8);
+        if (type === "IDAT") parts.push(pngBuf.subarray(off + 8, off + 8 + len));
+        off += 12 + len;
+      }
+      return Buffer.concat(parts);
+    };
+
+    const basePng = await sharp({ create: { width: 16, height: 16, channels: 3, background: { r: 220, g: 20, b: 20 } } })
+      .png()
+      .toBuffer();
+    const framePng = await sharp({ create: { width: 16, height: 16, channels: 3, background: { r: 20, g: 20, b: 220 } } })
+      .png()
+      .toBuffer();
+    const ihdrEnd = 8 + 12 + basePng.readUInt32BE(8);
+    const iendStart = basePng.byteLength - 12;
+
+    const acTLData = Buffer.alloc(8);
+    acTLData.writeUInt32BE(1, 0); // num_frames = 1
+    acTLData.writeUInt32BE(0, 4); // num_plays = 0
+    const acTLChunk = makePngChunk("acTL", acTLData);
+
+    const fcTLData = Buffer.alloc(26);
+    fcTLData.writeUInt32BE(0, 0); // sequence_number = 0
+    fcTLData.writeUInt32BE(16, 4); // width
+    fcTLData.writeUInt32BE(16, 8); // height
+    const fcTLChunk = makePngChunk("fcTL", fcTLData);
+
+    const fdATSeq = Buffer.alloc(4);
+    fdATSeq.writeUInt32BE(1, 0); // sequence_number = 1
+    const fdATChunk = makePngChunk("fdAT", Buffer.concat([fdATSeq, extractIdatData(framePng)]));
+
+    const singleFrameApngPath = path.join(dir, "single-frame-apng.png");
+    const singleFrameApngBuf = Buffer.concat([
+      basePng.subarray(0, ihdrEnd),
+      acTLChunk,
+      basePng.subarray(ihdrEnd, iendStart),
+      fcTLChunk,
+      fdATChunk,
+      basePng.subarray(iendStart),
+    ]);
+    await writeFile(singleFrameApngPath, singleFrameApngBuf);
+    const preparedSingleApng = await prepareOutboundImage(singleFrameApngPath, { maxBytes: 2_000_000 });
+    expect(preparedSingleApng.sanitized).toBe(false);
+    expect(preparedSingleApng.mimeType).toBe("image/png");
+    expect(preparedSingleApng.width).toBe(16);
+    expect(preparedSingleApng.height).toBe(16);
+    expect(preparedSingleApng.bytes.equals(singleFrameApngBuf)).toBe(true);
+
+    // Single-frame PNG without fdAT (normal static PNG) continues to sanitize and encode to WebP normally
     const staticPngPath = path.join(dir, "static.png");
     await sharp({ create: { width: 32, height: 16, channels: 3, background: { r: 10, g: 20, b: 30 } } })
       .png()
@@ -199,6 +272,71 @@ describe("outbound media preparation (images and video)", () => {
     const preparedStatic = await prepareOutboundImage(staticPngPath, { maxBytes: 2_000_000 });
     expect(preparedStatic.sanitized).toBe(true);
     expect(preparedStatic.mimeType).toBe("image/webp");
+  });
+
+  it("leaves width/height undefined and fails early on cover-art-only MP4 inputs without a real video stream", async () => {
+    const coverOnlyStderr = [
+      "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'cover-only.mp4':",
+      "  Duration: 00:00:02.00, start: 0.000000, bitrate: 128 kb/s",
+      "  Stream #0:0[0x1](und): Audio: aac (LC), 44100 Hz, mono, fltp, 64 kb/s (default)",
+      "  Stream #0:1[0x0]: Video: mjpeg (Baseline), yuvj420p(pc), 320x320 [SAR 1:1 DAR 1:1], 90k tbr, 90k tbn (attached pic)",
+    ].join("\n");
+    const parsed = parseFfmpegProbeStderr(coverOnlyStderr);
+    expect(parsed.width).toBeUndefined();
+    expect(parsed.height).toBeUndefined();
+    expect(parsed.hasAudio).toBe(true);
+
+    // Real audio + attached_pic cover-art-only MP4 must fail early before -map 0:V remuxing
+    const dir = await makeTempDir();
+    const ffmpegBin = resolveFfmpegBinary();
+    const coverImg = path.join(dir, "cover.jpg");
+    const coverOnlyMp4 = path.join(dir, "cover-only.mp4");
+    execFileSync(ffmpegBin, [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=blue:s=32x32:d=0.1",
+      "-frames:v",
+      "1",
+      coverImg,
+    ]);
+    execFileSync(ffmpegBin, [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "anullsrc=r=44100:cl=mono",
+      "-i",
+      coverImg,
+      "-t",
+      "0.3",
+      "-map",
+      "0:a",
+      "-map",
+      "1:v",
+      "-c:a",
+      "aac",
+      "-c:v",
+      "copy",
+      "-disposition:v:0",
+      "attached_pic",
+      coverOnlyMp4,
+    ]);
+
+    const probe = await inspectOutboundVideo(coverOnlyMp4);
+    expect(probe.width).toBeUndefined();
+    expect(probe.height).toBeUndefined();
+    await expect(prepareOutboundVideo(coverOnlyMp4, { maxBytes: 10_000_000 })).rejects.toMatchObject({
+      code: "media.processingFailed",
+      message: expect.stringMatching(/does not contain a non-attached video stream/i),
+    });
   });
 
   it("excludes attached_pic cover art thumbnails when remuxing video (-map 0:V)", async () => {

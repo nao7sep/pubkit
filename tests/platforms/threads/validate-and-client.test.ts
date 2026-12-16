@@ -336,7 +336,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(parsed.metrics.effectiveLength).toBe(10); // "Hello " (6) + 😀 (4)
   });
 
-  it("supports unlimited fullSync pagination (>50 pages / >2,500 items), combined getActivity bounds + cursor resume, and bounded since/until watermark protection", async () => {
+  it("supports unlimited fullSync pagination (>50 pages / >2,500 items), per-stream getActivity bounds + cursor resume, and bounded since/until watermark protection", async () => {
     const dir = makeTmp();
     const postsDir = path.join(dir, "full-posts");
     const knownIds = Array.from({ length: 2_520 }, (_, idx) => `th-${String(idx).padStart(4, "0")}`);
@@ -412,7 +412,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(full.hasMore).toBe(false);
     expect(full.nextCursor).toBeNull();
 
-    // Combined maxPages / maxItems bounds & multi-stream cursor resume in getActivity
+    // Per-stream maxPages / maxItems bounds & multi-stream composite cursor resume in getActivity
     const pagedClient = createThreadsClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
@@ -424,10 +424,22 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
             return new Response(
               JSON.stringify({
                 data: [
-                  { id: "t1", media_type: "TEXT_POST", text: "t1", timestamp: "2026-12-04T04:00:00+0000" },
-                  { id: "t2", media_type: "TEXT_POST", text: "t2", timestamp: "2026-12-04T03:00:00+0000" },
+                  { id: "t1", media_type: "TEXT_POST", text: "t1", timestamp: "2026-12-04T05:00:00+0000" },
+                  { id: "t2", media_type: "TEXT_POST", text: "t2", timestamp: "2026-12-04T04:00:00+0000" },
                 ],
                 paging: { cursors: { after: "tc1" }, next: "https://graph.threads.net/t?after=tc1" },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (after === "tc1") {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  { id: "t3", media_type: "TEXT_POST", text: "t3", timestamp: "2026-12-04T03:00:00+0000" },
+                  { id: "t4", media_type: "TEXT_POST", text: "t4", timestamp: "2026-12-04T02:00:00+0000" },
+                ],
+                paging: { cursors: { after: "tc2" }, next: "https://graph.threads.net/t?after=tc2" },
               }),
               { status: 200, headers: { "Content-Type": "application/json" } },
             );
@@ -435,8 +447,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
           return new Response(
             JSON.stringify({
               data: [
-                { id: "t3", media_type: "TEXT_POST", text: "t3", timestamp: "2026-12-04T02:00:00+0000" },
-                { id: "t4", media_type: "TEXT_POST", text: "t4", timestamp: "2026-12-04T01:00:00+0000" },
+                { id: "t5", media_type: "TEXT_POST", text: "t5", timestamp: "2026-12-04T01:00:00+0000" },
               ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -468,32 +479,38 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
       },
     });
 
-    // Step 1: maxPages=1 stops after /threads page 1 and returns non-null nextCursor
+    // Step 1: maxPages=1 budgets 1 page PER stream (/threads page 1 + /replies page 1)
     const step1 = await pagedClient.getActivity({ maxPages: 1 });
-    expect(step1.pagesFetched).toBe(1);
-    expect(step1.items.map((i) => i.id)).toEqual(["t1", "t2"]);
+    expect(step1.pagesFetched).toBe(2);
+    expect(step1.items.map((i) => i.id)).toEqual(["t1", "t2", "r1", "r2"]);
     expect(step1.hasMore).toBe(true);
     expect(step1.nextCursor).toBeTypeOf("string");
 
-    // Step 2: maxPages=2 finishes /threads page 2 (1 page) + /replies page 1 (1 page) = 2 pages total
-    const step2 = await pagedClient.getActivity({ cursor: step1.nextCursor!, maxPages: 2 });
+    // Step 2: maxPages=1 resumes both streams; /replies finishes while /threads still has page 3
+    const step2 = await pagedClient.getActivity({ cursor: step1.nextCursor!, maxPages: 1 });
     expect(step2.pagesFetched).toBe(2);
-    expect(step2.items.map((i) => i.id)).toEqual(["t3", "t4", "r1", "r2"]);
+    expect(step2.items.map((i) => i.id)).toEqual(["t3", "t4", "r3"]);
     expect(step2.hasMore).toBe(true);
     expect(step2.nextCursor).toBeTypeOf("string");
 
-    // Step 3: skips completed /threads and finishes /replies page 2
-    const step3 = await pagedClient.getActivity({ cursor: step2.nextCursor!, maxPages: 2 });
+    // Step 3: skips completed /replies and finishes /threads page 3
+    const step3 = await pagedClient.getActivity({ cursor: step2.nextCursor!, maxPages: 1 });
     expect(step3.pagesFetched).toBe(1);
-    expect(step3.items.map((i) => i.id)).toEqual(["r3"]);
+    expect(step3.items.map((i) => i.id)).toEqual(["t5"]);
     expect(step3.hasMore).toBe(false);
     expect(step3.nextCursor).toBeNull();
 
-    // Combined maxItems=3 caps combined items across both streams
-    const capped = await pagedClient.getActivity({ maxItems: 3 });
-    expect(capped.items).toHaveLength(3);
-    expect(capped.hasMore).toBe(true);
-    expect(capped.nextCursor).toBeTypeOf("string");
+    // Never drop tail rows mid-page when an already-fetched page exceeds maxItems:
+    // maxItems=1 with 2-row pages keeps both rows per stream and resumes cleanly with zero skipped rows.
+    const keepTail1 = await pagedClient.getActivity({ maxItems: 1 });
+    expect(keepTail1.items.map((i) => i.id)).toEqual(["t1", "t2", "r1", "r2"]);
+    expect(keepTail1.hasMore).toBe(true);
+    const keepTail2 = await pagedClient.getActivity({ cursor: keepTail1.nextCursor!, maxItems: 1 });
+    expect(keepTail2.items.map((i) => i.id)).toEqual(["t3", "t4", "r3"]);
+    expect(keepTail2.hasMore).toBe(true);
+    const keepTail3 = await pagedClient.getActivity({ cursor: keepTail2.nextCursor!, maxItems: 1 });
+    expect(keepTail3.items.map((i) => i.id)).toEqual(["t5"]);
+    expect(keepTail3.hasMore).toBe(false);
 
     await expect(pagedClient.getActivity({ cursor: "pk1.not-valid!" })).rejects.toMatchObject({ code: "args.invalid" });
 
@@ -513,7 +530,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
       { postsDir: wmPostsDir },
       { since: "2026-12-03T00:00:00Z", until: "2026-12-05T00:00:00Z" },
     );
-    expect(wmSince.written).toBe(7);
+    expect(wmSince.written).toBe(8);
     expect(wmSince.hasMore).toBe(false);
     expect(wmSince.state.newestId).toBe("wm-old");
     expect(wmSince.state.newestCreatedAt).toBe("2026-12-01T00:00:00.000Z");
@@ -521,5 +538,97 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     const wmCursor = await pagedClient.sync({ postsDir: wmPostsDir }, { cursor: step2.nextCursor! });
     expect(wmCursor.state.newestId).toBe("wm-old");
     expect(wmCursor.state.newestCreatedAt).toBe("2026-12-01T00:00:00.000Z");
+  });
+
+  it("does not starve /replies on default sync when account has >= 250 top-level posts, and rejects 2-token cursor cycles", async () => {
+    const dir = makeTmp();
+    const postsDir = path.join(dir, "default-sync");
+    const busyClient = createThreadsClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        const after = url.searchParams.get("after");
+        if (url.pathname.endsWith("/th-user-1/threads")) {
+          const pageIdx = Number(after ?? "0");
+          const perPage = 50;
+          const totalPages = 6; // 300 top-level posts (> 250 default cap)
+          const data = Array.from({ length: perPage }, (_, j) => {
+            const idx = pageIdx * perPage + j;
+            const sec = String(idx % 60).padStart(2, "0");
+            const min = String(Math.floor(idx / 60) % 60).padStart(2, "0");
+            return {
+              id: `top-${String(idx).padStart(3, "0")}`,
+              media_type: "TEXT_POST",
+              text: `Top ${idx}`,
+              timestamp: `2026-12-05T00:${min}:${sec}+0000`,
+            };
+          });
+          const next = pageIdx + 1 < totalPages ? String(pageIdx + 1) : undefined;
+          return new Response(
+            JSON.stringify({
+              data,
+              ...(next ? { paging: { cursors: { after: next }, next: `https://graph.threads.net/t?after=${next}` } } : {}),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname.endsWith("/th-user-1/replies")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: "reply-recent-1",
+                  media_type: "TEXT_POST",
+                  text: "Recent reply",
+                  is_reply: true,
+                  timestamp: "2026-12-07T10:00:00+0000",
+                },
+                {
+                  id: "reply-recent-2",
+                  media_type: "TEXT_POST",
+                  text: "Another reply",
+                  is_reply: true,
+                  timestamp: "2026-12-07T09:00:00+0000",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    // Default sync hits the 250-item/5-page /threads cap, yet STILL fetches /replies via its own stream budget.
+    const defaultSync = await busyClient.sync({ postsDir });
+    expect(defaultSync.discovered).toBe(252);
+    expect(defaultSync.hasMore).toBe(true);
+    expect(defaultSync.state.knownIds).toContain("reply-recent-1");
+    expect(defaultSync.state.knownIds).toContain("reply-recent-2");
+
+    // 2-token pagination cycle (A -> B -> A) must throw api.http instead of looping or advancing watermark.
+    const cycleClient = createThreadsClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        const after = url.searchParams.get("after");
+        if (url.pathname.endsWith("/th-user-1/threads")) {
+          const next = !after ? "cur-A" : after === "cur-A" ? "cur-B" : "cur-A";
+          return new Response(
+            JSON.stringify({
+              data: [{ id: `cy-${after ?? "0"}`, media_type: "TEXT_POST", text: "x", timestamp: "2026-12-07T00:00:00+0000" }],
+              paging: { cursors: { after: next }, next: `https://graph.threads.net/t?after=${next}` },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+    await expect(cycleClient.getActivity({ maxPages: 5, includeReplies: false })).rejects.toMatchObject({
+      code: "api.http",
+    });
   });
 });

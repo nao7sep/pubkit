@@ -8,6 +8,7 @@ import {
   SESSION_FORMAT,
   SessionStore,
   readSyncState,
+  runArchiveSync,
   writeSyncState,
 } from "../../src/core/index.ts";
 import { runCli } from "../../src/cli.ts";
@@ -501,5 +502,34 @@ describe("Sync, watermark, and protocol regressions", () => {
       },
     });
     await expect(entrywayClient.ensureSession()).rejects.toMatchObject({ code: "auth.failed" });
+  });
+
+  it("keeps deprecated advanceWatermarkWhenTruncated on RunArchiveSyncParams as a TS-compatible no-op", async () => {
+    const dir = await makeTempDir("pubkit-compat-wm-");
+    const res = await runArchiveSync<{ id: string; createdAt: string }>({
+      platform: "threads",
+      accountId: "u-compat",
+      storageInput: { postsDir: path.join(dir, "posts") },
+      advanceWatermarkWhenTruncated: true,
+      now: () => Date.parse("2026-12-08T12:00:00.000Z"),
+      fetchItems: async () => ({
+        items: [{ id: "p1", createdAt: "2026-12-08T01:00:00.000Z" }],
+        pagesFetched: 1,
+        hasMore: true,
+        nextCursor: "next-1",
+      }),
+      getId: (item) => item.id,
+      getCreatedAt: (item) => item.createdAt,
+      prepareItem: async ({ item }) => ({
+        postObject: item,
+        mediaDownloaded: 0,
+        mediaSkipped: 0,
+        mediaUnavailable: 0,
+        itemErrors: [],
+      }),
+    });
+    expect(res.written).toBe(1);
+    expect(res.hasMore).toBe(true);
+    expect(res.state.newestId).toBeNull();
   });
 });
