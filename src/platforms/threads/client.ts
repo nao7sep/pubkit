@@ -242,6 +242,7 @@ export class ThreadsClient {
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private cachedUserId: string | null;
+  private proactiveRefreshFailed = false;
 
   constructor(options: ThreadsClientOptions) {
     this.credentials = options.credentials;
@@ -296,7 +297,7 @@ export class ThreadsClient {
 
     this.http.addSecrets([active.accessToken]);
 
-    if (!needsProactiveRefresh(active, this.now())) {
+    if (this.proactiveRefreshFailed || !needsProactiveRefresh(active, this.now())) {
       return active.accessToken;
     }
 
@@ -341,6 +342,10 @@ export class ThreadsClient {
       );
       return refreshed.accessToken;
     } catch (err) {
+      if (signal?.aborted || (isPubKitError(err) && err.code === "cancelled")) {
+        throw err;
+      }
+      this.proactiveRefreshFailed = true;
       const reason = redactString(err instanceof Error ? err.message : String(err), this.http.getSecrets());
       const message = `Proactive Threads token refresh failed (${reason}); continuing with current unexpired token.`;
       this.logger?.warn("threads.token.refresh_fallback", message, {}, err);
@@ -397,6 +402,7 @@ export class ThreadsClient {
 
   private async pollContainer(creationId: string, signal?: AbortSignal): Promise<void> {
     await pollUntilDone<void>({
+      maxAttempts: 150,
       timeoutMessage: `Timed out waiting for Threads container ${creationId}.`,
       timeoutDetails: { creationId },
       sleep: this.sleep,

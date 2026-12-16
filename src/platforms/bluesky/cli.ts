@@ -23,7 +23,7 @@ import type { PlatformCliContext } from "../../cli.ts";
 import { loadBlueskyCredentials } from "../../core/credentials.ts";
 import { CLI_EXIT_CODES, PubKitError } from "../../core/errors.ts";
 import { HttpTransport } from "../../core/http.ts";
-import { BlueskyClient } from "./client.ts";
+import { BlueskyClient, PUBLIC_API_URL } from "./client.ts";
 import { resolveHandleToDid } from "./pds.ts";
 import type { BlueskyImageInput, BlueskyPostInput } from "./types.ts";
 import { validateBlueskyPost } from "./validate.ts";
@@ -176,7 +176,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       defaultTimeoutMs: intOpt(v["timeout-ms"], "timeout-ms", { min: 1 }),
       logger: ctx.logger,
     });
-    const did = await resolveHandleToDid(pos[0], http, "https://public.api.bsky.app", ctx.signal);
+    const did = await resolveHandleToDid(pos[0], http, PUBLIC_API_URL, ctx.signal);
     ctx.writeStdout({ handle: pos[0], did });
     return CLI_EXIT_CODES.SUCCESS;
   }

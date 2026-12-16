@@ -44,7 +44,9 @@ export async function paginateCursor<TRaw, TItem>(
 ): Promise<PaginateCursorResult<TItem>> {
   const items: TItem[] = [];
   const seen = new Set<string>();
+  const seenCursors = new Set<string>();
   let cursor = params.initialCursor?.trim() || undefined;
+  if (cursor) seenCursors.add(cursor);
   let pagesFetched = 0;
   let hasMore = false;
   let lastRateLimit: RateLimitInfo | undefined;
@@ -70,11 +72,12 @@ export async function paginateCursor<TRaw, TItem>(
       hasMore = false;
       break;
     }
-    if (nextCursor === cursor) {
+    if (seenCursors.has(nextCursor)) {
       throw new PubKitError("api.http", `${params.label} pagination cursor repeated.`, {
         details: { cursor: nextCursor },
       });
     }
+    seenCursors.add(nextCursor);
     cursor = nextCursor;
     hasMore = true;
   }
@@ -104,7 +107,9 @@ export async function pollUntilDone<T>(params: PollUntilDoneParams<T>): Promise<
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const res = await params.check();
     if (res.done) return res.value;
-    await params.sleep(res.delayMs ?? defaultDelayMs, params.signal);
+    if (attempt + 1 < maxAttempts) {
+      await params.sleep(res.delayMs ?? defaultDelayMs, params.signal);
+    }
   }
 
   throw new PubKitError(

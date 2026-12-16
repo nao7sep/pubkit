@@ -67,8 +67,7 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
     "userId": "1234567890"
   },
   "app": {
-    "appId": "1234567890",
-    "appSecret": "obf:..."
+    "appId": "1234567890"
   },
   "auth": {
     "accessToken": "obf:...",
@@ -80,7 +79,7 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
 
 - `auth.accessToken` (required): Threads API OAuth 2.0 user access token.
 - `auth.issuedAt` / `auth.expiresAt` (optional): UTC ISO-8601 timestamps used to schedule proactive 60-day token refreshes (Meta requires token age ≥ 24 hours and non-expired status).
-- `app` (optional): Threads App ID and App Secret.
+- `app` (optional): Threads App ID (used for session binding fallback when `account.userId` and `account.username` are omitted).
 
 ## Instagram (`pubkit/instagram-credentials@1`)
 

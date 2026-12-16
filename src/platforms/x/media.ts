@@ -195,6 +195,7 @@ async function uploadChunkedMedia(
   if (proc && (proc["state"] === "pending" || proc["state"] === "in_progress")) {
     const firstWaitSec = typeof proc["check_after_secs"] === "number" ? proc["check_after_secs"] : 3;
     proc = await pollUntilDone({
+      maxAttempts: 90,
       initialDelayMs: Math.max(1, firstWaitSec) * 1000,
       defaultDelayMs: 3_000,
       timeoutMessage: `X media processing timed out for media ${mediaId}.`,

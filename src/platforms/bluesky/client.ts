@@ -62,7 +62,7 @@ import {
 } from "./validate.ts";
 
 const ENTRYWAY_URL = "https://bsky.social";
-const PUBLIC_API_URL = "https://public.api.bsky.app";
+export const PUBLIC_API_URL = "https://public.api.bsky.app";
 const VIDEO_SERVICE_URL = "https://video.bsky.app";
 const PLC_DIRECTORY_URL = "https://plc.directory";
 
@@ -508,6 +508,7 @@ export class BlueskyClient {
         prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : undefined;
 
       return await pollUntilDone<{ blob: BlueskyBlobRef; aspectRatio?: { width: number; height: number } }>({
+        maxAttempts: 150,
         timeoutMessage: `Timed out waiting for Bluesky video job ${jobId}.`,
         sleep: this.sleep,
         signal,

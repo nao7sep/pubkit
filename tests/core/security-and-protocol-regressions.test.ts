@@ -11,6 +11,7 @@ import {
   encodeObfSecret,
   redactString,
 } from "../../src/core/index.ts";
+import { paginateCursor, pollUntilDone } from "../../src/core/loops.ts";
 import { readSyncState, writeSyncState } from "../../src/core/storage.ts";
 import { stripVolatileUrlQuery } from "../../src/core/text.ts";
 import { BlueskyClient, detectBlueskyFacets } from "../../src/platforms/bluesky/index.ts";
@@ -271,8 +272,9 @@ describe("Security, data-loss, and protocol regressions", () => {
     // Threads preserves URL path case (youtu.be/Ab !== youtu.be/aB).
     expect(extractUniqueLinks("https://youtu.be/Ab https://youtu.be/aB")).toHaveLength(2);
 
-    // Threads calls unversioned /refresh_access_token, surfaces a visible warning on 500, and continues with still-valid token.
+    // Threads calls unversioned /refresh_access_token, warns ONCE on 500, and memoizes failure across calls.
     let seenRefreshUrl = "";
+    let refreshCalls = 0;
     const refreshWarnings: string[] = [];
     const th = new ThreadsClient({
       credentials: {
@@ -289,6 +291,7 @@ describe("Security, data-loss, and protocol regressions", () => {
       fetch: async (input) => {
         const u = String(input);
         if (u.includes("refresh_access_token")) {
+          refreshCalls += 1;
           seenRefreshUrl = u;
           return new Response(JSON.stringify({ error: { message: "Temporary 500" } }), { status: 500 });
         }
@@ -302,11 +305,71 @@ describe("Security, data-loss, and protocol regressions", () => {
     expect(me.id).toBe("u1");
     expect(seenRefreshUrl).toMatch(/^https:\/\/graph\.threads\.net\/refresh_access_token\?/);
     expect(seenRefreshUrl).not.toContain("/v1.0/refresh_access_token");
+    expect(refreshCalls).toBe(1);
     expect(refreshWarnings).toHaveLength(1);
     expect(refreshWarnings[0]).toContain("Proactive Threads token refresh failed");
+
+    // Subsequent call must not re-hit /refresh_access_token or emit duplicate warnings.
+    await th.getMe();
+    expect(refreshCalls).toBe(1);
+    expect(refreshWarnings).toHaveLength(1);
+
+    // Aborting during proactive refresh must rethrow cancelled immediately without warning.
+    const cancelWarnings: string[] = [];
+    const ac = new AbortController();
+    const cancelClient = new ThreadsClient({
+      credentials: {
+        format: "pubkit/threads-credentials@1",
+        account: { userId: "u1" },
+        auth: {
+          accessToken: "still-valid-token",
+          issuedAt: "2026-11-01T00:00:00.000Z",
+          expiresAt: "2026-12-10T00:00:00.000Z",
+        },
+      },
+      onWarn: (msg) => cancelWarnings.push(msg),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async () => {
+        ac.abort(new Error("user cancelled"));
+        throw Object.assign(new Error("Aborted"), { name: "AbortError" });
+      },
+    });
+    await expect(cancelClient.getMe(ac.signal)).rejects.toMatchObject({ code: "cancelled" });
+    expect(cancelWarnings).toEqual([]);
 
     // Case-insensitive stripVolatileUrlQuery, verbatim canonicalJson, and __proto__ safety.
     expect(stripVolatileUrlQuery("https://cdn.test/a.jpg?x-amz-signature=abc&Keep=1")).toBe("https://cdn.test/a.jpg?Keep=1");
     expect(canonicalJson({ text: "神", obf: encodeObfSecret("abc") })).toContain('"text": "神"');
+  });
+
+  it("paginateCursor rejects 2-page cursor cycles (including initialCursor) and pollUntilDone skips sleeping after final attempt", async () => {
+    await expect(
+      paginateCursor({
+        maxPages: Number.POSITIVE_INFINITY,
+        maxItems: Number.POSITIVE_INFINITY,
+        initialCursor: "cur-A",
+        label: "Test",
+        fetchPage: async ({ cursor }) => ({
+          rows: [{ id: `row-${cursor}` }],
+          nextCursor: cursor === "cur-A" ? "cur-B" : "cur-A",
+        }),
+        mapRow: (r) => r,
+        getKey: (r) => r.id,
+      }),
+    ).rejects.toMatchObject({ code: "api.http" });
+
+    let sleepCalls = 0;
+    await expect(
+      pollUntilDone({
+        maxAttempts: 3,
+        defaultDelayMs: 10,
+        timeoutMessage: "timed out",
+        sleep: async () => {
+          sleepCalls += 1;
+        },
+        check: async () => ({ done: false }),
+      }),
+    ).rejects.toMatchObject({ code: "api.timeout" });
+    expect(sleepCalls).toBe(2);
   });
 });

@@ -90,7 +90,7 @@ jobs:
           ditto -x -k dist-release/pubkit-*-mac.zip "$stage"
           bundle_dir="$(find "$stage" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
           "$bundle_dir/pubkit" --help >/dev/null
-          "$bundle_dir/pubkit" x validate --text "hello" >/dev/null
+          "$bundle_dir/pubkit" x post --dry-run --text "hello" >/dev/null
           "$bundle_dir/ffmpeg" -version >/dev/null
           test -s "$bundle_dir/NODE-LICENSE.txt"
 
@@ -169,7 +169,7 @@ jobs:
           $bundleDir = (Get-ChildItem -Directory $stage | Select-Object -First 1).FullName
           & "$bundleDir/pubkit.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bundleDir/pubkit.exe" x validate --text "hello" | Out-Null
+          & "$bundleDir/pubkit.exe" x post --dry-run --text "hello" | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bundleDir/ffmpeg.exe" -version | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

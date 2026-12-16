@@ -215,6 +215,7 @@ export class InstagramClient {
 
   private async pollContainer(containerId: string, signal?: AbortSignal): Promise<void> {
     await pollUntilDone<void>({
+      maxAttempts: 150,
       timeoutMessage: `Timed out waiting for Instagram container ${containerId}.`,
       timeoutDetails: { containerId },
       sleep: this.sleep,

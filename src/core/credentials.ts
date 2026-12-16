@@ -251,7 +251,6 @@ export interface ThreadsCredentials {
   };
   app?: {
     appId?: string;
-    appSecret?: string;
   };
   auth: {
     accessToken: string;
@@ -289,7 +288,6 @@ export async function loadThreadsCredentials(
     app: appRaw
       ? {
           appId: optionalPlainString(appRaw, "appId"),
-          appSecret: optionalSecret(appRaw, "appSecret", filePath, "app.appSecret"),
         }
       : undefined,
     auth: {
@@ -380,7 +378,6 @@ export function collectCredentialSecrets(creds: AnyPlatformCredentials): string[
       push(creds.auth?.appPassword);
       break;
     case "pubkit/threads-credentials@1":
-      push(creds.app?.appSecret);
       push(creds.auth.accessToken);
       break;
     case "pubkit/instagram-credentials@1":
