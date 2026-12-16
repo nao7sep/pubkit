@@ -11,7 +11,6 @@ import {
 import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
-  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -20,6 +19,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  resolvePlatformCommandHelp,
   type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
@@ -114,7 +114,7 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   validate: new Set(POST_FLAGS),
   post: new Set([...COMMON_FLAGS, ...POST_FLAGS, "dry-run"]),
   delete: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
   "account-insights": new Set([...COMMON_FLAGS, "since", "until"]),
   "discover-profile": new Set(COMMON_FLAGS),
@@ -146,21 +146,16 @@ async function buildClient(
 }
 
 export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> {
-  const [command, ...rest] = ctx.args;
-  if (!command || command === "-h" || command === "--help") {
-    ctx.writeStderr(IG_HELP.trimEnd());
-    return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-  }
-
-  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
-  if (!allowed) {
-    throw new PubKitError("args.invalid", `Unknown instagram command "${command}". Run "pubkit instagram --help".`);
-  }
-
-  if (rest.includes("-h") || rest.includes("--help")) {
-    ctx.writeStderr(formatCommandHelp("instagram", command, IG_COMMAND_HELP[command]!, allowed, IG_FLAG_HELP));
-    return CLI_EXIT_CODES.SUCCESS;
-  }
+  const resolved = resolvePlatformCommandHelp(
+    "instagram",
+    ctx,
+    IG_HELP,
+    ALLOWED_FLAGS,
+    IG_COMMAND_HELP,
+    IG_FLAG_HELP,
+  );
+  if ("exitCode" in resolved) return resolved.exitCode;
+  const { command, rest, allowed } = resolved;
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
@@ -183,6 +178,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     "dry-run": { type: "boolean" },
     "raw-media": { type: "boolean" },
     "no-file-check": { type: "boolean" },
+    cursor: { type: "string" },
     "max-items": { type: "string" },
     "max-pages": { type: "string" },
     since: { type: "string" },
@@ -228,6 +224,9 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
         "alt-text",
         "trial-strategy",
         "first-comment",
+        "first-comment-delay-ms",
+        "share-to-feed",
+        "no-share-to-feed",
       ].filter((k) => (v as Record<string, unknown>)[k] !== undefined);
       if (conflicting.length > 0) {
         throw new PubKitError(
@@ -310,6 +309,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
         refreshExisting: v["refresh-existing"],
         downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),
         hydrateMetrics: v["hydrate-metrics"],
+        cursor: v.cursor,
         maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
         maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
         signal: ctx.signal,

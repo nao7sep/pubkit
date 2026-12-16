@@ -13,7 +13,6 @@ import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
   exitCodeForThreadReceipt,
-  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -22,6 +21,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  resolvePlatformCommandHelp,
   type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
@@ -98,7 +98,7 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   post: new Set([...COMMON_FLAGS, ...POST_FLAGS, "dry-run"]),
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "dry-run"]),
   delete: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "no-replies", "since", "until", "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "no-replies", "since", "until", "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
   "account-insights": new Set([...COMMON_FLAGS, "since", "until"]),
   search: new Set([...COMMON_FLAGS, "search-type", "search-mode", "media-type", "since", "until", "max-items", "max-pages"]),
@@ -134,21 +134,16 @@ async function buildClient(values: Record<string, unknown>, ctx: PlatformCliCont
 }
 
 export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
-  const [command, ...rest] = ctx.args;
-  if (!command || command === "-h" || command === "--help") {
-    ctx.writeStderr(THREADS_HELP.trimEnd());
-    return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-  }
-
-  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
-  if (!allowed) {
-    throw new PubKitError("args.invalid", `Unknown threads command "${command}". Run "pubkit threads --help".`);
-  }
-
-  if (rest.includes("-h") || rest.includes("--help")) {
-    ctx.writeStderr(formatCommandHelp("threads", command, THREADS_COMMAND_HELP[command]!, allowed, THREADS_FLAG_HELP));
-    return CLI_EXIT_CODES.SUCCESS;
-  }
+  const resolved = resolvePlatformCommandHelp(
+    "threads",
+    ctx,
+    THREADS_HELP,
+    ALLOWED_FLAGS,
+    THREADS_COMMAND_HELP,
+    THREADS_FLAG_HELP,
+  );
+  if ("exitCode" in resolved) return resolved.exitCode;
+  const { command, rest, allowed } = resolved;
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
@@ -170,6 +165,7 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
     "no-replies": { type: "boolean" },
     since: { type: "string" },
     until: { type: "string" },
+    cursor: { type: "string" },
     "max-items": { type: "string" },
     "max-pages": { type: "string" },
     "search-type": { type: "string" },
@@ -279,6 +275,7 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
         includeReplies: !v["no-replies"],
         since: v.since,
         until: v.until,
+        cursor: v.cursor,
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
         downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),

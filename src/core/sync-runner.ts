@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
-import { codePointCompare, readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
+import { readJsonObjectOrNull, writeCanonicalJsonIfChanged } from "./canonical.ts";
 import { PubKitError, isPubKitError, throwIfAborted } from "./errors.ts";
 import type { HttpTransport } from "./http.ts";
 import {
@@ -279,8 +279,6 @@ export interface RunArchiveSyncParams<TItem> {
     mediaUnavailable: number;
     itemErrors: SyncItemError[];
   }>;
-  /** Only X uses `newestId` as `since_id`; other platforms can disable watermark advance when truncated. */
-  advanceWatermarkWhenTruncated?: boolean;
 }
 
 export interface GenericArchiveSyncResult {
@@ -351,7 +349,7 @@ export async function runArchiveSync<TItem>(
   let stateChanged = existingState === null;
 
   const persistState = async (updateSyncAt: boolean): Promise<SyncState> => {
-    const next: SyncState = {
+    return writeSyncState(layout.stateFile, {
       format: SYNC_STATE_FORMAT,
       platform: params.platform,
       accountId: params.accountId,
@@ -363,16 +361,13 @@ export async function runArchiveSync<TItem>(
         updateSyncAt && (stateChanged || written > 0)
           ? new Date(params.now()).toISOString()
           : (existingState?.lastSyncAt ?? null),
-      knownIds: [...knownIds].sort(codePointCompare),
+      knownIds: [...knownIds],
       ...(Object.keys(knownTimestamps).length > 0 ? { knownTimestamps } : {}),
-    };
-    await writeSyncState(layout.stateFile, next);
-    return next;
+    });
   };
 
   // Never advance delta watermark past truncated older pages or explicit bounded windows (prevents gap skips).
-  const canAdvanceWatermark =
-    !fetched.boundedWindow && ((params.advanceWatermarkWhenTruncated ?? false) || !fetched.hasMore);
+  const canAdvanceWatermark = !fetched.boundedWindow && !fetched.hasMore;
 
   let watermarkBlocked = false;
 

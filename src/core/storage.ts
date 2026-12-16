@@ -271,7 +271,7 @@ export async function readSyncState(
   };
 }
 
-export async function writeSyncState(stateFile: string, state: SyncState): Promise<void> {
+export async function writeSyncState(stateFile: string, state: SyncState): Promise<SyncState> {
   const normalized: SyncState = {
     format: SYNC_STATE_FORMAT,
     platform: state.platform,
@@ -286,6 +286,7 @@ export async function writeSyncState(stateFile: string, state: SyncState): Promi
       : {}),
   };
   await writeCanonicalJsonIfChanged(stateFile, normalized);
+  return normalized;
 }
 
 /**

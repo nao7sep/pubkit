@@ -43,7 +43,7 @@ export const SHARED_FLAG_HELP: Record<string, string> = {
   "hydrate-metrics": "--hydrate-metrics            Fetch engagement metrics/insights during sync",
   "recent-days": "--recent-days <n>            Only refresh locally synced posts from the last <n> days",
   "max-items": "--max-items <n>              Target max items per stream (already-fetched pages are kept)",
-  "max-pages": "--max-pages <n>              Max API pages to fetch (Threads sync applies per posts/replies stream)",
+  "max-pages": "--max-pages <n>              Max API pages to fetch",
   "dry-run": "--dry-run                    Validate locally and print normalized input without calling the API",
   "no-file-check": "--no-file-check              Skip local media file existence/size checks during validation",
   "delay-ms": "--delay-ms <ms>              Delay between consecutive thread posts in milliseconds",
@@ -84,6 +84,55 @@ export function formatCommandHelp(
     "  --compact                    Emit single-line JSON on stdout",
     "  --log-file <path>            Append Universal JSON Lines diagnostics to <path>",
   ].join("\n");
+}
+
+function writeHelpText(
+  ctx: { writeRawStdout?: (text: string) => void },
+  text: string,
+): void {
+  const normalized = `${text.trimEnd()}\n`;
+  if (ctx.writeRawStdout) {
+    ctx.writeRawStdout(normalized);
+  } else {
+    process.stdout.write(normalized);
+  }
+}
+
+/**
+ * Resolves platform-level or subcommand `--help` / `-h` requests (written to stdout, exit 0),
+ * missing command errors (written to stderr, exit 2), and unknown commands (`args.invalid`).
+ */
+export function resolvePlatformCommandHelp(
+  platform: string,
+  ctx: { args: readonly string[]; writeRawStdout?: (text: string) => void; writeStderr: (line: string) => void },
+  platformHelp: string,
+  allowedFlags: Record<string, ReadonlySet<string>>,
+  commandHelp: Record<string, CommandHelpSpec>,
+  flagHelp: Record<string, string>,
+  resolveHelpFlags?: (command: string, allowed: ReadonlySet<string>) => Iterable<string>,
+): { exitCode: number } | { command: string; rest: string[]; allowed: ReadonlySet<string> } {
+  const [command, ...rest] = ctx.args;
+  if (!command) {
+    ctx.writeStderr(platformHelp.trimEnd());
+    return { exitCode: CLI_EXIT_CODES.USAGE_OR_VALIDATION };
+  }
+  if (command === "-h" || command === "--help") {
+    writeHelpText(ctx, platformHelp);
+    return { exitCode: CLI_EXIT_CODES.SUCCESS };
+  }
+
+  const allowed = Object.hasOwn(allowedFlags, command) ? allowedFlags[command] : undefined;
+  if (!allowed) {
+    throw new PubKitError("args.invalid", `Unknown ${platform} command "${command}". Run "pubkit ${platform} --help".`);
+  }
+
+  if (rest.includes("-h") || rest.includes("--help")) {
+    const flags = resolveHelpFlags ? resolveHelpFlags(command, allowed) : allowed;
+    writeHelpText(ctx, formatCommandHelp(platform, command, commandHelp[command]!, flags, flagHelp));
+    return { exitCode: CLI_EXIT_CODES.SUCCESS };
+  }
+
+  return { command, rest, allowed };
 }
 
 export function parseCommandArgs<T extends NonNullable<ParseArgsConfig["options"]>>(

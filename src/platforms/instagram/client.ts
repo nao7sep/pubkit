@@ -519,7 +519,7 @@ export class InstagramClient {
     const maxItems = options.maxItems ?? 250;
     const items: InstagramPostRecord[] = [];
     const seen = new Set<string>();
-    let after: string | undefined;
+    let after: string | undefined = options.cursor?.trim() || undefined;
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: InstagramFeedResult["rateLimit"];
@@ -574,8 +574,9 @@ export class InstagramClient {
       signal: options.signal,
       fetchItems: async () => {
         const activity = await this.getActivity({
-          maxPages: options.maxPages ?? (fullSync ? 50 : 5),
-          maxItems: options.maxItems ?? (fullSync ? 2_500 : 250),
+          cursor: options.cursor,
+          maxPages: options.maxPages ?? (fullSync ? Number.POSITIVE_INFINITY : 5),
+          maxItems: options.maxItems ?? (fullSync ? Number.POSITIVE_INFINITY : 250),
           signal: options.signal,
         });
         return {
@@ -583,6 +584,7 @@ export class InstagramClient {
           pagesFetched: activity.pagesFetched,
           hasMore: activity.hasMore,
           nextCursor: activity.nextCursor,
+          boundedWindow: Boolean(options.cursor),
         };
       },
       getId: (item) => item.id,
@@ -775,7 +777,10 @@ export class InstagramClient {
   }
 
   async discoverProfile(username: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-    const clean = username.replace(/^@/, "").trim();
+    const clean = username.trim().replace(/^@/, "");
+    if (!/^[A-Za-z0-9._]{1,30}$/.test(clean)) {
+      throw new PubKitError("args.invalid", `Invalid Instagram username: "${username}"`);
+    }
     const { data } = await this.requestGraph<Record<string, unknown>>(
       "GET",
       `/${encodeURIComponent(this.igUserId)}`,

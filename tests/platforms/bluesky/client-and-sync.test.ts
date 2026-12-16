@@ -6,9 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveFfmpegBinary } from "../../../src/core/index.ts";
 import { runCli } from "../../../src/cli.ts";
 import {
+  CLI_EXIT_CODES,
   SESSION_FORMAT,
+  SYNC_STATE_FORMAT,
   SessionStore,
   decodeStoredSecret,
+  writeSyncState,
   type BlueskyCredentials,
 } from "../../../src/core/index.ts";
 import { createBlueskyClient } from "../../../src/platforms/bluesky/index.ts";
@@ -485,5 +488,154 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const parsed = JSON.parse(out.join(""));
     expect(parsed.valid).toBe(true);
     expect(parsed.metrics.graphemes).toBe(14);
+  });
+
+  it("supports unlimited fullSync pagination (>100 pages / >10,000 items), bounded cursor resume, and PARTIAL_FAILURE exit on refresh-metrics", async () => {
+    const dir = makeTmp();
+    const postsDir = path.join(dir, "posts");
+    const knownIds = Array.from({ length: 10_050 }, (_, idx) => `rk-${String(idx).padStart(5, "0")}`);
+    await writeSyncState(path.join(postsDir, "sync-state.json"), {
+      format: SYNC_STATE_FORMAT,
+      platform: "bluesky",
+      accountId: "did:plc:dh7barnexai7qlaan775gflu",
+      newestId: null,
+      newestCreatedAt: null,
+      lastSyncAt: null,
+      knownIds,
+    });
+
+    const totalPages = 101;
+    const perPage = 100;
+    const client = createBlueskyClient({
+      credentials: makeCreds({
+        account: {
+          did: "did:plc:dh7barnexai7qlaan775gflu",
+          handle: "mindozer.bsky.social",
+          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+        },
+      }),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/com.atproto.server.createSession")) {
+          return new Response(
+            JSON.stringify({
+              did: "did:plc:dh7barnexai7qlaan775gflu",
+              handle: "mindozer.bsky.social",
+              accessJwt: makeJwt(Math.floor(Date.parse("2026-12-08T12:00:00Z") / 1000) + 7200),
+              refreshJwt: "ref-full",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname.endsWith("/com.atproto.repo.listRecords")) {
+          const pageIdx = Number(url.searchParams.get("cursor") ?? "0");
+          const records = Array.from({ length: perPage }, (_, j) => {
+            const globalIdx = pageIdx * perPage + j;
+            const rkey = `rk-${String(globalIdx).padStart(5, "0")}`;
+            const sec = String(globalIdx % 60).padStart(2, "0");
+            const min = String(Math.floor(globalIdx / 60) % 60).padStart(2, "0");
+            const hr = String(Math.floor(globalIdx / 3600) % 24).padStart(2, "0");
+            const day = String(1 + Math.floor(globalIdx / 86400)).padStart(2, "0");
+            return {
+              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/${rkey}`,
+              cid: `bafy-${globalIdx}`,
+              value: {
+                $type: "app.bsky.feed.post",
+                text: `Post ${globalIdx}`,
+                createdAt: `2026-11-${day}T${hr}:${min}:${sec}.000Z`,
+              },
+            };
+          });
+          const nextCursor = pageIdx + 1 < totalPages ? String(pageIdx + 1) : undefined;
+          return new Response(JSON.stringify({ records, ...(nextCursor ? { cursor: nextCursor } : {}) }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    // fullSync without maxPages/maxItems walks all 101 pages / 10,100 items cleanly
+    const full = await client.sync({ postsDir }, { fullSync: true });
+    expect(full.pagesFetched).toBe(101);
+    expect(full.discovered).toBe(10_100);
+    expect(full.skippedKnown).toBe(10_050);
+    expect(full.written).toBe(50);
+    expect(full.hasMore).toBe(false);
+    expect(full.nextCursor).toBeNull();
+    expect(full.state.newestCreatedAt).toBeTruthy();
+
+    // Bounded sync + cursor resume keeps watermark un-advanced (boundedWindow)
+    const boundedDir = path.join(dir, "bounded");
+    const b1 = await client.sync({ postsDir: boundedDir }, { maxPages: 1 });
+    expect(b1.pagesFetched).toBe(1);
+    expect(b1.hasMore).toBe(true);
+    expect(b1.nextCursor).toBe("1");
+    expect(b1.state.newestCreatedAt).toBeNull();
+
+    const b2 = await client.sync({ postsDir: boundedDir }, { cursor: b1.nextCursor!, maxPages: 1 });
+    expect(b2.pagesFetched).toBe(1);
+    expect(b2.discovered).toBe(100);
+    expect(b2.hasMore).toBe(true);
+    expect(b2.nextCursor).toBe("2");
+    expect(b2.state.newestCreatedAt).toBeNull();
+
+    // CLI refresh-metrics returns PARTIAL_FAILURE (5) when any requested URI is missing
+    const credsPath = path.join(dir, "bsky-creds.json");
+    writeFileSync(
+      credsPath,
+      JSON.stringify(
+        makeCreds({
+          account: {
+            did: "did:plc:dh7barnexai7qlaan775gflu",
+            handle: "mindozer.bsky.social",
+            pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          },
+        }),
+      ),
+    );
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input) => {
+      const url = String(input);
+      if (url.includes("/com.atproto.server.createSession")) {
+        return new Response(
+          JSON.stringify({
+            did: "did:plc:dh7barnexai7qlaan775gflu",
+            handle: "mindozer.bsky.social",
+            accessJwt: makeJwt(Math.floor(Date.now() / 1000) + 7200),
+            refreshJwt: "ref-cli",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ posts: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+    try {
+      const cliOut: string[] = [];
+      const cliCode = await runCli(
+        [
+          "bluesky",
+          "refresh-metrics",
+          "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
+          "--credentials",
+          credsPath,
+          "--posts-dir",
+          path.join(dir, "cli-posts"),
+        ],
+        undefined,
+        { stdout: (s) => cliOut.push(s), stderr: () => {} },
+      );
+      expect(cliCode).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
+      expect(JSON.parse(cliOut.join("")).notFoundUris).toEqual([
+        "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

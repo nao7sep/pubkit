@@ -6,12 +6,12 @@
  *   inside 3840x3840 (`withoutEnlargement`), encodes as WebP (quality 82, effort 4,
  *   alphaQuality 100, smartSubsample), and if the encoded output exceeds the platform's hard byte
  *   cap, steps down the bounding box in 1/8 increments of 3840 (3360 -> 2880 -> 2400 -> 1920 ->
- *   1440 -> 960) while keeping WebP quality fixed at 82. Animated GIFs and animated WebP pass
- *   through untouched.
+ *   1440 -> 960) while keeping WebP quality fixed at 82. Animated GIFs, animated WebP, and
+ *   APNG pass through untouched.
  * - Videos (lossless stream copy via bundled pure-GPLv3 `ffmpeg`): inspects duration/dimensions and
  *   remuxes into a private (`0700`) temporary clean `faststart` MP4 (or MOV fallback when
  *   permitted) with `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1
- *   -map 0:v -map 0:a? -c copy` to strip global and stream-level GPS, timestamps, and non-AV
+ *   -map 0:V -map 0:a? -c copy` to strip global and stream-level GPS, timestamps, and non-AV
  *   telemetry tracks without re-encoding.
  * - Single opt-out (`rawMedia: true`): sends untouched source bytes without resize, stripping, or
  *   invoking ffmpeg.
@@ -145,6 +145,33 @@ function inferVideoMime(filePath: string): string {
   return "video/mp4";
 }
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isAnimatedPng(buf: Buffer): boolean {
+  if (buf.byteLength < PNG_MAGIC.byteLength || !buf.subarray(0, 8).equals(PNG_MAGIC)) {
+    return false;
+  }
+  let offset = 8;
+  while (offset + 12 <= buf.byteLength) {
+    const chunkLen = buf.readUInt32BE(offset);
+    const chunkType = buf.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const nextOffset = dataStart + chunkLen + 4;
+    if (nextOffset > buf.byteLength || nextOffset <= offset) {
+      return false;
+    }
+    if (chunkType === "acTL") {
+      return chunkLen >= 8 && buf.readUInt32BE(dataStart) > 1;
+    }
+    // Per APNG spec, acTL must precede the first IDAT chunk.
+    if (chunkType === "IDAT" || chunkType === "IEND") {
+      return false;
+    }
+    offset = nextOffset;
+  }
+  return false;
+}
+
 function replaceFilenameExt(filename: string, nextExt: string): string {
   const ext = path.extname(filename);
   const stem = ext ? filename.slice(0, -ext.length) : filename;
@@ -215,7 +242,9 @@ export async function prepareOutboundImage(
   // height in `meta.pageHeight`; always use `pageHeight ?? height` for true display dimensions.
   const frameHeight = meta?.pageHeight ?? meta?.height;
   const upright = uprightDimensions(meta?.width, frameHeight, meta?.orientation);
-  const isAnimated = (meta?.pages ?? 1) > 1 && (meta?.format === "gif" || meta?.format === "webp");
+  const isAnimated =
+    (meta?.format === "gif" || meta?.format === "webp" || meta?.format === "png") &&
+    ((meta?.pages ?? 1) > 1 || (meta?.format === "png" && isAnimatedPng(raw)));
 
   if (rawMode || isAnimated) {
     if (raw.byteLength > options.maxBytes) {
@@ -236,17 +265,35 @@ export async function prepareOutboundImage(
     };
   }
 
+  let decoded: { data: Buffer; info: OutputInfo };
+  try {
+    decoded = await sharp(raw)
+      .rotate()
+      .toColorspace("srgb")
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+  } catch (cause) {
+    throw new PubKitError("media.processingFailed", `Failed to sanitize and encode image "${baseFilename}".`, {
+      cause,
+    });
+  }
+
   const baseEdge = options.maxEdge ?? OUTBOUND_IMAGE_MAX_EDGE;
-  const srcLongEdge = upright.width && upright.height ? Math.max(upright.width, upright.height) : undefined;
+  const srcLongEdge = Math.max(decoded.info.width, decoded.info.height);
   const stepEdges = buildImageStepEdges(srcLongEdge, baseEdge);
+  const rawInput = {
+    raw: {
+      width: decoded.info.width,
+      height: decoded.info.height,
+      channels: decoded.info.channels,
+    },
+  };
 
   let lastBytes = 0;
   for (const edge of stepEdges) {
     let encoded: { data: Buffer; info: OutputInfo };
     try {
-      encoded = await sharp(raw)
-        .rotate()
-        .toColorspace("srgb")
+      encoded = await sharp(decoded.data, rawInput)
         .resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
         .webp(OUTBOUND_WEBP_STANDARD_OPTIONS)
         .toBuffer({ resolveWithObject: true });
@@ -258,10 +305,7 @@ export async function prepareOutboundImage(
 
     lastBytes = encoded.data.byteLength;
     if (lastBytes <= options.maxBytes) {
-      const resized =
-        upright.width !== undefined && upright.height !== undefined
-          ? encoded.info.width < upright.width || encoded.info.height < upright.height
-          : false;
+      const resized = encoded.info.width < decoded.info.width || encoded.info.height < decoded.info.height;
       return {
         bytes: encoded.data,
         mimeType: "image/webp",
@@ -382,9 +426,10 @@ export function parseFfmpegProbeStderr(stderr: string): VideoProbeInfo {
 
   let width: number | undefined;
   let height: number | undefined;
-  const videoLineMatch = /Stream #\d+:\d+[^\n]*Video:[^\n]+/i.exec(stderr);
-  if (videoLineMatch) {
-    const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLineMatch[0]);
+  const videoLines = stderr.match(/Stream #\d+:\d+[^\n]*Video:[^\n]+/gi) ?? [];
+  const videoLine = videoLines.find((line) => !/\(attached pic\)/i.test(line)) ?? videoLines[0];
+  if (videoLine) {
+    const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoLine);
     if (dimMatch) {
       width = Number(dimMatch[1]);
       height = Number(dimMatch[2]);
@@ -495,7 +540,7 @@ export async function prepareOutboundVideo(
     "-map_chapters",
     "-1",
     "-map",
-    "0:v",
+    "0:V",
     "-map",
     "0:a?",
     "-c",

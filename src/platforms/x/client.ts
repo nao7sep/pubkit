@@ -651,8 +651,9 @@ export class XClient {
 
         // Selective media expansion ONLY for tweets with media_keys when media download is enabled.
         if (wantMedia) {
+          const knownIdSet = new Set(existingState?.knownIds ?? []);
           const mediaTweets = activity.items.filter(
-            (t) => (t.mediaKeys?.length ?? 0) > 0 && (refreshExisting || !existingState?.knownIds.includes(t.id)),
+            (t) => (t.mediaKeys?.length ?? 0) > 0 && (refreshExisting || !knownIdSet.has(t.id)),
           );
           const mediaTweetIds = mediaTweets.map((t) => t.id);
 

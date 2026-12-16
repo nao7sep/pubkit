@@ -153,6 +153,7 @@ export interface BlueskySyncOptions extends BudgetCap {
   refreshExisting?: boolean;
   downloadMedia?: boolean;
   hydrateMetrics?: boolean;
+  cursor?: string;
   signal?: AbortSignal;
 }
 

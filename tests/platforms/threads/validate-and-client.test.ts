@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../../src/cli.ts";
-import { SESSION_FORMAT, SessionStore, type ThreadsCredentials } from "../../../src/core/index.ts";
+import { SESSION_FORMAT, SYNC_STATE_FORMAT, SessionStore, writeSyncState, type ThreadsCredentials } from "../../../src/core/index.ts";
 import {
   countThreadsTextLength,
   createThreadsClient,
@@ -334,5 +334,192 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     const parsed = JSON.parse(out.join(""));
     expect(parsed.valid).toBe(true);
     expect(parsed.metrics.effectiveLength).toBe(10); // "Hello " (6) + 😀 (4)
+  });
+
+  it("supports unlimited fullSync pagination (>50 pages / >2,500 items), combined getActivity bounds + cursor resume, and bounded since/until watermark protection", async () => {
+    const dir = makeTmp();
+    const postsDir = path.join(dir, "full-posts");
+    const knownIds = Array.from({ length: 2_520 }, (_, idx) => `th-${String(idx).padStart(4, "0")}`);
+    await writeSyncState(path.join(postsDir, "sync-state.json"), {
+      format: SYNC_STATE_FORMAT,
+      platform: "threads",
+      accountId: "th-user-1",
+      newestId: null,
+      newestCreatedAt: null,
+      lastSyncAt: null,
+      knownIds,
+    });
+
+    const totalThreadPages = 51;
+    const perPage = 50;
+    const fullClient = createThreadsClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/th-user-1/threads")) {
+          const pageIdx = Number(url.searchParams.get("after") ?? "0");
+          const data = Array.from({ length: perPage }, (_, j) => {
+            const globalIdx = pageIdx * perPage + j;
+            const sec = String(globalIdx % 60).padStart(2, "0");
+            const min = String(Math.floor(globalIdx / 60) % 60).padStart(2, "0");
+            const hr = String(Math.floor(globalIdx / 3600) % 24).padStart(2, "0");
+            return {
+              id: `th-${String(globalIdx).padStart(4, "0")}`,
+              media_type: "TEXT_POST",
+              text: `T ${globalIdx}`,
+              timestamp: `2026-12-01T${hr}:${min}:${sec}+0000`,
+            };
+          });
+          const next = pageIdx + 1 < totalThreadPages ? String(pageIdx + 1) : undefined;
+          return new Response(
+            JSON.stringify({
+              data,
+              ...(next ? { paging: { cursors: { after: next }, next: `https://graph.threads.net/next?after=${next}` } } : {}),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname.endsWith("/th-user-1/replies")) {
+          const pageIdx = Number(url.searchParams.get("after") ?? "0");
+          const data = [
+            {
+              id: `rp-${pageIdx}`,
+              media_type: "TEXT_POST",
+              text: `R ${pageIdx}`,
+              is_reply: true,
+              timestamp: `2026-12-02T00:0${pageIdx}:00+0000`,
+            },
+          ];
+          const next = pageIdx === 0 ? "1" : undefined;
+          return new Response(
+            JSON.stringify({
+              data,
+              ...(next ? { paging: { cursors: { after: next }, next: `https://graph.threads.net/next?after=${next}` } } : {}),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    const full = await fullClient.sync({ postsDir }, { fullSync: true });
+    expect(full.pagesFetched).toBe(53);
+    expect(full.discovered).toBe(2_552);
+    expect(full.skippedKnown).toBe(2_520);
+    expect(full.written).toBe(32);
+    expect(full.hasMore).toBe(false);
+    expect(full.nextCursor).toBeNull();
+
+    // Combined maxPages / maxItems bounds & multi-stream cursor resume in getActivity
+    const pagedClient = createThreadsClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        const after = url.searchParams.get("after");
+        if (url.pathname.endsWith("/th-user-1/threads")) {
+          if (!after) {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  { id: "t1", media_type: "TEXT_POST", text: "t1", timestamp: "2026-12-04T04:00:00+0000" },
+                  { id: "t2", media_type: "TEXT_POST", text: "t2", timestamp: "2026-12-04T03:00:00+0000" },
+                ],
+                paging: { cursors: { after: "tc1" }, next: "https://graph.threads.net/t?after=tc1" },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: "t3", media_type: "TEXT_POST", text: "t3", timestamp: "2026-12-04T02:00:00+0000" },
+                { id: "t4", media_type: "TEXT_POST", text: "t4", timestamp: "2026-12-04T01:00:00+0000" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.pathname.endsWith("/th-user-1/replies")) {
+          if (!after) {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  { id: "r1", media_type: "TEXT_POST", text: "r1", timestamp: "2026-12-03T02:00:00+0000" },
+                  { id: "r2", media_type: "TEXT_POST", text: "r2", timestamp: "2026-12-03T01:00:00+0000" },
+                ],
+                paging: { cursors: { after: "rc1" }, next: "https://graph.threads.net/r?after=rc1" },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: "r3", media_type: "TEXT_POST", text: "r3", timestamp: "2026-12-03T00:00:00+0000" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    // Step 1: maxPages=1 stops after /threads page 1 and returns non-null nextCursor
+    const step1 = await pagedClient.getActivity({ maxPages: 1 });
+    expect(step1.pagesFetched).toBe(1);
+    expect(step1.items.map((i) => i.id)).toEqual(["t1", "t2"]);
+    expect(step1.hasMore).toBe(true);
+    expect(step1.nextCursor).toBeTypeOf("string");
+
+    // Step 2: maxPages=2 finishes /threads page 2 (1 page) + /replies page 1 (1 page) = 2 pages total
+    const step2 = await pagedClient.getActivity({ cursor: step1.nextCursor!, maxPages: 2 });
+    expect(step2.pagesFetched).toBe(2);
+    expect(step2.items.map((i) => i.id)).toEqual(["t3", "t4", "r1", "r2"]);
+    expect(step2.hasMore).toBe(true);
+    expect(step2.nextCursor).toBeTypeOf("string");
+
+    // Step 3: skips completed /threads and finishes /replies page 2
+    const step3 = await pagedClient.getActivity({ cursor: step2.nextCursor!, maxPages: 2 });
+    expect(step3.pagesFetched).toBe(1);
+    expect(step3.items.map((i) => i.id)).toEqual(["r3"]);
+    expect(step3.hasMore).toBe(false);
+    expect(step3.nextCursor).toBeNull();
+
+    // Combined maxItems=3 caps combined items across both streams
+    const capped = await pagedClient.getActivity({ maxItems: 3 });
+    expect(capped.items).toHaveLength(3);
+    expect(capped.hasMore).toBe(true);
+    expect(capped.nextCursor).toBeTypeOf("string");
+
+    await expect(pagedClient.getActivity({ cursor: "pk1.not-valid!" })).rejects.toMatchObject({ code: "args.invalid" });
+
+    // Bounded historical sync (since/until or cursor) MUST NOT advance watermark past unfetched gap
+    const wmPostsDir = path.join(dir, "wm-posts");
+    await writeSyncState(path.join(wmPostsDir, "sync-state.json"), {
+      format: SYNC_STATE_FORMAT,
+      platform: "threads",
+      accountId: "th-user-1",
+      newestId: "wm-old",
+      newestCreatedAt: "2026-12-01T00:00:00.000Z",
+      lastSyncAt: "2026-12-01T00:05:00.000Z",
+      knownIds: ["wm-old"],
+    });
+
+    const wmSince = await pagedClient.sync(
+      { postsDir: wmPostsDir },
+      { since: "2026-12-03T00:00:00Z", until: "2026-12-05T00:00:00Z" },
+    );
+    expect(wmSince.written).toBe(7);
+    expect(wmSince.hasMore).toBe(false);
+    expect(wmSince.state.newestId).toBe("wm-old");
+    expect(wmSince.state.newestCreatedAt).toBe("2026-12-01T00:00:00.000Z");
+
+    const wmCursor = await pagedClient.sync({ postsDir: wmPostsDir }, { cursor: step2.nextCursor! });
+    expect(wmCursor.state.newestId).toBe("wm-old");
+    expect(wmCursor.state.newestCreatedAt).toBe("2026-12-01T00:00:00.000Z");
   });
 });

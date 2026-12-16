@@ -1,10 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../../src/cli.ts";
-import { resolveFfmpegBinary, type InstagramCredentials } from "../../../src/core/index.ts";
+import {
+  CLI_EXIT_CODES,
+  SYNC_STATE_FORMAT,
+  resolveFfmpegBinary,
+  writeSyncState,
+  type InstagramCredentials,
+} from "../../../src/core/index.ts";
 import { createInstagramClient, validateInstagramPost } from "../../../src/platforms/instagram/index.ts";
 
 const tempDirs: string[] = [];
@@ -360,5 +366,112 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     const parsed = JSON.parse(out.join(""));
     expect(parsed.valid).toBe(true);
     expect(parsed.metrics.hashtags).toBe(1);
+  });
+
+  it("supports unlimited fullSync pagination (>50 pages / >2,500 items), cursor resume, strict discoverProfile validation, and --file flag conflicts", async () => {
+    const dir = makeTmp();
+    const postsDir = path.join(dir, "posts");
+    const knownIds = Array.from({ length: 2_520 }, (_, idx) => `ig-${String(idx).padStart(4, "0")}`);
+    await writeSyncState(path.join(postsDir, "sync-state.json"), {
+      format: SYNC_STATE_FORMAT,
+      platform: "instagram",
+      accountId: "1784140000123",
+      newestId: null,
+      newestCreatedAt: null,
+      lastSyncAt: null,
+      knownIds,
+    });
+
+    const totalPages = 51;
+    const perPage = 50;
+    let discoverNetworkCalls = 0;
+
+    const client = createInstagramClient({
+      credentials: makeCreds(),
+      now: () => Date.parse("2026-12-08T12:00:00Z"),
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith("/1784140000123/media")) {
+          const pageIdx = Number(url.searchParams.get("after") ?? "0");
+          const data = Array.from({ length: perPage }, (_, j) => {
+            const globalIdx = pageIdx * perPage + j;
+            const sec = String(globalIdx % 60).padStart(2, "0");
+            const min = String(Math.floor(globalIdx / 60) % 60).padStart(2, "0");
+            const hr = String(Math.floor(globalIdx / 3600) % 24).padStart(2, "0");
+            return {
+              id: `ig-${String(globalIdx).padStart(4, "0")}`,
+              media_type: "IMAGE",
+              timestamp: `2026-12-01T${hr}:${min}:${sec}+0000`,
+            };
+          });
+          const nextCursor = pageIdx + 1 < totalPages ? String(pageIdx + 1) : undefined;
+          return new Response(
+            JSON.stringify({
+              data,
+              ...(nextCursor
+                ? { paging: { cursors: { after: nextCursor }, next: `https://graph.facebook.com/next?after=${nextCursor}` } }
+                : {}),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.searchParams.get("fields")?.includes("business_discovery")) {
+          discoverNetworkCalls += 1;
+          return new Response(
+            JSON.stringify({ business_discovery: { id: "99", username: "alice.test_1" } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    // fullSync without maxPages/maxItems walks all 51 pages / 2,550 items
+    const full = await client.sync({ postsDir }, { fullSync: true });
+    expect(full.pagesFetched).toBe(51);
+    expect(full.discovered).toBe(2_550);
+    expect(full.skippedKnown).toBe(2_520);
+    expect(full.written).toBe(30);
+    expect(full.hasMore).toBe(false);
+    expect(full.nextCursor).toBeNull();
+    expect(full.state.newestId).toBeTruthy();
+
+    // getActivity + sync cursor resume (with boundedWindow keeping watermark null)
+    const a1 = await client.getActivity({ maxPages: 1 });
+    expect(a1.hasMore).toBe(true);
+    expect(a1.nextCursor).toBe("1");
+
+    const boundedDir = path.join(dir, "bounded");
+    const resumed = await client.sync({ postsDir: boundedDir }, { cursor: a1.nextCursor!, maxPages: 1 });
+    expect(resumed.discovered).toBe(50);
+    expect(resumed.nextCursor).toBe("2");
+    expect(resumed.state.newestId).toBeNull();
+
+    // discoverProfile rejects Graph field-injection and invalid usernames before making network requests
+    for (const badUsername of ["", "@", "alice){secret}", "alice,bob", "alice bob", "a".repeat(31)]) {
+      await expect(client.discoverProfile(badUsername)).rejects.toMatchObject({ code: "args.invalid" });
+    }
+    expect(discoverNetworkCalls).toBe(0);
+    const okProfile = await client.discoverProfile("@alice.test_1");
+    expect(okProfile["username"]).toBe("alice.test_1");
+    expect(discoverNetworkCalls).toBe(1);
+
+    // --file rejects --share-to-feed, --no-share-to-feed, and --first-comment-delay-ms
+    const postJsonPath = path.join(dir, "post.json");
+    writeFileSync(postJsonPath, JSON.stringify({ kind: "reel", videoUrl: "https://cdn.example.com/v.mp4" }));
+    for (const conflictArgs of [
+      ["--share-to-feed"],
+      ["--no-share-to-feed"],
+      ["--first-comment-delay-ms", "500"],
+    ]) {
+      let errOut = "";
+      const exitCode = await runCli(
+        ["instagram", "validate", "--file", postJsonPath, ...conflictArgs],
+        undefined,
+        { stdout: () => {}, stderr: (s) => { errOut += s; } },
+      );
+      expect(exitCode).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+      expect(errOut).toContain("Cannot combine --file");
+    }
   });
 });

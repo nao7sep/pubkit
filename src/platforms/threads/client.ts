@@ -52,6 +52,49 @@ import type {
 import { inferThreadsMediaType, validateThreadsPost } from "./validate.ts";
 
 const DEFAULT_THREADS_BASE_URL = "https://graph.threads.net/v1.0";
+const THREADS_CURSOR_PREFIX = "pk1.";
+
+interface ThreadsCursorState {
+  t?: string | null;
+  r?: string | null;
+}
+
+function decodeThreadsCursor(cursor: string | undefined): ThreadsCursorState {
+  const trimmed = cursor?.trim();
+  if (!trimmed) return {};
+  if (!trimmed.startsWith(THREADS_CURSOR_PREFIX)) {
+    return { t: trimmed };
+  }
+  const encoded = trimmed.slice(THREADS_CURSOR_PREFIX.length);
+  if (!encoded) {
+    throw new PubKitError("args.invalid", "Malformed Threads pagination cursor.");
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Expected object");
+    }
+    const obj = parsed as Record<string, unknown>;
+    const tVal = obj["t"];
+    const rVal = obj["r"];
+    if (
+      (tVal !== undefined && tVal !== null && typeof tVal !== "string") ||
+      (rVal !== undefined && rVal !== null && typeof rVal !== "string")
+    ) {
+      throw new Error("Invalid stream cursor type");
+    }
+    return {
+      ...(tVal !== undefined ? { t: tVal } : {}),
+      ...(rVal !== undefined ? { r: rVal } : {}),
+    };
+  } catch {
+    throw new PubKitError("args.invalid", "Malformed Threads pagination cursor.");
+  }
+}
+
+function encodeThreadsCursor(state: ThreadsCursorState): string {
+  return `${THREADS_CURSOR_PREFIX}${Buffer.from(JSON.stringify(state), "utf8").toString("base64url")}`;
+}
 
 const THREAD_FIELDS = [
   "id",
@@ -542,11 +585,11 @@ export class ThreadsClient {
   private async paginateEdge(
     edgePath: string,
     extraParams: Record<string, string>,
-    options: { maxPages: number; maxItems: number; signal?: AbortSignal },
+    options: { maxPages: number; maxItems: number; cursor?: string; signal?: AbortSignal },
   ): Promise<ThreadsFeedResult> {
     const items: ThreadsPostRecord[] = [];
     const seen = new Set<string>();
-    let after: string | undefined;
+    let after: string | undefined = options.cursor;
     let pagesFetched = 0;
     let hasMore = false;
     let lastRateLimit: ThreadsFeedResult["rateLimit"];
@@ -594,18 +637,22 @@ export class ThreadsClient {
     const userId = await this.resolveUserId(options.signal);
     const maxPages = options.maxPages ?? 5;
     const maxItems = options.maxItems ?? 250;
+    const includeReplies = options.includeReplies ?? true;
+    const cursorState = decodeThreadsCursor(options.cursor);
     const rangeParams: Record<string, string> = {};
     if (options.since) rangeParams["since"] = options.since;
     if (options.until) rangeParams["until"] = options.until;
 
     const byId = new Map<string, ThreadsPostRecord>();
     let totalPages = 0;
-    let hasMore = false;
     let lastRateLimit: ThreadsFeedResult["rateLimit"];
+    let threadsHasMore = false;
+    let nextThreadsCursor: string | null = null;
+    let repliesHasMore = false;
+    let nextRepliesCursor: string | null | undefined;
 
-    const mergeFrom = (res: ThreadsFeedResult) => {
+    const mergeItems = (res: ThreadsFeedResult) => {
       totalPages += res.pagesFetched;
-      hasMore = hasMore || res.hasMore;
       lastRateLimit = res.rateLimit ?? lastRateLimit;
       for (const item of res.items) {
         if (!byId.has(item.id)) {
@@ -614,27 +661,57 @@ export class ThreadsClient {
       }
     };
 
-    mergeFrom(
-      await this.paginateEdge(`/${encodeURIComponent(userId)}/threads`, rangeParams, {
+    if (cursorState.t !== null) {
+      const threadsRes = await this.paginateEdge(`/${encodeURIComponent(userId)}/threads`, rangeParams, {
         maxPages,
         maxItems,
+        cursor: cursorState.t,
         signal: options.signal,
-      }),
-    );
+      });
+      mergeItems(threadsRes);
+      threadsHasMore = threadsRes.hasMore;
+      nextThreadsCursor = threadsRes.nextCursor;
+    }
 
-    if (options.includeReplies ?? true) {
-      mergeFrom(
-        await this.paginateEdge(`/${encodeURIComponent(userId)}/replies`, rangeParams, {
-          maxPages,
-          maxItems,
+    if (includeReplies && cursorState.r !== null) {
+      const remainingPages = Number.isFinite(maxPages) ? maxPages - totalPages : Number.POSITIVE_INFINITY;
+      const remainingItems = Number.isFinite(maxItems) ? maxItems - byId.size : Number.POSITIVE_INFINITY;
+      if (remainingPages > 0 && remainingItems > 0) {
+        const repliesRes = await this.paginateEdge(`/${encodeURIComponent(userId)}/replies`, rangeParams, {
+          maxPages: remainingPages,
+          maxItems: remainingItems,
+          cursor: cursorState.r,
           signal: options.signal,
-        }),
-      );
+        });
+        mergeItems(repliesRes);
+        repliesHasMore = repliesRes.hasMore;
+        nextRepliesCursor = repliesRes.nextCursor;
+      } else {
+        repliesHasMore = true;
+        nextRepliesCursor = cursorState.r;
+      }
+    }
+
+    const hasMore = threadsHasMore || repliesHasMore;
+    let nextCursor: string | null = null;
+    if (hasMore) {
+      if (!includeReplies) {
+        nextCursor = nextThreadsCursor;
+      } else {
+        nextCursor = encodeThreadsCursor({
+          t: threadsHasMore ? nextThreadsCursor : null,
+          ...(repliesHasMore
+            ? nextRepliesCursor !== undefined
+              ? { r: nextRepliesCursor }
+              : {}
+            : { r: null }),
+        });
+      }
     }
 
     return {
       items: [...byId.values()],
-      nextCursor: null,
+      nextCursor,
       hasMore,
       pagesFetched: totalPages,
       rateLimit: lastRateLimit,
@@ -697,8 +774,9 @@ export class ThreadsClient {
           includeReplies: options.includeReplies ?? true,
           since: options.since,
           until: options.until,
-          maxPages: options.maxPages ?? (fullSync ? 50 : 5),
-          maxItems: options.maxItems ?? (fullSync ? 2_500 : 250),
+          cursor: options.cursor,
+          maxPages: options.maxPages ?? (fullSync ? Number.POSITIVE_INFINITY : 5),
+          maxItems: options.maxItems ?? (fullSync ? Number.POSITIVE_INFINITY : 250),
           signal: options.signal,
         });
         return {
@@ -706,6 +784,7 @@ export class ThreadsClient {
           pagesFetched: activity.pagesFetched,
           hasMore: activity.hasMore,
           nextCursor: activity.nextCursor,
+          boundedWindow: Boolean(options.since || options.until || options.cursor),
         };
       },
       getId: (item) => item.id,

@@ -922,7 +922,7 @@ export class BlueskyClient {
         if (items.length >= maxItems) break;
       }
 
-      if (!data?.cursor || recs.length === 0) {
+      if (!data?.cursor || recs.length === 0 || data.cursor === cursor) {
         cursor = undefined;
         hasMore = false;
         break;
@@ -1094,13 +1094,15 @@ export class BlueskyClient {
       signal: options.signal,
       fetchItems: async ({ existingState }) => {
         const listed = await this.listRepoRecords(collection, {
-          maxPages: options.maxPages ?? (fullSync ? 100 : 10),
-          maxItems: options.maxItems ?? (fullSync ? 10_000 : 500),
+          cursor: options.cursor,
+          maxPages: options.maxPages ?? (fullSync ? Number.POSITIVE_INFINITY : 10),
+          maxItems: options.maxItems ?? (fullSync ? Number.POSITIVE_INFINITY : 500),
           signal: options.signal,
         });
 
         if (options.hydrateMetrics ?? false) {
-          const targets = listed.items.filter((t) => refreshExisting || !existingState?.knownIds.includes(t.rkey));
+          const knownIdSet = new Set(existingState?.knownIds ?? []);
+          const targets = listed.items.filter((t) => refreshExisting || !knownIdSet.has(t.rkey));
           if (targets.length > 0) {
             const views = await this.getPosts(
               targets.map((t) => t.uri),
@@ -1117,6 +1119,7 @@ export class BlueskyClient {
           pagesFetched: listed.pagesFetched,
           hasMore: listed.hasMore,
           nextCursor: listed.nextCursor,
+          boundedWindow: Boolean(options.cursor),
         };
       },
       getId: (item) => item.rkey,

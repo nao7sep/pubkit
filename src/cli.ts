@@ -26,6 +26,7 @@ export interface PlatformCliContext {
   logger: DiagnosticLogger;
   signal: AbortSignal;
   writeStdout: (payload: unknown) => void;
+  writeRawStdout?: (text: string) => void;
   writeStderr: (line: string) => void;
 }
 
@@ -130,9 +131,13 @@ export async function runCli(
     return exitCodeForError(err);
   }
 
-  if (parsed.help || !parsed.platform) {
+  if (parsed.help) {
     writeRawStdout(HELP);
-    return parsed.help ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+    return CLI_EXIT_CODES.SUCCESS;
+  }
+  if (!parsed.platform) {
+    writeRawStderr(HELP);
+    return CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
   if (!PLATFORMS.has(parsed.platform as PlatformId)) {
@@ -171,6 +176,7 @@ export async function runCli(
       logger,
       signal,
       writeStdout,
+      writeRawStdout,
       writeStderr,
     });
   } catch (err) {

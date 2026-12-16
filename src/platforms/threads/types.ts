@@ -112,6 +112,7 @@ export interface ThreadsActivityOptions {
   includeReplies?: boolean;
   since?: string;
   until?: string;
+  cursor?: string;
   maxPages?: number;
   maxItems?: number;
   signal?: AbortSignal;

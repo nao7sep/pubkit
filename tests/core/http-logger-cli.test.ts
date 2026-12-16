@@ -207,7 +207,7 @@ describe("JsonlLogger and CLI runner", () => {
     ).toThrowError();
   });
 
-  it("prints per-subcommand --help across all 41 subcommands, rejects prototype-key commands with exit 2, and never leaks extra positionals to logs", async () => {
+  it("prints --help/-h to stdout and usage errors to stderr across root, platforms, and all 41 subcommands, rejects prototype-key commands with exit 2, and never leaks extra positionals to logs", async () => {
     const allCommands: Record<string, string[]> = {
       x: ["validate", "me", "post", "thread", "delete", "get", "sync", "refresh-metrics", "search", "list-tweets", "resolve-user"],
       bluesky: ["validate", "resolve", "identity", "post", "thread", "delete", "get", "sync", "refresh-metrics", "search", "feed", "list-feed"],
@@ -215,35 +215,112 @@ describe("JsonlLogger and CLI runner", () => {
       instagram: ["validate", "post", "delete", "sync", "refresh-metrics", "account-insights", "discover-profile", "hashtag-search"],
     };
 
+    // Root --help / -h -> stdout, exit 0; missing platform -> stderr, exit 2.
+    for (const flag of ["--help", "-h"]) {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli([flag], undefined, {
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
+      });
+      expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
+      expect(stdout).toContain("Usage:");
+      expect(stderr).toBe("");
+    }
+    {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli([], undefined, {
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
+      });
+      expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+      expect(stdout).toBe("");
+      expect(stderr).toContain("Usage:");
+    }
+
     for (const [platform, commands] of Object.entries(allCommands)) {
-      for (const command of commands) {
+      // Platform-level --help / -h -> stdout, exit 0; missing command -> stderr, exit 2.
+      for (const flag of ["--help", "-h"]) {
+        let stdout = "";
         let stderr = "";
-        const code = await runCli([platform, command, "--help"], undefined, {
+        const code = await runCli([platform, flag], undefined, {
+          stdout: (s) => {
+            stdout += s;
+          },
           stderr: (s) => {
             stderr += s;
           },
         });
         expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-        expect(stderr).toContain(`pubkit ${platform} ${command}`);
-        expect(stderr).toContain("Options:");
-        expect(stderr).toContain("-h, --help");
+        expect(stdout).toContain(`pubkit ${platform} <command>`);
+        expect(stderr).toBe("");
+      }
+      {
+        let stdout = "";
+        let stderr = "";
+        const code = await runCli([platform], undefined, {
+          stdout: (s) => {
+            stdout += s;
+          },
+          stderr: (s) => {
+            stderr += s;
+          },
+        });
+        expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+        expect(stdout).toBe("");
+        expect(stderr).toContain(`pubkit ${platform} <command>`);
+      }
+
+      for (const command of commands) {
+        let stdout = "";
+        let stderr = "";
+        const code = await runCli([platform, command, "--help"], undefined, {
+          stdout: (s) => {
+            stdout += s;
+          },
+          stderr: (s) => {
+            stderr += s;
+          },
+        });
+        expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
+        expect(stdout).toContain(`pubkit ${platform} ${command}`);
+        expect(stdout).toContain("Options:");
+        expect(stdout).toContain("-h, --help");
+        if (command === "sync") {
+          expect(stdout).toContain("--cursor");
+        }
+        expect(stderr).toBe("");
       }
     }
 
-    // Prototype-key command names must exit 2 (usage error), never exit 1 via TypeError.
+    // Prototype-key command names must exit 2 (usage error) on stderr, never exit 1 via TypeError.
     for (const [platform, badCmd] of [
       ["x", "constructor"],
       ["bluesky", "toString"],
       ["threads", "valueOf"],
       ["instagram", "__proto__"],
     ] as const) {
+      let stdout = "";
       let stderr = "";
       const code = await runCli([platform, badCmd, "--help"], undefined, {
+        stdout: (s) => {
+          stdout += s;
+        },
         stderr: (s) => {
           stderr += s;
         },
       });
       expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+      expect(stdout).toBe("");
       expect(stderr).toContain("args.invalid");
     }
 

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -130,7 +130,7 @@ describe("outbound media preparation (images and video)", () => {
     expect(stepped.resized).toBe(true);
   });
 
-  it("passes animated GIFs and animated WebP through untouched with single-frame height (not stacked)", async () => {
+  it("passes animated GIFs, animated WebP, and APNG through untouched with single-frame height (not stacked)", async () => {
     const dir = await makeTempDir();
     const gifPath = path.join(dir, "anim.gif");
     // Build a real multi-frame 32x16 animated GIF via bundled ffmpeg
@@ -164,6 +164,107 @@ describe("outbound media preparation (images and video)", () => {
     expect(preparedWebp.width).toBe(32);
     expect(preparedWebp.height).toBe(16);
     expect(preparedWebp.bytes.equals(originalWebp)).toBe(true);
+
+    // Multi-frame APNG must pass through untouched instead of silently collapsing to frame 0 WebP
+    const apngPath = path.join(dir, "anim.png");
+    execFileSync(resolveFfmpegBinary(), [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=duration=0.4:size=32x16:rate=5",
+      "-plays",
+      "0",
+      "-f",
+      "apng",
+      apngPath,
+    ]);
+    const originalApng = await readFile(apngPath);
+    const preparedApng = await prepareOutboundImage(apngPath, { maxBytes: 2_000_000 });
+    expect(preparedApng.sanitized).toBe(false);
+    expect(preparedApng.mimeType).toBe("image/png");
+    expect(preparedApng.filename).toBe("anim.png");
+    expect(preparedApng.width).toBe(32);
+    expect(preparedApng.height).toBe(16);
+    expect(preparedApng.bytes.equals(originalApng)).toBe(true);
+
+    // Single-frame PNG continues to sanitize and encode to WebP normally
+    const staticPngPath = path.join(dir, "static.png");
+    await sharp({ create: { width: 32, height: 16, channels: 3, background: { r: 10, g: 20, b: 30 } } })
+      .png()
+      .toFile(staticPngPath);
+    const preparedStatic = await prepareOutboundImage(staticPngPath, { maxBytes: 2_000_000 });
+    expect(preparedStatic.sanitized).toBe(true);
+    expect(preparedStatic.mimeType).toBe("image/webp");
+  });
+
+  it("excludes attached_pic cover art thumbnails when remuxing video (-map 0:V)", async () => {
+    const dir = await makeTempDir();
+    const ffmpegBin = resolveFfmpegBinary();
+    const rawVid = path.join(dir, "raw.mp4");
+    const cover = path.join(dir, "cover.jpg");
+    const withCover = path.join(dir, "with-cover.mp4");
+
+    execFileSync(ffmpegBin, [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=red:s=96x64:d=0.4",
+      "-c:v",
+      "libx264",
+      "-pix_fmt",
+      "yuv420p",
+      rawVid,
+    ]);
+    execFileSync(ffmpegBin, [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=blue:s=32x32:d=0.1",
+      "-frames:v",
+      "1",
+      cover,
+    ]);
+    execFileSync(ffmpegBin, [
+      "-y",
+      "-hide_banner",
+      "-v",
+      "error",
+      "-i",
+      rawVid,
+      "-i",
+      cover,
+      "-map",
+      "0:v",
+      "-map",
+      "1:v",
+      "-c",
+      "copy",
+      "-disposition:v:1",
+      "attached_pic",
+      withCover,
+    ]);
+
+    const prepared = await prepareOutboundVideo(withCover, { maxBytes: 10_000_000 });
+    try {
+      const probe = spawnSync(ffmpegBin, ["-hide_banner", "-i", prepared.path], { encoding: "utf8" });
+      expect(probe.stderr).not.toContain("attached pic");
+      expect(prepared.width).toBe(96);
+      expect(prepared.height).toBe(64);
+    } finally {
+      await prepared.cleanup();
+    }
   });
 
   it("inspects video and strips global + stream-level GPS/handler/creation_time metadata into a 0700 temp dir", async () => {

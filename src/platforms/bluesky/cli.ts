@@ -13,7 +13,6 @@ import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
   exitCodeForThreadReceipt,
-  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -22,6 +21,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  resolvePlatformCommandHelp,
   type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
@@ -99,7 +99,7 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "raw-media", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
   "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
   search: new Set([...COMMON_FLAGS, "sort", "since", "until", "author", "lang", "domain", "tag", "cursor", "max-items", "max-pages"]),
   feed: new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages"]),
@@ -143,21 +143,16 @@ function parseImages(images?: string[], alts?: string[]): BlueskyImageInput[] | 
 }
 
 export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
-  const [command, ...rest] = ctx.args;
-  if (!command || command === "-h" || command === "--help") {
-    ctx.writeStderr(BSKY_HELP.trimEnd());
-    return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-  }
-
-  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
-  if (!allowed) {
-    throw new PubKitError("args.invalid", `Unknown bluesky command "${command}". Run "pubkit bluesky --help".`);
-  }
-
-  if (rest.includes("-h") || rest.includes("--help")) {
-    ctx.writeStderr(formatCommandHelp("bluesky", command, BSKY_COMMAND_HELP[command]!, allowed, BSKY_FLAG_HELP));
-    return CLI_EXIT_CODES.SUCCESS;
-  }
+  const resolved = resolvePlatformCommandHelp(
+    "bluesky",
+    ctx,
+    BSKY_HELP,
+    ALLOWED_FLAGS,
+    BSKY_COMMAND_HELP,
+    BSKY_FLAG_HELP,
+  );
+  if ("exitCode" in resolved) return resolved.exitCode;
+  const { command, rest, allowed } = resolved;
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
@@ -311,6 +306,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
         refreshExisting: v["refresh-existing"],
         downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),
         hydrateMetrics: v["hydrate-metrics"],
+        cursor: v.cursor,
         maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
         maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
         signal: ctx.signal,
@@ -320,14 +316,13 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     }
     case "refresh-metrics": {
       const storage = parseStorage(v as Record<string, unknown>);
-      ctx.writeStdout(
-        await client.refreshMetrics(storage, {
-          uris: pos.length > 0 ? pos : undefined,
-          recentDays: intOpt(v["recent-days"], "recent-days"),
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
+      const result = await client.refreshMetrics(storage, {
+        uris: pos.length > 0 ? pos : undefined,
+        recentDays: intOpt(v["recent-days"], "recent-days"),
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(result);
+      return result.notFoundUris.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "search": {
       ctx.writeStdout(

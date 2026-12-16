@@ -114,6 +114,7 @@ export interface InstagramFeedResult {
 }
 
 export interface InstagramActivityOptions {
+  cursor?: string;
   maxPages?: number;
   maxItems?: number;
   signal?: AbortSignal;

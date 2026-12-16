@@ -12,7 +12,6 @@ import {
   SHARED_STORAGE_OPTIONS,
   enumOpt,
   exitCodeForThreadReceipt,
-  formatCommandHelp,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
@@ -21,6 +20,7 @@ import {
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  resolvePlatformCommandHelp,
   type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
@@ -139,25 +139,20 @@ function parseMediaFlags(images: string[] | undefined, alts: string[] | undefine
 }
 
 export async function runXCli(ctx: PlatformCliContext): Promise<number> {
-  const [command, ...rest] = ctx.args;
-  if (!command || command === "-h" || command === "--help") {
-    ctx.writeStderr(X_HELP.trimEnd());
-    return command ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-  }
-
-  const allowed = Object.hasOwn(ALLOWED_FLAGS, command) ? ALLOWED_FLAGS[command] : undefined;
-  if (!allowed) {
-    throw new PubKitError("args.invalid", `Unknown x command "${command}". Run "pubkit x --help".`);
-  }
-
-  if (rest.includes("-h") || rest.includes("--help")) {
-    const helpFlags = [
-      ...allowed,
-      ...(allowed.has("include-private-metrics") ? ["no-include-private-metrics"] : []),
-    ];
-    ctx.writeStderr(formatCommandHelp("x", command, X_COMMAND_HELP[command]!, helpFlags, X_FLAG_HELP));
-    return CLI_EXIT_CODES.SUCCESS;
-  }
+  const resolved = resolvePlatformCommandHelp(
+    "x",
+    ctx,
+    X_HELP,
+    ALLOWED_FLAGS,
+    X_COMMAND_HELP,
+    X_FLAG_HELP,
+    (_command, flags) => [
+      ...flags,
+      ...(flags.has("include-private-metrics") ? ["no-include-private-metrics"] : []),
+    ],
+  );
+  if ("exitCode" in resolved) return resolved.exitCode;
+  const { command, rest, allowed } = resolved;
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
@@ -340,15 +335,16 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     }
     case "refresh-metrics": {
       const storage = parseStorage(v as Record<string, unknown>);
-      ctx.writeStdout(
-        await client.refreshMetrics(storage, {
-          ids: pos.length > 0 ? pos : undefined,
-          recentDays: intOpt(v["recent-days"], "recent-days"),
-          includePrivateMetrics,
-          signal: ctx.signal,
-        }),
-      );
-      return CLI_EXIT_CODES.SUCCESS;
+      const result = await client.refreshMetrics(storage, {
+        ids: pos.length > 0 ? pos : undefined,
+        recentDays: intOpt(v["recent-days"], "recent-days"),
+        includePrivateMetrics,
+        signal: ctx.signal,
+      });
+      ctx.writeStdout(result);
+      return result.notFoundIds.length > 0 || result.errors.length > 0
+        ? CLI_EXIT_CODES.PARTIAL_FAILURE
+        : CLI_EXIT_CODES.SUCCESS;
     }
     case "search": {
       const query = pos.join(" ").trim();

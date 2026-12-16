@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -286,5 +286,37 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
     const parsed = JSON.parse(stdout) as { valid: boolean; metrics: { weightedLength: number } };
     expect(parsed.valid).toBe(true);
     expect(parsed.metrics.weightedLength).toBe(10);
+  });
+
+  it("returns CLI_EXIT_CODES.PARTIAL_FAILURE when `x refresh-metrics` encounters missing tweets or partial API errors", async () => {
+    const dir = await makeTempDir();
+    const credsPath = path.join(dir, "x-creds.json");
+    const postsDir = path.join(dir, "posts");
+    await writeFile(credsPath, JSON.stringify(SAMPLE_CREDS));
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: [],
+          errors: [{ resource_id: "999999", title: "Not Found Error", detail: "Could not find tweet" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+
+    try {
+      const out: string[] = [];
+      const code = await runCli(
+        ["x", "refresh-metrics", "999999", "--credentials", credsPath, "--posts-dir", postsDir],
+        undefined,
+        { stdout: (s) => out.push(s), stderr: () => {} },
+      );
+      expect(code).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
+      const parsed = JSON.parse(out.join(""));
+      expect(parsed.notFoundIds).toEqual(["999999"]);
+      expect(parsed.errors).toHaveLength(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

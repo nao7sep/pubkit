@@ -118,8 +118,8 @@ node dist/cli.js x sync --help
 
 ローカルファイルのバイナリーアップロードに対応するすべてのプラットフォーム（**X** の画像・動画、**Bluesky** の画像・外部リンクサムネイル・動画、**Instagram** のローカル Reels・カルーセル動画）において、PubKit はディスク上の元ファイルを変更せずに既定でメディアを最適化・サニタイズします。
 
-- **画像（`sharp` によるメモリー内処理）：** EXIF の向き情報をピクセルへ焼き込んで正立させ、埋め込み ICC プロファイル（Display P3 など）を単体で有効な sRGB へ変換したうえで、EXIF・XMP・IPTC・ICC メタデータ（GPS 座標や撮影日時を含む）をすべて削除します。拡大はせず `3840 × 3840` ピクセル以内に収めて WebP（`quality 82`、`effort 4`、`smartSubsample`、`alphaQuality 100`）でエンコードし、プラットフォームのバイト上限（Bluesky `2 MB`、Bluesky 外部リンクサムネイル `1 MB`、X `5 MB` など）を超える場合は画質を `82` に固定したまま長辺上限を `1/8` 刻み（`3360 → 2880 → 2400 → 1920 → 1440 → 960` px）で段階的に縮小します。アニメーション GIF とアニメーション WebP は無加工のまま通過し、Bluesky では変換後の静止画サイズから `aspectRatio` を自動設定します。
-- **動画（FFmpeg `9.1` による無劣化ストリームコピー）：** 再生時間と解像度を検査したうえで、アップロード直後に削除される非公開（`0700`）の一時ディレクトリへ `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1 -map 0:v -map 0:a? -c copy -movflags +faststart` で再多重化し、再エンコードせずにコンテナ全体・ストリーム単位の GPS 情報、タイムスタンプ、映像・音声以外のトラックを除去します。
+- **画像（`sharp` によるメモリー内処理）：** EXIF の向き情報をピクセルへ焼き込んで正立させ、埋め込み ICC プロファイル（Display P3 など）を単体で有効な sRGB へ変換したうえで、EXIF・XMP・IPTC・ICC メタデータ（GPS 座標や撮影日時を含む）をすべて削除します。拡大はせず `3840 × 3840` ピクセル以内に収めて WebP（`quality 82`、`effort 4`、`smartSubsample`、`alphaQuality 100`）でエンコードし、プラットフォームのバイト上限（Bluesky `2 MB`、Bluesky 外部リンクサムネイル `1 MB`、X `5 MB` など）を超える場合は画質を `82` に固定したまま長辺上限を `1/8` 刻み（`3360 → 2880 → 2400 → 1920 → 1440 → 960` px）で段階的に縮小します。アニメーション GIF・アニメーション WebP・APNG は無加工のまま通過し、Bluesky では変換後の静止画サイズから `aspectRatio` を自動設定します。
+- **動画（FFmpeg `9.1` による無劣化ストリームコピー）：** 再生時間と解像度を検査したうえで、アップロード直後に削除される非公開（`0700`）の一時ディレクトリへ `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1 -map 0:V -map 0:a? -c copy -movflags +faststart` で再多重化し、再エンコードせずにコンテナ全体・ストリーム単位の GPS 情報、タイムスタンプ、映像・音声以外のトラックを除去します。
 - **無加工送信のオプトアウト（`--raw-media` / `rawMedia: true`）：** CLI（`post`、`thread`、`validate`）で `--raw-media` を指定するか、ライブラリー入力で `rawMedia: true` を渡すと、リサイズ・色空間変換・メタデータ削除・FFmpeg 実行をすべてバイパスし、元のファイルバイト列をそのままアップロードします。
 
 ## ローカルアーカイブの保存レイアウト
