@@ -5,28 +5,23 @@
 
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
+import { collectCredentialSecrets } from "../../core/credentials.ts";
+import { PubKitError, isPubKitError, throwIfAborted } from "../../core/errors.ts";
+import { HttpTransport } from "../../core/http.ts";
+import { paginateCursor, pollUntilDone } from "../../core/loops.ts";
+import { prepareOutboundVideo } from "../../core/media-prep.ts";
+import { sleep as defaultSleep } from "../../core/sleep.ts";
+import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
-  HttpTransport,
-  PubKitError,
   archiveMediaList,
-  collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
   isFatalSyncError,
-  isPubKitError,
   mergeExistingMediaList,
-  normalizeUtcTimestamp,
   persistRefreshedMetrics,
-  prepareOutboundVideo,
-  readSyncState,
-  resolveStorageLayout,
   runArchiveSync,
-  sleep as defaultSleep,
-  stripVolatileUrlQuery,
-  throwIfAborted,
-  type StorageLayout,
-  type SyncItemError,
-  type ValidationResult,
-} from "../../core/index.ts";
+} from "../../core/sync-runner.ts";
+import { normalizeUtcTimestamp, stripVolatileUrlQuery } from "../../core/text.ts";
+import type { StorageLayout, SyncItemError } from "../../core/types.ts";
 import {
   classifyMetaGraphError,
   extFromMediaUrl,
@@ -52,7 +47,9 @@ import {
   validateInstagramPost,
 } from "./validate.ts";
 
-const DEFAULT_API_VERSION = "v25.0";
+const IG_API_VERSION = "v25.0";
+const IG_GRAPH_BASE_URL = `https://graph.facebook.com/${IG_API_VERSION}`;
+const IG_RUPLOAD_BASE_URL = `https://rupload.facebook.com/ig-api-upload/${IG_API_VERSION}`;
 
 const IG_MEDIA_FIELDS = [
   "id",
@@ -130,10 +127,6 @@ function normalizeIgPost(
 
 export class InstagramClient {
   private readonly credentials: InstagramClientOptions["credentials"];
-  private readonly apiVersion: string;
-  private readonly graphBaseUrl: string;
-  private readonly ruploadBaseUrl: string;
-  private readonly hashtagPolicy: NonNullable<InstagramClientOptions["hashtagPolicy"]>;
   private readonly http: HttpTransport;
   private readonly uploadTimeoutMs: number;
   private readonly logger?: InstagramClientOptions["logger"];
@@ -142,12 +135,6 @@ export class InstagramClient {
 
   constructor(options: InstagramClientOptions) {
     this.credentials = options.credentials;
-    this.apiVersion = options.apiVersion ?? DEFAULT_API_VERSION;
-    this.graphBaseUrl = (options.graphBaseUrl ?? `https://graph.facebook.com/${this.apiVersion}`).replace(/\/+$/, "");
-    this.ruploadBaseUrl = (
-      options.ruploadBaseUrl ?? `https://rupload.facebook.com/ig-api-upload/${this.apiVersion}`
-    ).replace(/\/+$/, "");
-    this.hashtagPolicy = options.hashtagPolicy ?? "warn-5";
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
@@ -167,13 +154,6 @@ export class InstagramClient {
     return this.credentials.account.igUserId;
   }
 
-  validatePost(input: InstagramPostInput, options?: { checkFiles?: boolean }): ValidationResult {
-    return validateInstagramPost(input, {
-      hashtagPolicy: this.hashtagPolicy,
-      checkFiles: options?.checkFiles,
-    });
-  }
-
   private async requestGraph<T>(
     method: "GET" | "POST" | "DELETE",
     endpoint: string,
@@ -183,7 +163,7 @@ export class InstagramClient {
     const token = this.credentials.auth.accessToken;
     return requestMetaGraph<T>({
       platformLabel: "Instagram",
-      graphBaseUrl: this.graphBaseUrl,
+      graphBaseUrl: IG_GRAPH_BASE_URL,
       method,
       endpoint,
       token,
@@ -210,7 +190,7 @@ export class InstagramClient {
       const bodyStream = Readable.toWeb(createReadStream(prepared.path)) as ReadableStream;
 
       const res = await this.http.requestJson<{ success?: boolean; debug_info?: Record<string, unknown> }>(
-        `${this.ruploadBaseUrl}/${encodeURIComponent(containerId)}`,
+        `${IG_RUPLOAD_BASE_URL}/${encodeURIComponent(containerId)}`,
         {
           method: "POST",
           headers: {
@@ -234,18 +214,20 @@ export class InstagramClient {
   }
 
   private async pollContainer(containerId: string, signal?: AbortSignal): Promise<void> {
-    let consecutiveTransient = 0;
-    for (let attempt = 0; attempt < 150; attempt += 1) {
-      try {
+    await pollUntilDone<void>({
+      timeoutMessage: `Timed out waiting for Instagram container ${containerId}.`,
+      timeoutDetails: { containerId },
+      sleep: this.sleep,
+      signal,
+      check: async () => {
         const { data } = await this.requestGraph<Record<string, unknown>>(
           "GET",
           `/${encodeURIComponent(containerId)}`,
           { fields: "id,status_code,status" },
           signal,
         );
-        consecutiveTransient = 0;
         const code = String(data["status_code"] ?? "").toUpperCase();
-        if (code === "FINISHED" || code === "PUBLISHED") return;
+        if (code === "FINISHED" || code === "PUBLISHED") return { done: true, value: undefined };
         if (code === "ERROR" || code === "EXPIRED") {
           throw new PubKitError(
             "media.processingFailed",
@@ -253,24 +235,13 @@ export class InstagramClient {
             { details: { containerId, statusCode: code } },
           );
         }
-      } catch (err) {
-        const transient =
-          isPubKitError(err) &&
-          (err.code === "api.network" ||
-            err.code === "api.timeout" ||
-            (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
-        if (!transient || consecutiveTransient >= 2) throw err;
-        consecutiveTransient += 1;
-      }
-      await this.sleep(2_000, signal);
-    }
-    throw new PubKitError("api.timeout", `Timed out waiting for Instagram container ${containerId}.`, {
-      details: { containerId },
+        return { done: false };
+      },
     });
   }
 
   async post(input: InstagramPostInput, signal?: AbortSignal): Promise<InstagramPostRecord> {
-    const check = this.validatePost(input, { checkFiles: true });
+    const check = validateInstagramPost(input, { checkFiles: true });
     if (!check.valid) {
       const msg = check.issues
         .filter((i) => i.severity === "error")
@@ -515,56 +486,29 @@ export class InstagramClient {
   }
 
   async getActivity(options: InstagramActivityOptions = {}): Promise<InstagramFeedResult> {
-    const maxPages = options.maxPages ?? 5;
-    const maxItems = options.maxItems ?? 250;
-    const items: InstagramPostRecord[] = [];
-    const seen = new Set<string>();
-    const seenCursors = new Set<string>();
-    const cursor = options.cursor?.trim() || undefined;
-    let after: string | undefined = cursor;
-    if (after) seenCursors.add(after);
-    let pagesFetched = 0;
-    let hasMore = false;
-    let lastRateLimit: InstagramFeedResult["rateLimit"];
+    return paginateCursor({
+      maxPages: options.maxPages ?? 5,
+      maxItems: options.maxItems ?? 250,
+      initialCursor: options.cursor,
+      label: "Instagram",
+      fetchPage: async ({ cursor, remaining }) => {
+        const params: Record<string, string> = {
+          fields: IG_MEDIA_FIELDS,
+          limit: String(Math.min(100, remaining)),
+        };
+        if (cursor) params["after"] = cursor;
 
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const limit = Math.min(100, maxItems - items.length);
-      const params: Record<string, string> = { fields: IG_MEDIA_FIELDS, limit: String(limit) };
-      if (after) params["after"] = after;
+        const { data, rateLimit } = await this.requestGraph<{
+          data?: Array<Record<string, unknown>>;
+          paging?: { cursors?: { after?: string }; next?: string };
+        }>("GET", `/${encodeURIComponent(this.igUserId)}/media`, params, options.signal);
 
-      const { data, rateLimit } = await this.requestGraph<{
-        data?: Array<Record<string, unknown>>;
-        paging?: { cursors?: { after?: string }; next?: string };
-      }>("GET", `/${encodeURIComponent(this.igUserId)}/media`, params, options.signal);
-
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-
-      const rows = data?.data ?? [];
-      for (const row of rows) {
-        const rec = normalizeIgPost(row, { mediaUrlRequested: true });
-        if (!rec.id || seen.has(rec.id)) continue;
-        seen.add(rec.id);
-        items.push(rec);
-      }
-
-      const nextAfter = data?.paging?.cursors?.after;
-      if (!nextAfter || !data?.paging?.next) {
-        after = undefined;
-        hasMore = false;
-        break;
-      }
-      if (seenCursors.has(nextAfter)) {
-        throw new PubKitError("api.http", "Instagram pagination cursor repeated.", {
-          details: { cursor: nextAfter },
-        });
-      }
-      seenCursors.add(nextAfter);
-      after = nextAfter;
-      hasMore = true;
-    }
-
-    return { items, nextCursor: after ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
+        const nextCursor = data?.paging?.next ? data?.paging?.cursors?.after : undefined;
+        return { rows: data?.data ?? [], nextCursor, rateLimit };
+      },
+      mapRow: (row) => normalizeIgPost(row, { mediaUrlRequested: true }),
+      getKey: (item) => item.id,
+    });
   }
 
   async sync(storageInput: StorageLayout, options: InstagramSyncOptions = {}): Promise<InstagramSyncResult> {
@@ -836,8 +780,4 @@ export class InstagramClient {
       items: (mediaData?.data ?? []).map((row) => normalizeIgPost(row, { mediaUrlRequested: false })),
     };
   }
-}
-
-export function createInstagramClient(options: InstagramClientOptions): InstagramClient {
-  return new InstagramClient(options);
 }

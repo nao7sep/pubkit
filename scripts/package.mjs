@@ -11,10 +11,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   FFMPEG_BUNDLE_MANIFEST,
-  FFMPEG_BUNDLE_VERSION,
   currentFfmpegPlatformKey,
   sha256Hex,
-  verifyBundledFfmpegBinary,
 } from "appkit-ts/node";
 import { rolldown } from "rolldown";
 
@@ -134,27 +132,28 @@ async function main() {
 
   const vendorFfmpegDir = path.join(repoRoot, "vendor", "ffmpeg");
   const ffmpegSrc = path.join(vendorFfmpegDir, target.ffmpegName);
-  const pinnedPath = path.join(vendorFfmpegDir, "PINNED");
-  if (!existsSync(ffmpegSrc) || !existsSync(pinnedPath)) {
+  if (!existsSync(ffmpegSrc)) {
     throw new Error(
       `Bundled FFmpeg not found in ${vendorFfmpegDir}. Run "npm run fetch:ffmpeg" first.`,
     );
   }
-  const pinnedText = readFileSync(pinnedPath, "utf8");
-  const expectedArchiveSha = FFMPEG_BUNDLE_MANIFEST[platformKey].ffmpeg.sha256;
+  const spec = FFMPEG_BUNDLE_MANIFEST[platformKey].ffmpeg;
   const actualBinarySha = sha256Hex(readFileSync(ffmpegSrc));
-  if (
-    !pinnedText.includes(`version=${FFMPEG_BUNDLE_VERSION}\n`) ||
-    !pinnedText.includes(`platform=${platformKey}\n`) ||
-    !pinnedText.includes(`archive.ffmpeg=${expectedArchiveSha}\n`) ||
-    !pinnedText.includes(`binary.ffmpeg=${actualBinarySha}\n`) ||
-    !pinnedText.includes(`verified=true\n`)
-  ) {
-    throw new Error(
-      `Bundled FFmpeg marker ${pinnedPath} does not match pinned version=${FFMPEG_BUNDLE_VERSION} platform=${platformKey} or binary digest. Re-run "npm run fetch:ffmpeg".`,
-    );
+  if (spec.binarySha256 !== undefined) {
+    if (actualBinarySha !== spec.binarySha256) {
+      throw new Error(
+        `Bundled FFmpeg SHA-256 mismatch for ${ffmpegSrc}: expected ${spec.binarySha256}, got ${actualBinarySha}. Re-run "npm run fetch:ffmpeg".`,
+      );
+    }
+  } else {
+    const stampPath = path.join(vendorFfmpegDir, ".ffmpeg-bundle.json");
+    const stampEntry = existsSync(stampPath) ? readJson(stampPath)?.[target.ffmpegName] : undefined;
+    if (stampEntry?.archiveSha256 !== spec.sha256 || stampEntry?.binarySha256 !== actualBinarySha) {
+      throw new Error(
+        `Bundled FFmpeg stamp ${stampPath} does not match pinned archive or binary digest. Re-run "npm run fetch:ffmpeg".`,
+      );
+    }
   }
-  await verifyBundledFfmpegBinary(ffmpegSrc, "ffmpeg");
 
   const seaNodeBin = process.env.PUBKIT_NODE_SEA_BIN?.trim() || process.execPath;
   assertSeaCapableNode(seaNodeBin);

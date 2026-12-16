@@ -215,10 +215,8 @@ export function mergePreservedMediaFields<T extends Record<string, unknown>>(
 export function mergeExistingMediaList<TMedia extends Record<string, unknown>>(
   freshItems: readonly TMedia[],
   existingItems?: readonly Record<string, unknown>[],
-  getKey?: (item: Record<string, unknown>) => string,
 ): TMedia[] {
-  const keyFn =
-    getKey ?? ((obj: Record<string, unknown>) => String(obj["mediaKey"] ?? obj["cid"] ?? obj["id"] ?? ""));
+  const keyOf = (obj: Record<string, unknown>) => String(obj["mediaKey"] ?? obj["cid"] ?? obj["id"] ?? "");
   if (freshItems.length === 0 && existingItems && existingItems.length > 0) {
     return existingItems.map((prev) => ({ ...prev }) as TMedia);
   }
@@ -227,11 +225,11 @@ export function mergeExistingMediaList<TMedia extends Record<string, unknown>>(
   }
   const prevByKey = new Map<string, Record<string, unknown>>();
   for (const prev of existingItems) {
-    const k = keyFn(prev);
+    const k = keyOf(prev);
     if (k) prevByKey.set(k, prev);
   }
   return freshItems.map((item) => {
-    const k = keyFn(item);
+    const k = keyOf(item);
     return mergePreservedMediaFields({ ...item }, k ? prevByKey.get(k) : undefined);
   });
 }
@@ -244,10 +242,6 @@ export interface RunArchiveSyncParams<TItem> {
   fullSync?: boolean;
   refreshExisting?: boolean;
   downloadMedia?: boolean;
-  /**
-   * @deprecated No-op retained for v1.0.0 TypeScript compatibility; watermarks never advance when a sync window is truncated or bounded.
-   */
-  advanceWatermarkWhenTruncated?: boolean;
   now: () => number;
   signal?: AbortSignal;
   /** Platform-specific fetch callback; receives loaded state & layout so X can use `sinceId` when appropriate. */

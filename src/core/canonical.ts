@@ -4,47 +4,13 @@
  * Preserves remote string bytes verbatim (no global NFC mutation on archived content).
  */
 
-import { readFile, realpath, type rename } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { checkFileHeader, isRecord } from "appkit-ts/core";
-import {
-  renameWithRetry as appkitRenameWithRetry,
-  tempPathFor,
-  writeFileAtomic,
-} from "appkit-ts/node";
-import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
-
-export { tempPathFor };
+import { writeFileAtomic } from "appkit-ts/node";
+import { PubKitError, fsError } from "./errors.ts";
 
 /**
- * Atomically renames `srcPath` onto `destPath`, delegating transient Windows NTFS lock
- * retries to `appkit-ts/node`.
- */
-export async function renameWithRetry(
-  srcPath: string,
-  destPath: string,
-  options?: {
-    signal?: AbortSignal;
-    platform?: NodeJS.Platform;
-    renameFn?: typeof rename;
-  },
-): Promise<void> {
-  throwIfAborted(options?.signal);
-  try {
-    await appkitRenameWithRetry(srcPath, destPath, {
-      platform: options?.platform,
-      renameImpl: options?.renameFn,
-      signal: options?.signal,
-    });
-  } catch (err) {
-    if (options?.signal?.aborted) {
-      throwIfAborted(options.signal);
-    }
-    throw err;
-  }
-}
-
-/**
- * Validates that `doc` is a JSON object carrying `"format": "pubkit/<kind>@1"` (or older),
+ * Validates that `doc` is a JSON object carrying `"format": "pubkit/<kind>@1"`,
  * throwing structured `store.invalid` / `store.newerFormat` `PubKitError`s.
  */
 export function assertPubKitFileHeader(
@@ -52,14 +18,13 @@ export function assertPubKitFileHeader(
   kind: string,
   filePath: string,
   label: string,
-  supportedVersion = 1,
 ): Record<string, unknown> {
   if (!isRecord(doc)) {
     throw new PubKitError("store.invalid", `${label} must be a JSON object: ${filePath}`, {
       details: { path: filePath },
     });
   }
-  const check = checkFileHeader(doc, { owner: "pubkit", kind, supportedVersion });
+  const check = checkFileHeader(doc, { owner: "pubkit", kind, supportedVersion: 1 });
   if (check.status === "newer") {
     throw new PubKitError(
       "store.newerFormat",
@@ -72,13 +37,13 @@ export function assertPubKitFileHeader(
     if (typeof format !== "string") {
       throw new PubKitError(
         "store.invalid",
-        `${label} is missing required "format" header ("pubkit/${kind}@${supportedVersion}"): ${filePath}`,
+        `${label} is missing required "format" header ("pubkit/${kind}@1"): ${filePath}`,
         { details: { path: filePath } },
       );
     }
     throw new PubKitError(
       "store.invalid",
-      `Unexpected format "${format}" in ${label} (expected "pubkit/${kind}@${supportedVersion}"): ${filePath}`,
+      `Unexpected format "${format}" in ${label} (expected "pubkit/${kind}@1"): ${filePath}`,
       { details: { path: filePath, format } },
     );
   }

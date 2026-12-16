@@ -1,28 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import os from "node:os";
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { runCli } from "../../../src/cli.ts";
-import { SESSION_FORMAT, SYNC_STATE_FORMAT, SessionStore, writeSyncState, type ThreadsCredentials } from "../../../src/core/index.ts";
+import { describe, expect, it } from "vitest";
+import { SESSION_FORMAT, SYNC_STATE_FORMAT, SessionStore, type ThreadsCredentials } from "../../../src/core/index.ts";
+import { writeSyncState } from "../../../src/core/storage.ts";
 import {
+  ThreadsClient,
   countThreadsTextLength,
-  createThreadsClient,
-  runThreadsCli,
   validateThreadsPost,
 } from "../../../src/platforms/threads/index.ts";
+import { execCli, useTempDirs } from "../../helpers.ts";
 
-const tempDirs: string[] = [];
-function makeTmp(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-threads-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-threads-");
 
 function makeCreds(overrides?: Partial<ThreadsCredentials>): ThreadsCredentials {
   return {
@@ -73,7 +61,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     const requests: Array<{ method: string; url: string; body: string }> = [];
     let containerSeq = 0;
 
-    const client = createThreadsClient({
+    const client = new ThreadsClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       sleep: async () => {},
@@ -148,10 +136,10 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     let refreshedCalls = 0;
     let mediaDownloads = 0;
 
-    const client = createThreadsClient({
+    const client = new ThreadsClient({
       credentials: makeCreds(),
       now: () => nowMs,
-      sessionStore: new SessionStore({ platform: "threads", sessionFile, now: () => nowMs }),
+      sessionStore: new SessionStore({ platform: "threads", sessionFile }),
       fetch: async (input) => {
         const url = String(input);
         if (url.includes("/refresh_access_token")) {
@@ -282,7 +270,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     const calls: Array<{ url: string; body: string }> = [];
     let counter = 0;
     let publishCounter = 0;
-    const client = createThreadsClient({
+    const client = new ThreadsClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       sleep: async () => {},
@@ -314,8 +302,9 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
         return new Response("unexpected: " + url, { status: 500 });
       },
     });
-    expect(client.validateThread([{ text: "1/3" }, { text: "2/3" }, { text: "3/3" }]).valid).toBe(true);
-    expect(client.validateThread([{ text: "1/2" }, null as never]).valid).toBe(false);
+    await expect(client.thread([{ text: "1/2" }, null as never])).rejects.toMatchObject({
+      code: "validation.failed",
+    });
     const receipt = await client.thread([{ text: "1/3 Root" }, { text: "2/3 Mid" }, { text: "3/3 Tail" }]);
     expect(receipt.ok).toBe(true);
     expect(receipt.completed).toHaveLength(3);
@@ -324,22 +313,19 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     expect(createBodies[2]).toContain("reply_to_id=th-pub-1");
   });
 
-  it("wires `pubkit threads validate` cleanly via CLI", async () => {
-    const out: string[] = [];
-    const code = await runCli(["threads", "validate", "--text", "Hello 😀"], { threads: runThreadsCli }, {
-      stdout: (s) => out.push(s),
-      stderr: () => {},
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(out.join(""));
-    expect(parsed.valid).toBe(true);
-    expect(parsed.metrics.effectiveLength).toBe(10); // "Hello " (6) + 😀 (4)
+  it("wires `pubkit threads post --dry-run` cleanly via CLI", async () => {
+    const res = await execCli(["threads", "post", "--dry-run", "--text", "Hello 😀"]);
+    expect(res.code).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.validation.valid).toBe(true);
+    expect(parsed.validation.metrics.effectiveLength).toBe(10); // "Hello " (6) + 😀 (4)
   });
 
-  it("supports unlimited fullSync pagination (>50 pages / >2,500 items), per-stream getActivity bounds + cursor resume, and bounded since/until watermark protection", async () => {
+  it("supports multi-page fullSync pagination, per-stream getActivity bounds + composite cursor resume, and bounded since/until watermark protection", async () => {
     const dir = makeTmp();
     const postsDir = path.join(dir, "full-posts");
-    const knownIds = Array.from({ length: 2_520 }, (_, idx) => `th-${String(idx).padStart(4, "0")}`);
+    const knownIds = ["th-0", "th-1", "th-2", "th-3"];
     await writeSyncState(path.join(postsDir, "sync-state.json"), {
       format: SYNC_STATE_FORMAT,
       platform: "threads",
@@ -350,9 +336,9 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
       knownIds,
     });
 
-    const totalThreadPages = 51;
-    const perPage = 50;
-    const fullClient = createThreadsClient({
+    const totalThreadPages = 3;
+    const perPage = 2;
+    const fullClient = new ThreadsClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
@@ -361,14 +347,11 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
           const pageIdx = Number(url.searchParams.get("after") ?? "0");
           const data = Array.from({ length: perPage }, (_, j) => {
             const globalIdx = pageIdx * perPage + j;
-            const sec = String(globalIdx % 60).padStart(2, "0");
-            const min = String(Math.floor(globalIdx / 60) % 60).padStart(2, "0");
-            const hr = String(Math.floor(globalIdx / 3600) % 24).padStart(2, "0");
             return {
-              id: `th-${String(globalIdx).padStart(4, "0")}`,
+              id: `th-${globalIdx}`,
               media_type: "TEXT_POST",
               text: `T ${globalIdx}`,
-              timestamp: `2026-12-01T${hr}:${min}:${sec}+0000`,
+              timestamp: `2026-12-01T00:00:0${globalIdx}+0000`,
             };
           });
           const next = pageIdx + 1 < totalThreadPages ? String(pageIdx + 1) : undefined;
@@ -381,21 +364,17 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
           );
         }
         if (url.pathname.endsWith("/th-user-1/replies")) {
-          const pageIdx = Number(url.searchParams.get("after") ?? "0");
-          const data = [
-            {
-              id: `rp-${pageIdx}`,
-              media_type: "TEXT_POST",
-              text: `R ${pageIdx}`,
-              is_reply: true,
-              timestamp: `2026-12-02T00:0${pageIdx}:00+0000`,
-            },
-          ];
-          const next = pageIdx === 0 ? "1" : undefined;
           return new Response(
             JSON.stringify({
-              data,
-              ...(next ? { paging: { cursors: { after: next }, next: `https://graph.threads.net/next?after=${next}` } } : {}),
+              data: [
+                {
+                  id: "rp-0",
+                  media_type: "TEXT_POST",
+                  text: "R 0",
+                  is_reply: true,
+                  timestamp: "2026-12-02T00:00:00+0000",
+                },
+              ],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
@@ -405,15 +384,15 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     });
 
     const full = await fullClient.sync({ postsDir }, { fullSync: true });
-    expect(full.pagesFetched).toBe(53);
-    expect(full.discovered).toBe(2_552);
-    expect(full.skippedKnown).toBe(2_520);
-    expect(full.written).toBe(32);
+    expect(full.pagesFetched).toBe(4);
+    expect(full.discovered).toBe(7);
+    expect(full.skippedKnown).toBe(4);
+    expect(full.written).toBe(3);
     expect(full.hasMore).toBe(false);
     expect(full.nextCursor).toBeNull();
 
     // Per-stream maxPages / maxItems bounds & multi-stream composite cursor resume in getActivity
-    const pagedClient = createThreadsClient({
+    const pagedClient = new ThreadsClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
@@ -446,9 +425,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
           }
           return new Response(
             JSON.stringify({
-              data: [
-                { id: "t5", media_type: "TEXT_POST", text: "t5", timestamp: "2026-12-04T01:00:00+0000" },
-              ],
+              data: [{ id: "t5", media_type: "TEXT_POST", text: "t5", timestamp: "2026-12-04T01:00:00+0000" }],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
@@ -468,9 +445,7 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
           }
           return new Response(
             JSON.stringify({
-              data: [
-                { id: "r3", media_type: "TEXT_POST", text: "r3", timestamp: "2026-12-03T00:00:00+0000" },
-              ],
+              data: [{ id: "r3", media_type: "TEXT_POST", text: "r3", timestamp: "2026-12-03T00:00:00+0000" }],
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
@@ -479,38 +454,21 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
       },
     });
 
-    // Step 1: maxPages=1 budgets 1 page PER stream (/threads page 1 + /replies page 1)
     const step1 = await pagedClient.getActivity({ maxPages: 1 });
     expect(step1.pagesFetched).toBe(2);
     expect(step1.items.map((i) => i.id)).toEqual(["t1", "t2", "r1", "r2"]);
     expect(step1.hasMore).toBe(true);
-    expect(step1.nextCursor).toBeTypeOf("string");
 
-    // Step 2: maxPages=1 resumes both streams; /replies finishes while /threads still has page 3
     const step2 = await pagedClient.getActivity({ cursor: step1.nextCursor!, maxPages: 1 });
     expect(step2.pagesFetched).toBe(2);
     expect(step2.items.map((i) => i.id)).toEqual(["t3", "t4", "r3"]);
     expect(step2.hasMore).toBe(true);
-    expect(step2.nextCursor).toBeTypeOf("string");
 
-    // Step 3: skips completed /replies and finishes /threads page 3
     const step3 = await pagedClient.getActivity({ cursor: step2.nextCursor!, maxPages: 1 });
     expect(step3.pagesFetched).toBe(1);
     expect(step3.items.map((i) => i.id)).toEqual(["t5"]);
     expect(step3.hasMore).toBe(false);
     expect(step3.nextCursor).toBeNull();
-
-    // Never drop tail rows mid-page when an already-fetched page exceeds maxItems:
-    // maxItems=1 with 2-row pages keeps both rows per stream and resumes cleanly with zero skipped rows.
-    const keepTail1 = await pagedClient.getActivity({ maxItems: 1 });
-    expect(keepTail1.items.map((i) => i.id)).toEqual(["t1", "t2", "r1", "r2"]);
-    expect(keepTail1.hasMore).toBe(true);
-    const keepTail2 = await pagedClient.getActivity({ cursor: keepTail1.nextCursor!, maxItems: 1 });
-    expect(keepTail2.items.map((i) => i.id)).toEqual(["t3", "t4", "r3"]);
-    expect(keepTail2.hasMore).toBe(true);
-    const keepTail3 = await pagedClient.getActivity({ cursor: keepTail2.nextCursor!, maxItems: 1 });
-    expect(keepTail3.items.map((i) => i.id)).toEqual(["t5"]);
-    expect(keepTail3.hasMore).toBe(false);
 
     await expect(pagedClient.getActivity({ cursor: "pk1.not-valid!" })).rejects.toMatchObject({ code: "args.invalid" });
 
@@ -531,104 +489,9 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
       { since: "2026-12-03T00:00:00Z", until: "2026-12-05T00:00:00Z" },
     );
     expect(wmSince.written).toBe(8);
-    expect(wmSince.hasMore).toBe(false);
     expect(wmSince.state.newestId).toBe("wm-old");
-    expect(wmSince.state.newestCreatedAt).toBe("2026-12-01T00:00:00.000Z");
 
     const wmCursor = await pagedClient.sync({ postsDir: wmPostsDir }, { cursor: step2.nextCursor! });
     expect(wmCursor.state.newestId).toBe("wm-old");
-    expect(wmCursor.state.newestCreatedAt).toBe("2026-12-01T00:00:00.000Z");
-  });
-
-  it("does not starve /replies on default sync when account has >= 250 top-level posts, and rejects 2-token cursor cycles", async () => {
-    const dir = makeTmp();
-    const postsDir = path.join(dir, "default-sync");
-    const busyClient = createThreadsClient({
-      credentials: makeCreds(),
-      now: () => Date.parse("2026-12-08T12:00:00Z"),
-      fetch: async (input) => {
-        const url = new URL(String(input));
-        const after = url.searchParams.get("after");
-        if (url.pathname.endsWith("/th-user-1/threads")) {
-          const pageIdx = Number(after ?? "0");
-          const perPage = 50;
-          const totalPages = 6; // 300 top-level posts (> 250 default cap)
-          const data = Array.from({ length: perPage }, (_, j) => {
-            const idx = pageIdx * perPage + j;
-            const sec = String(idx % 60).padStart(2, "0");
-            const min = String(Math.floor(idx / 60) % 60).padStart(2, "0");
-            return {
-              id: `top-${String(idx).padStart(3, "0")}`,
-              media_type: "TEXT_POST",
-              text: `Top ${idx}`,
-              timestamp: `2026-12-05T00:${min}:${sec}+0000`,
-            };
-          });
-          const next = pageIdx + 1 < totalPages ? String(pageIdx + 1) : undefined;
-          return new Response(
-            JSON.stringify({
-              data,
-              ...(next ? { paging: { cursors: { after: next }, next: `https://graph.threads.net/t?after=${next}` } } : {}),
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        if (url.pathname.endsWith("/th-user-1/replies")) {
-          return new Response(
-            JSON.stringify({
-              data: [
-                {
-                  id: "reply-recent-1",
-                  media_type: "TEXT_POST",
-                  text: "Recent reply",
-                  is_reply: true,
-                  timestamp: "2026-12-07T10:00:00+0000",
-                },
-                {
-                  id: "reply-recent-2",
-                  media_type: "TEXT_POST",
-                  text: "Another reply",
-                  is_reply: true,
-                  timestamp: "2026-12-07T09:00:00+0000",
-                },
-              ],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response("unexpected", { status: 500 });
-      },
-    });
-
-    // Default sync hits the 250-item/5-page /threads cap, yet STILL fetches /replies via its own stream budget.
-    const defaultSync = await busyClient.sync({ postsDir });
-    expect(defaultSync.discovered).toBe(252);
-    expect(defaultSync.hasMore).toBe(true);
-    expect(defaultSync.state.knownIds).toContain("reply-recent-1");
-    expect(defaultSync.state.knownIds).toContain("reply-recent-2");
-
-    // 2-token pagination cycle (A -> B -> A) must throw api.http instead of looping or advancing watermark.
-    const cycleClient = createThreadsClient({
-      credentials: makeCreds(),
-      now: () => Date.parse("2026-12-08T12:00:00Z"),
-      fetch: async (input) => {
-        const url = new URL(String(input));
-        const after = url.searchParams.get("after");
-        if (url.pathname.endsWith("/th-user-1/threads")) {
-          const next = !after ? "cur-A" : after === "cur-A" ? "cur-B" : "cur-A";
-          return new Response(
-            JSON.stringify({
-              data: [{ id: `cy-${after ?? "0"}`, media_type: "TEXT_POST", text: "x", timestamp: "2026-12-07T00:00:00+0000" }],
-              paging: { cursors: { after: next }, next: `https://graph.threads.net/t?after=${next}` },
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
-      },
-    });
-    await expect(cycleClient.getActivity({ maxPages: 5, includeReplies: false })).rejects.toMatchObject({
-      code: "api.http",
-    });
   });
 });

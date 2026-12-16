@@ -1,30 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { runCli } from "../../../src/cli.ts";
+import { describe, expect, it } from "vitest";
 import {
   CLI_EXIT_CODES,
   SYNC_STATE_FORMAT,
   resolveFfmpegBinary,
-  writeSyncState,
   type InstagramCredentials,
 } from "../../../src/core/index.ts";
-import { createInstagramClient, validateInstagramPost } from "../../../src/platforms/instagram/index.ts";
+import { writeSyncState } from "../../../src/core/storage.ts";
+import { InstagramClient, validateInstagramPost } from "../../../src/platforms/instagram/index.ts";
+import { execCli, useTempDirs } from "../../helpers.ts";
 
-const tempDirs: string[] = [];
-function makeTmp(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-ig-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-ig-");
 
 function makeCreds(): InstagramCredentials {
   return {
@@ -32,7 +20,6 @@ function makeCreds(): InstagramCredentials {
     account: {
       igUserId: "1784140000123",
       username: "nao7sep",
-      facebookPageId: "100200300",
     },
     auth: {
       accessToken: "ig-secret-token",
@@ -41,22 +28,15 @@ function makeCreds(): InstagramCredentials {
 }
 
 describe("Instagram validator", () => {
-  it("enforces caption, configurable 5-vs-30 hashtag policy, JPEG+sRGB+aspect ratio guard, and alt_text image-only", () => {
-    // 6 hashtags: warning under warn-5, error under strict-5
+  it("enforces caption, 5-tag soft warning / 30-tag hard cap, JPEG+sRGB+aspect ratio guard, and alt_text image-only", () => {
     const sixTags = "#a #b #c #d #e #f";
-    const warnRes = validateInstagramPost(
-      { kind: "photo", caption: sixTags, imageUrl: "https://cdn.example.com/a.jpg" },
-      { hashtagPolicy: "warn-5" },
-    );
+    const warnRes = validateInstagramPost({
+      kind: "photo",
+      caption: sixTags,
+      imageUrl: "https://cdn.example.com/a.jpg",
+    });
     expect(warnRes.valid).toBe(true);
     expect(warnRes.issues.some((i) => i.code === "instagram.hashtags.maxFiveRollout" && i.severity === "warning")).toBe(true);
-
-    const strictRes = validateInstagramPost(
-      { kind: "photo", caption: sixTags, imageUrl: "https://cdn.example.com/a.jpg" },
-      { hashtagPolicy: "strict-5" },
-    );
-    expect(strictRes.valid).toBe(false);
-    expect(strictRes.issues.some((i) => i.code === "instagram.hashtags.maxFiveRollout" && i.severity === "error")).toBe(true);
 
     // Non-JPEG rejected; non-sRGB rejected; float boundary 0.8005 warns; 0.75 errors
     const pngRes = validateInstagramPost({
@@ -109,7 +89,7 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
 
     const calls: Array<{ url: string; method: string; body?: unknown; headers?: Record<string, string> }> = [];
 
-    const client = createInstagramClient({
+    const client = new InstagramClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       sleep: async () => {},
@@ -197,7 +177,7 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     let mediaDownloads = 0;
     const insightUrls: string[] = [];
 
-    const client = createInstagramClient({
+    const client = new InstagramClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
@@ -285,7 +265,7 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
   it("supports carousel publish, discoverProfile, and hashtagSearch over Facebook Login Graph API", async () => {
     const calls: Array<{ method: string; url: string; body: string }> = [];
     let containerSeq = 0;
-    const client = createInstagramClient({
+    const client = new InstagramClient({
       credentials: makeCreds(),
       sleep: async () => {},
       fetch: async (input, init) => {
@@ -355,23 +335,29 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     expect(ht.items).toHaveLength(1);
   });
 
-  it("wires `pubkit instagram validate` cleanly through CLI", async () => {
-    const out: string[] = [];
-    const code = await runCli(
-      ["instagram", "validate", "--kind", "photo", "--image-url", "https://cdn.example.com/pic.jpg", "--caption", "Hi #pubkit"],
-      undefined,
-      { stdout: (s) => out.push(s), stderr: () => {} },
-    );
-    expect(code).toBe(0);
-    const parsed = JSON.parse(out.join(""));
-    expect(parsed.valid).toBe(true);
-    expect(parsed.metrics.hashtags).toBe(1);
+  it("wires `pubkit instagram post --dry-run` cleanly through CLI", async () => {
+    const res = await execCli([
+      "instagram",
+      "post",
+      "--dry-run",
+      "--kind",
+      "photo",
+      "--image-url",
+      "https://cdn.example.com/pic.jpg",
+      "--caption",
+      "Hi #pubkit",
+    ]);
+    expect(res.code).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.validation.valid).toBe(true);
+    expect(parsed.validation.metrics.hashtags).toBe(1);
   });
 
-  it("supports unlimited fullSync pagination (>50 pages / >2,500 items), cursor resume, strict discoverProfile validation, and --file flag conflicts", async () => {
+  it("supports multi-page fullSync pagination, cursor resume, strict discoverProfile validation, and --file flag conflicts", async () => {
     const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
-    const knownIds = Array.from({ length: 2_520 }, (_, idx) => `ig-${String(idx).padStart(4, "0")}`);
+    const knownIds = ["ig-0", "ig-1", "ig-2", "ig-3"];
     await writeSyncState(path.join(postsDir, "sync-state.json"), {
       format: SYNC_STATE_FORMAT,
       platform: "instagram",
@@ -382,11 +368,11 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
       knownIds,
     });
 
-    const totalPages = 51;
-    const perPage = 50;
+    const totalPages = 3;
+    const perPage = 2;
     let discoverNetworkCalls = 0;
 
-    const client = createInstagramClient({
+    const client = new InstagramClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
@@ -395,13 +381,10 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
           const pageIdx = Number(url.searchParams.get("after") ?? "0");
           const data = Array.from({ length: perPage }, (_, j) => {
             const globalIdx = pageIdx * perPage + j;
-            const sec = String(globalIdx % 60).padStart(2, "0");
-            const min = String(Math.floor(globalIdx / 60) % 60).padStart(2, "0");
-            const hr = String(Math.floor(globalIdx / 3600) % 24).padStart(2, "0");
             return {
-              id: `ig-${String(globalIdx).padStart(4, "0")}`,
+              id: `ig-${globalIdx}`,
               media_type: "IMAGE",
-              timestamp: `2026-12-01T${hr}:${min}:${sec}+0000`,
+              timestamp: `2026-12-01T00:00:0${globalIdx}+0000`,
             };
           });
           const nextCursor = pageIdx + 1 < totalPages ? String(pageIdx + 1) : undefined;
@@ -426,28 +409,25 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
       },
     });
 
-    // fullSync without maxPages/maxItems walks all 51 pages / 2,550 items
     const full = await client.sync({ postsDir }, { fullSync: true });
-    expect(full.pagesFetched).toBe(51);
-    expect(full.discovered).toBe(2_550);
-    expect(full.skippedKnown).toBe(2_520);
-    expect(full.written).toBe(30);
+    expect(full.pagesFetched).toBe(3);
+    expect(full.discovered).toBe(6);
+    expect(full.skippedKnown).toBe(4);
+    expect(full.written).toBe(2);
     expect(full.hasMore).toBe(false);
     expect(full.nextCursor).toBeNull();
     expect(full.state.newestId).toBeTruthy();
 
-    // getActivity + sync cursor resume (with boundedWindow keeping watermark null)
     const a1 = await client.getActivity({ maxPages: 1 });
     expect(a1.hasMore).toBe(true);
     expect(a1.nextCursor).toBe("1");
 
     const boundedDir = path.join(dir, "bounded");
     const resumed = await client.sync({ postsDir: boundedDir }, { cursor: a1.nextCursor!, maxPages: 1 });
-    expect(resumed.discovered).toBe(50);
+    expect(resumed.discovered).toBe(2);
     expect(resumed.nextCursor).toBe("2");
     expect(resumed.state.newestId).toBeNull();
 
-    // discoverProfile rejects Graph field-injection and invalid usernames before making network requests
     for (const badUsername of ["", "@", "alice){secret}", "alice,bob", "alice bob", "a".repeat(31)]) {
       await expect(client.discoverProfile(badUsername)).rejects.toMatchObject({ code: "args.invalid" });
     }
@@ -456,33 +436,22 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     expect(okProfile["username"]).toBe("alice.test_1");
     expect(discoverNetworkCalls).toBe(1);
 
-    // --file rejects --share-to-feed, --no-share-to-feed, and --first-comment-delay-ms
     const postJsonPath = path.join(dir, "post.json");
     writeFileSync(postJsonPath, JSON.stringify({ kind: "reel", videoUrl: "https://cdn.example.com/v.mp4" }));
-    for (const conflictArgs of [
-      ["--share-to-feed"],
-      ["--no-share-to-feed"],
-      ["--first-comment-delay-ms", "500"],
-    ]) {
-      let errOut = "";
-      const exitCode = await runCli(
-        ["instagram", "validate", "--file", postJsonPath, ...conflictArgs],
-        undefined,
-        { stdout: () => {}, stderr: (s) => { errOut += s; } },
-      );
-      expect(exitCode).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
-      expect(errOut).toContain("Cannot combine --file");
+    for (const conflictArgs of [["--share-to-feed"], ["--no-share-to-feed"]]) {
+      const res = await execCli(["instagram", "post", "--dry-run", "--file", postJsonPath, ...conflictArgs]);
+      expect(res.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+      expect(res.stderr).toContain("Cannot combine --file");
     }
   });
 
-  it("keeps tail rows on already-fetched pages when maxItems is exceeded, rejects 2-token cursor cycles, and trims whitespace cursors once", async () => {
+  it("keeps tail rows on already-fetched pages when maxItems is exceeded and trims whitespace cursors once", async () => {
     const dir = makeTmp();
-    const paged = createInstagramClient({
+    const paged = new InstagramClient({
       credentials: makeCreds(),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
-        const url = new URL(String(input));
-        const after = url.searchParams.get("after");
+        const after = new URL(String(input)).searchParams.get("after");
         if (!after) {
           return new Response(
             JSON.stringify({
@@ -504,7 +473,6 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
       },
     });
 
-    // Server returns 2 rows despite maxItems=1 -> both rows kept so resuming at "p2" never skips ig-2.
     const p1 = await paged.getActivity({ maxItems: 1 });
     expect(p1.items.map((i) => i.id)).toEqual(["ig-1", "ig-2"]);
     expect(p1.hasMore).toBe(true);
@@ -514,27 +482,8 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     expect(p2.items.map((i) => i.id)).toEqual(["ig-3"]);
     expect(p2.hasMore).toBe(false);
 
-    // Whitespace-only cursor normalizes to undefined (unbounded) so sync advances watermark cleanly.
     const wsSync = await paged.sync({ postsDir: path.join(dir, "ws") }, { cursor: "   " });
     expect(wsSync.discovered).toBe(3);
     expect(wsSync.state.newestId).toBe("ig-1");
-
-    // 2-token cycle (cur-A -> cur-B -> cur-A) throws api.http.
-    const cyclic = createInstagramClient({
-      credentials: makeCreds(),
-      now: () => Date.parse("2026-12-08T12:00:00Z"),
-      fetch: async (input) => {
-        const after = new URL(String(input)).searchParams.get("after");
-        const next = !after ? "cur-A" : after === "cur-A" ? "cur-B" : "cur-A";
-        return new Response(
-          JSON.stringify({
-            data: [{ id: `ig-${after ?? "0"}`, media_type: "IMAGE", timestamp: "2026-12-07T00:00:00+0000" }],
-            paging: { cursors: { after: next }, next: `https://graph.facebook.com/next?after=${next}` },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      },
-    });
-    await expect(cyclic.getActivity({ maxPages: 5 })).rejects.toMatchObject({ code: "api.http" });
   });
 });

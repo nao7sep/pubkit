@@ -1,26 +1,13 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { CLI_EXIT_CODES, isPubKitError, type XCredentials } from "../../../src/core/index.ts";
-import { runCli } from "../../../src/cli.ts";
-import { createXClient } from "../../../src/platforms/x/index.ts";
+import { XClient } from "../../../src/platforms/x/index.ts";
+import { execCli, useTempDirs, withMockGlobalFetch } from "../../helpers.ts";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-x-client-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-x-client-");
+const makeTempDir = async (): Promise<string> => makeTmp();
 
 const SAMPLE_CREDS: XCredentials = {
   format: "pubkit/x-credentials@1",
@@ -42,7 +29,7 @@ describe("XClient publishing, threads, and entity decoding", () => {
       .toFile(imgFile);
 
     const calls: Array<{ method: string; url: string }> = [];
-    const client = createXClient({
+    const client = new XClient({
       credentials: SAMPLE_CREDS,
       sleep: async () => {},
       fetch: async (input, init) => {
@@ -122,7 +109,7 @@ describe("XClient publishing, threads, and entity decoding", () => {
 
   it("pre-validates entire thread before posting item 0 and returns partial receipt on mid-thread failure", async () => {
     let postAttempts = 0;
-    const client = createXClient({
+    const client = new XClient({
       credentials: SAMPLE_CREDS,
       sleep: async () => {},
       fetch: async () => {
@@ -164,7 +151,7 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
     let mediaDownloads = 0;
     let likeCount = 0;
 
-    const client = createXClient({
+    const client = new XClient({
       credentials: SAMPLE_CREDS,
       now: () => Date.parse("2026-12-08T12:00:00.000Z"),
       fetch: async (input) => {
@@ -274,18 +261,13 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
     expect(meta1After.publicMetrics.likeCount).toBe(1);
   });
 
-  it("runs `pubkit x validate` through the real CLI router", async () => {
-    let stdout = "";
-    const code = await runCli(["x", "validate", "--text", "テスト投稿", "--compact"], undefined, {
-      stdout: (s) => {
-        stdout += s;
-      },
-      stderr: () => {},
-    });
-    expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-    const parsed = JSON.parse(stdout) as { valid: boolean; metrics: { weightedLength: number } };
-    expect(parsed.valid).toBe(true);
-    expect(parsed.metrics.weightedLength).toBe(10);
+  it("runs `pubkit x post --dry-run` through the real CLI router", async () => {
+    const res = await execCli(["x", "post", "--dry-run", "--text", "テスト投稿", "--compact"]);
+    expect(res.code).toBe(CLI_EXIT_CODES.SUCCESS);
+    const parsed = JSON.parse(res.stdout) as { dryRun: boolean; validation: { valid: boolean; metrics: { weightedLength: number } } };
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.validation.valid).toBe(true);
+    expect(parsed.validation.metrics.weightedLength).toBe(10);
   });
 
   it("returns CLI_EXIT_CODES.PARTIAL_FAILURE when `x refresh-metrics` encounters missing tweets or partial API errors", async () => {
@@ -294,29 +276,30 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
     const postsDir = path.join(dir, "posts");
     await writeFile(credsPath, JSON.stringify(SAMPLE_CREDS));
 
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          data: [],
-          errors: [{ resource_id: "999999", title: "Not Found Error", detail: "Could not find tweet" }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
-
-    try {
-      const out: string[] = [];
-      const code = await runCli(
-        ["x", "refresh-metrics", "999999", "--credentials", credsPath, "--posts-dir", postsDir],
-        undefined,
-        { stdout: (s) => out.push(s), stderr: () => {} },
-      );
-      expect(code).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
-      const parsed = JSON.parse(out.join(""));
-      expect(parsed.notFoundIds).toEqual(["999999"]);
-      expect(parsed.errors).toHaveLength(1);
-    } finally {
-      globalThis.fetch = origFetch;
-    }
+    await withMockGlobalFetch(
+      (async () =>
+        new Response(
+          JSON.stringify({
+            data: [],
+            errors: [{ resource_id: "999999", title: "Not Found Error", detail: "Could not find tweet" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch,
+      async () => {
+        const res = await execCli([
+          "x",
+          "refresh-metrics",
+          "999999",
+          "--credentials",
+          credsPath,
+          "--posts-dir",
+          postsDir,
+        ]);
+        expect(res.code).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
+        const parsed = JSON.parse(res.stdout);
+        expect(parsed.notFoundIds).toEqual(["999999"]);
+        expect(parsed.errors).toHaveLength(1);
+      },
+    );
   });
 });

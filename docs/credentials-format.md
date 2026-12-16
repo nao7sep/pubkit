@@ -22,7 +22,6 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
     "userId": "1234567890"
   },
   "app": {
-    "owner": "example",
     "bearerToken": "obf:..."
   },
   "oauth1": {
@@ -35,7 +34,7 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
 ```
 
 - `account` (optional): `username` and `userId` (64-bit Snowflake string).
-- `app` (optional): `owner` (app billing owner handle) and `bearerToken` (used for `search --archive` and as a fallback for public read-only endpoints such as `search`, `get`, `list-tweets`, and `resolve-user` when `oauth1` is absent).
+- `app` (optional): `bearerToken` (used for `search --archive` and as a fallback for public read-only endpoints such as `search`, `get`, `list-tweets`, and `resolve-user` when `oauth1` is absent).
 - `oauth1` (optional): complete 4-tuple (`consumerKey`, `consumerSecret`, `accessToken`, `accessTokenSecret`) for OAuth 1.0a user-context calls (`me`, `post`, `thread`, `media/upload`, `media/metadata`, `delete`, `sync`, `refresh-metrics`) and default signing for `search` (recent), `get`, `list-tweets`, and `resolve-user` when present.
 
 ## Bluesky (`pubkit/bluesky-credentials@1`)
@@ -74,17 +73,7 @@ At least one auth block (`app.bearerToken` or `oauth1`) must be present.
   "auth": {
     "accessToken": "obf:...",
     "issuedAt": "2026-12-08T00:00:00Z",
-    "expiresAt": "2027-02-06T00:00:00Z",
-    "scopes": [
-      "threads_basic",
-      "threads_content_publish",
-      "threads_read_replies",
-      "threads_manage_replies",
-      "threads_manage_insights",
-      "threads_delete",
-      "threads_keyword_search",
-      "threads_profile_discovery"
-    ]
+    "expiresAt": "2027-02-06T00:00:00Z"
   }
 }
 ```
@@ -102,28 +91,13 @@ Uses Meta's Facebook Login Instagram Graph API (`graph.facebook.com` + `rupload.
   "format": "pubkit/instagram-credentials@1",
   "account": {
     "username": "example",
-    "igUserId": "17841400000000000",
-    "facebookPageId": "1234567890"
-  },
-  "app": {
-    "appId": "1234567890",
-    "appSecret": "obf:..."
+    "igUserId": "17841400000000000"
   },
   "auth": {
-    "accessToken": "obf:...",
-    "scopes": [
-      "instagram_basic",
-      "instagram_content_publish",
-      "instagram_manage_comments",
-      "instagram_manage_insights",
-      "instagram_manage_contents",
-      "pages_show_list",
-      "pages_read_engagement"
-    ]
+    "accessToken": "obf:..."
   }
 }
 ```
 
 - `account.igUserId` (required): Instagram Professional account numeric ID string.
-- `account.facebookPageId` (optional metadata): linked Facebook Page ID.
 - `auth.accessToken` (required): Facebook Login Graph API access token (Page or Business Manager System User token).

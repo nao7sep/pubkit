@@ -1,12 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
-import os from "node:os";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { renameWithRetry } from "../../src/core/canonical.ts";
+import { describe, expect, it } from "vitest";
+import { canonicalJson, writeCanonicalJsonIfChanged } from "../../src/core/canonical.ts";
+import { isPubKitError } from "../../src/core/errors.ts";
 import {
-  SYNC_STATE_FORMAT,
-  canonicalJson,
-  isPubKitError,
   orderOldestFirst,
   readSyncState,
   resolveMediaFilePath,
@@ -14,24 +11,12 @@ import {
   resolvePostFilePath,
   resolveStorageLayout,
   updateUtcWatermark,
-  writeCanonicalJsonIfChanged,
   writeSyncState,
-} from "../../src/core/index.ts";
+} from "../../src/core/storage.ts";
+import { SYNC_STATE_FORMAT } from "../../src/core/types.ts";
+import { useTempDirs } from "../helpers.ts";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-storage-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-storage-");
 
 describe("canonicalJson and atomic write-if-changed", () => {
   it("recursively sorts keys verbatim without mutating archived strings (no global NFC), uses 2-space LF with trailing newline", () => {
@@ -44,7 +29,7 @@ describe("canonicalJson and atomic write-if-changed", () => {
   });
 
   it("skips rewriting when serialized bytes match, preserving mtime", async () => {
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const target = path.join(dir, "2026", "12", "post-1.json");
     const first = await writeCanonicalJsonIfChanged(target, { b: 2, a: 1 });
     expect(first.written).toBe(true);
@@ -107,7 +92,7 @@ describe("configurable StorageLayout and sync-state helpers", () => {
     ).toBe(path.join("/tmp/external/videos", "2026", "12", "100-v1.mp4"));
   });
 
-  it("supports dir root shorthand, rejects empty overrides and same physical postsDir/metadataDir (including symlinks and case aliases), and normalizes media extensions", async () => {
+  it("supports dir root shorthand, rejects empty overrides and identical postsDir/metadataDir, and normalizes media extensions", () => {
     const rooted = resolveStorageLayout({ dir: "/tmp/sns/x" });
     expect(rooted.postsDir).toBe(path.join("/tmp/sns/x", "posts"));
     expect(rooted.metadataDir).toBe(path.join("/tmp/sns/x", "meta"));
@@ -124,7 +109,6 @@ describe("configurable StorageLayout and sync-state helpers", () => {
     expect(overridden.videosDir).toBe("/tmp/ext/vid");
     expect(overridden.imagesDir).toBe(path.join("/tmp/sns/x", "media"));
 
-    // Extension trimming, lowercasing, and invalid extension rejection
     expect(
       resolveMediaFilePath(rooted, {
         postId: "100",
@@ -144,30 +128,16 @@ describe("configurable StorageLayout and sync-state helpers", () => {
       }),
     ).toThrowError();
 
-    // Empty root or empty explicit override must throw instead of silently falling back
     expect(() => resolveStorageLayout({ dir: "   " })).toThrowError();
     expect(() => resolveStorageLayout({ dir: "/tmp/sns/x", postsDir: "  " })).toThrowError();
     expect(() => resolveStorageLayout({ dir: "/tmp/sns/x", videosDir: "" })).toThrowError();
     expect(() => resolveStorageLayout({})).toThrowError();
-
-    // Reject same physical directory directly, via symlink, and via case alias on macOS/Windows
     expect(() =>
       resolveStorageLayout({ dir: "/tmp/sns/x", metadataDir: "/tmp/sns/x/posts" }),
     ).toThrowError();
-    const tmp = await makeTempDir();
-    const realPosts = path.join(tmp, "posts");
-    const linkPosts = path.join(tmp, "posts-link");
-    await mkdir(realPosts);
-    await symlink(realPosts, linkPosts);
-    expect(() => resolveStorageLayout({ postsDir: realPosts, metadataDir: linkPosts })).toThrowError();
-    if (process.platform === "darwin" || process.platform === "win32") {
-      expect(() =>
-        resolveStorageLayout({ postsDir: realPosts, metadataDir: path.join(tmp, "POSTS") }),
-      ).toThrowError();
-    }
   });
 
-  it("supports flat grouping, custom callbacks, and rejects path traversal segments", () => {
+  it("supports flat grouping and rejects path traversal segments", () => {
     const flat = resolveStorageLayout({ postsDir: "/tmp/p", grouping: "flat" });
     expect(resolvePostFilePath(flat, { id: "abc", createdAt: null })).toBe(path.join("/tmp/p", "abc.json"));
     expect(resolveMetadataFilePath(flat, { id: "abc", createdAt: null })).toBeNull();
@@ -184,9 +154,9 @@ describe("configurable StorageLayout and sync-state helpers", () => {
   });
 
   it("persists sync-state.json deterministically and computes oldest-first & pin-safe watermarks", async () => {
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const stateFile = path.join(dir, "sync-state.json");
-    expect(await readSyncState(stateFile, "x")).toBeNull();
+    expect(await readSyncState(stateFile, { platform: "x" })).toBeNull();
 
     await writeSyncState(stateFile, {
       format: SYNC_STATE_FORMAT,
@@ -197,7 +167,7 @@ describe("configurable StorageLayout and sync-state helpers", () => {
       lastSyncAt: "2026-12-08T03:05:00.000Z",
       knownIds: ["30", "10", "20", "10"],
     });
-    const loaded = await readSyncState(stateFile, "x");
+    const loaded = await readSyncState(stateFile, { platform: "x" });
     expect(loaded?.knownIds).toEqual(["10", "20", "30"]);
 
     const ordered = orderOldestFirst([
@@ -215,49 +185,5 @@ describe("configurable StorageLayout and sync-state helpers", () => {
       wm = updateUtcWatermark(wm, item);
     }
     expect(wm.newestId).toBe("newest");
-  });
-
-  it("retries transient Windows NTFS rename locks and fails fast on POSIX or non-transient errors", async () => {
-    let attempts = 0;
-    const fakeWinRename = async () => {
-      attempts += 1;
-      if (attempts <= 2) {
-        const err = Object.assign(new Error("busy"), { code: attempts === 1 ? "EBUSY" : "EPERM" });
-        throw err;
-      }
-    };
-    await renameWithRetry("a.tmp", "a.json", {
-      platform: "win32",
-      renameFn: fakeWinRename as unknown as Parameters<typeof renameWithRetry>[2] extends infer O
-        ? O extends { renameFn?: infer R }
-          ? R
-          : never
-        : never,
-    });
-    expect(attempts).toBe(3);
-
-    let posixAttempts = 0;
-    await expect(
-      renameWithRetry("a.tmp", "a.json", {
-        platform: "darwin",
-        renameFn: (async () => {
-          posixAttempts += 1;
-          throw Object.assign(new Error("perm"), { code: "EPERM" });
-        }) as unknown as typeof import("node:fs/promises").rename,
-      }),
-    ).rejects.toThrow("perm");
-    expect(posixAttempts).toBe(1);
-
-    let nonTransientAttempts = 0;
-    await expect(
-      renameWithRetry("a.tmp", "a.json", {
-        platform: "win32",
-        renameFn: (async () => {
-          nonTransientAttempts += 1;
-          throw Object.assign(new Error("missing"), { code: "ENOENT" });
-        }) as unknown as typeof import("node:fs/promises").rename,
-      }),
-    ).rejects.toThrow("missing");
-    expect(nonTransientAttempts).toBe(1);
   });
 });

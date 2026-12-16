@@ -3,14 +3,8 @@
  * emoji UTF-8 byte length quirk, 5-unique-link cap, topic_tag syntax, and input field validation.
  */
 
-import {
-  normalizeText,
-  segmentGraphemes,
-  trimUrlTrailingPunct,
-  utf8ByteLength,
-  type ValidationIssue,
-  type ValidationResult,
-} from "../../core/index.ts";
+import { normalizeText, segmentGraphemes, trimUrlTrailingPunct, utf8ByteLength } from "../../core/text.ts";
+import type { ValidationIssue, ValidationResult } from "../../core/types.ts";
 import type { ThreadsMediaType, ThreadsPostInput } from "./types.ts";
 
 export const THREADS_MAX_TEXT_LENGTH = 500;

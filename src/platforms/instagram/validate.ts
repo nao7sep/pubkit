@@ -5,11 +5,8 @@
  */
 
 import { statSync } from "node:fs";
-import {
-  normalizeText,
-  type ValidationIssue,
-  type ValidationResult,
-} from "../../core/index.ts";
+import { normalizeText } from "../../core/text.ts";
+import type { ValidationIssue, ValidationResult } from "../../core/types.ts";
 import type {
   InstagramMediaDimensions,
   InstagramPostInput,
@@ -193,7 +190,6 @@ export function validateInstagramPost(
 ): ValidationResult {
   const issues: ValidationIssue[] = [];
   const checkFiles = options.checkFiles ?? true;
-  const hashtagPolicy = options.hashtagPolicy ?? "warn-5";
 
   if (input.rawMedia !== undefined && typeof input.rawMedia !== "boolean") {
     issues.push({
@@ -243,9 +239,9 @@ export function validateInstagramPost(
       field: "caption",
       message: `Caption contains ${hashtags.length} hashtags (hard limit is ${IG_HARD_MAX_HASHTAGS}).`,
     });
-  } else if (hashtags.length > IG_SOFT_MAX_HASHTAGS && hashtagPolicy !== "legacy-30") {
+  } else if (hashtags.length > IG_SOFT_MAX_HASHTAGS) {
     issues.push({
-      severity: hashtagPolicy === "strict-5" ? "error" : "warning",
+      severity: "warning",
       code: "instagram.hashtags.maxFiveRollout",
       field: "caption",
       message: `Caption contains ${hashtags.length} hashtags; Instagram enforces a 5-hashtag cap on many accounts.`,

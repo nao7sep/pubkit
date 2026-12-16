@@ -3,7 +3,6 @@
  * persistence, and shared oldest-to-newest gap-free / pin-safe watermark helpers.
  */
 
-import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { isRecord } from "appkit-ts/core";
 import {
@@ -28,45 +27,12 @@ import {
 const UNSAFE_CHAR_RE = /[/\\\0-\x1f]/;
 const SAFE_EXT_RE = /^[a-z0-9]+$/;
 
-/**
- * Resolves a directory path through symlinks at its nearest existing ancestor so symlinked
- * roots (such as `/tmp` vs `/private/tmp`) compare equal even before leaf directories exist.
- */
-function canonicalizeDirPath(dirPath: string): string {
-  const abs = path.resolve(dirPath);
-  const tail: string[] = [];
-  let cursor = abs;
-  while (true) {
-    try {
-      const real = realpathSync(cursor);
-      const joined = tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-      return process.platform === "darwin" || process.platform === "win32"
-        ? joined.toLowerCase()
-        : joined;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        return process.platform === "darwin" || process.platform === "win32"
-          ? abs.toLowerCase()
-          : abs;
-      }
-      tail.push(path.basename(cursor));
-      cursor = parent;
-    }
-  }
-}
-
-export function areSamePhysicalDir(dirA: string, dirB: string): boolean {
-  try {
-    const statA = statSync(dirA);
-    const statB = statSync(dirB);
-    if (statA.dev === statB.dev && statA.ino === statB.ino && statA.ino !== 0) {
-      return true;
-    }
-  } catch {
-    // One or both directories do not exist yet; fall through to ancestor-realpath comparison.
-  }
-  return canonicalizeDirPath(dirA) === canonicalizeDirPath(dirB);
+function areSameDirPath(dirA: string, dirB: string): boolean {
+  const a = path.resolve(dirA);
+  const b = path.resolve(dirB);
+  return process.platform === "darwin" || process.platform === "win32"
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
 }
 
 function optionalNonEmptyDir(name: string, value: string | undefined): string | undefined {
@@ -109,7 +75,7 @@ export function resolveStorageLayout(layout: StorageLayout): ResolvedStorageLayo
     throw new PubKitError("args.invalid", "StorageLayout requires a non-empty dir or postsDir.");
   }
   const metadataDir = explicitMetadataDir ?? (rootDir ? path.join(rootDir, "meta") : undefined);
-  if (metadataDir && areSamePhysicalDir(postsDir, metadataDir)) {
+  if (metadataDir && areSameDirPath(postsDir, metadataDir)) {
     throw new PubKitError(
       "args.invalid",
       "StorageLayout metadataDir and postsDir must be distinct directories.",
@@ -165,12 +131,6 @@ export function resolveMetadataFilePath(
   if (!layout.metadataDir) {
     return null;
   }
-  if (areSamePhysicalDir(layout.postsDir, layout.metadataDir)) {
-    throw new PubKitError(
-      "args.invalid",
-      "StorageLayout metadataDir and postsDir must be distinct directories.",
-    );
-  }
   const id = assertSafeSegment("postId", ctx.id);
   const sub = scopePrefix(ctx.scope);
   if (layout.grouping === "flat") {
@@ -213,11 +173,8 @@ export interface ReadSyncStateOptions {
 
 export async function readSyncState(
   stateFile: string,
-  expected?: PlatformId | ReadSyncStateOptions,
+  opts: ReadSyncStateOptions = {},
 ): Promise<SyncState | null> {
-  const opts: ReadSyncStateOptions =
-    typeof expected === "string" ? { platform: expected } : (expected ?? {});
-
   const obj = await readJsonObjectOrNull(stateFile);
   if (!obj) return null;
 

@@ -3,23 +3,20 @@
  * batch metrics (with active 30-day private-metric guard), curation, and archive sync.
  */
 
+import { collectCredentialSecrets } from "../../core/credentials.ts";
+import { PubKitError } from "../../core/errors.ts";
+import { HttpTransport } from "../../core/http.ts";
+import { paginateCursor, runThreadLoop } from "../../core/loops.ts";
+import { sleep as defaultSleep } from "../../core/sleep.ts";
+import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
-  HttpTransport,
-  PubKitError,
   archiveMediaList,
-  collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
-  normalizeUtcTimestamp,
   persistRefreshedMetrics,
-  readSyncState,
-  resolveStorageLayout,
   runArchiveSync,
-  sleep as defaultSleep,
-  type StorageLayout,
-  type SyncItemError,
-  type ThreadReceipt,
-  type ValidationResult,
-} from "../../core/index.ts";
+} from "../../core/sync-runner.ts";
+import { normalizeUtcTimestamp } from "../../core/text.ts";
+import type { StorageLayout, SyncItemError, ThreadReceipt } from "../../core/types.ts";
 import { XAuthProvider, type XAuthCapability } from "./auth.ts";
 import { pickDownloadUrlAndExt, uploadXMedia } from "./media.ts";
 import {
@@ -49,7 +46,7 @@ import type {
 } from "./types.ts";
 import { validateXPost, validateXSearchQuery } from "./validate.ts";
 
-const DEFAULT_X_BASE_URL = "https://api.x.com";
+const X_BASE_URL = "https://api.x.com";
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 const BASE_TWEET_FIELDS = [
@@ -79,7 +76,6 @@ function requireTimestamp(value: string | undefined, name: string): string | und
 }
 
 export class XClient {
-  private readonly baseUrl: string;
   private readonly credentials: XClientOptions["credentials"];
   private readonly http: HttpTransport;
   private readonly auth: XAuthProvider;
@@ -90,7 +86,6 @@ export class XClient {
   private cachedMe: XUserRecord | null = null;
 
   constructor(options: XClientOptions) {
-    this.baseUrl = (options.baseUrl ?? DEFAULT_X_BASE_URL).replace(/\/+$/, "");
     this.credentials = options.credentials;
     this.logger = options.logger;
     this.uploadTimeoutMs = options.timeoutMs ?? 120_000;
@@ -109,29 +104,6 @@ export class XClient {
       credentials: options.credentials,
       now: this.now,
     });
-  }
-
-  validatePost(input: XPostInput, options?: { checkFiles?: boolean }): ValidationResult {
-    return validateXPost(input, options);
-  }
-
-  validateThread(items: readonly XPostInput[], options?: { checkFiles?: boolean }): {
-    valid: boolean;
-    results: ValidationResult[];
-    totalEstimatedCostUsd: number;
-  } {
-    if (items.length === 0) {
-      throw new PubKitError("args.invalid", "Thread requires at least one post item.");
-    }
-    const results = items.map((item) => validateXPost(item, options));
-    const totalEstimatedCostUsd = Number(
-      results.reduce((acc, r) => acc + (r.estimatedCostUsd ?? 0), 0).toFixed(4),
-    );
-    return {
-      valid: results.every((r) => r.valid),
-      results,
-      totalEstimatedCostUsd,
-    };
   }
 
   private async apiJson<T>(
@@ -164,7 +136,7 @@ export class XClient {
     if (this.cachedMe) return this.cachedMe;
     const { data } = await this.apiJson<{ data?: Record<string, unknown> }>(
       "GET",
-      `${this.baseUrl}/2/users/me?user.fields=public_metrics,verified,verified_type`,
+      `${X_BASE_URL}/2/users/me?user.fields=public_metrics,verified,verified_type`,
       "user-any",
       { signal },
     );
@@ -183,7 +155,7 @@ export class XClient {
     const out: XUserRecord[] = [];
     for (let i = 0; i < clean.length; i += 100) {
       const chunk = clean.slice(i, i + 100);
-      const url = `${this.baseUrl}/2/users/by?usernames=${encodeURIComponent(chunk.join(","))}&user.fields=public_metrics,verified,verified_type`;
+      const url = `${X_BASE_URL}/2/users/by?usernames=${encodeURIComponent(chunk.join(","))}&user.fields=public_metrics,verified,verified_type`;
       const { data } = await this.apiJson<{ data?: Array<Record<string, unknown>> }>("GET", url, "read-any", {
         signal,
       });
@@ -210,7 +182,7 @@ export class XClient {
     if (input.media && input.media.length > 0) {
       for (const item of input.media) {
         const up = await uploadXMedia(item, {
-          baseUrl: this.baseUrl,
+          baseUrl: X_BASE_URL,
           http: this.http,
           auth: this.auth,
           classifyError: (s, d, rl) => classifyXHttpError(s, d, this.http.getSecrets(), rl),
@@ -252,7 +224,7 @@ export class XClient {
 
     const { data } = await this.apiJson<{ data?: { id: string; text: string } }>(
       "POST",
-      `${this.baseUrl}/2/tweets`,
+      `${X_BASE_URL}/2/tweets`,
       "user-any",
       { body: payload, signal },
     );
@@ -278,56 +250,21 @@ export class XClient {
     items: readonly XPostInput[],
     options: XThreadOptions = {},
   ): Promise<ThreadReceipt<XPostRecord>> {
-    const preflight = this.validateThread(items, { checkFiles: true });
-    if (!preflight.valid) {
-      const errors = preflight.results.flatMap((r, idx) =>
-        r.issues.filter((i) => i.severity === "error").map((i) => `[item ${idx}] ${i.message}`),
-      );
-      throw new PubKitError(
-        "validation.failed",
-        `X thread validation failed before posting item 0: ${errors.join("; ")}`,
-        { details: { results: preflight.results } },
-      );
-    }
-
-    const delayMs = options.delayMs ?? 1_000;
-    const completed: ThreadReceipt<XPostRecord>["completed"] = [];
-    let parentId: string | undefined = items[0]!.replyToId;
-
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i]!;
-      const effective: XPostInput = parentId ? { ...item, replyToId: parentId } : item;
-      try {
-        if (i > 0 && delayMs > 0) {
-          await this.sleep(delayMs, options.signal);
-        }
-        const created = await this.post(effective, options.signal);
-        completed.push({ index: i, result: created });
-        parentId = created.id;
-      } catch (err) {
-        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
-        this.logger?.error(
-          "x.thread.failed",
-          `X thread failed at item ${i} (${completed.length} already published)`,
-          { failed_index: i, completed_count: completed.length, code: pkErr.code },
-          pkErr,
-        );
-        return {
-          ok: false,
-          partial: completed.length > 0,
-          completed,
-          failedIndex: i,
-          error: {
-            code: pkErr.code,
-            message: pkErr.message,
-            ...(pkErr.httpStatus !== undefined ? { httpStatus: pkErr.httpStatus } : {}),
-            ...(pkErr.rateLimit ? { rateLimit: pkErr.rateLimit } : {}),
-          },
-        };
-      }
-    }
-
-    return { ok: true, partial: false, completed };
+    return runThreadLoop({
+      platform: "x",
+      platformLabel: "X",
+      items,
+      validateItem: (item) => validateXPost(item, { checkFiles: true }),
+      buildEffectiveItem: (item, index, completed) => {
+        const parentId = index === 0 ? item.replyToId : completed[index - 1]!.result.id;
+        return parentId ? { ...item, replyToId: parentId } : item;
+      },
+      publishItem: (item, signal) => this.post(item, signal),
+      delayMs: options.delayMs ?? 1_000,
+      sleep: this.sleep,
+      logger: this.logger,
+      signal: options.signal,
+    });
   }
 
   async delete(id: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
@@ -337,7 +274,7 @@ export class XClient {
     }
     const { data } = await this.apiJson<{ data?: { deleted?: boolean } }>(
       "DELETE",
-      `${this.baseUrl}/2/tweets/${encodeURIComponent(cleanId)}`,
+      `${X_BASE_URL}/2/tweets/${encodeURIComponent(cleanId)}`,
       "user-any",
       { signal },
     );
@@ -408,7 +345,7 @@ export class XClient {
       const capability: XAuthCapability = requestPrivate ? "user-any" : "read-any";
       const { data, rateLimit } = await this.apiJson<Record<string, unknown>>(
         "GET",
-        `${this.baseUrl}/2/tweets?${params.toString()}`,
+        `${X_BASE_URL}/2/tweets?${params.toString()}`,
         capability,
         { signal: options.signal },
       );
@@ -442,76 +379,58 @@ export class XClient {
     cursor?: string;
     baseQuery: Record<string, string>;
     includeMedia?: boolean;
-    includeTypes?: Set<string> | null;
     usernameHint?: string;
     signal?: AbortSignal;
   }): Promise<XActivityResult> {
-    const items: XPostRecord[] = [];
     const errors: XPartialApiError[] = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined = params.cursor;
-    let pagesFetched = 0;
     let newestId: string | null = null;
-    let lastRateLimit: XActivityResult["rateLimit"];
-    let hasMore = false;
 
-    while (pagesFetched < params.maxPages && items.length < params.maxItems) {
-      const remaining = params.maxItems - items.length;
-      const pageSize = Math.max(params.minPageSize, Math.min(100, remaining));
-      const sp = new URLSearchParams({
-        ...params.baseQuery,
-        max_results: String(pageSize),
-      });
-      if (params.includeMedia) {
-        sp.set("expansions", "attachments.media_keys");
-        sp.set("media.fields", MEDIA_FIELDS);
-      }
-      if (cursor) sp.set(params.tokenParam, cursor);
+    const paged = await paginateCursor<XPostRecord, XPostRecord>({
+      maxPages: params.maxPages,
+      maxItems: params.maxItems,
+      initialCursor: params.cursor,
+      stopOnEmptyRows: true,
+      label: "X",
+      fetchPage: async ({ cursor, remaining, pageNumber }) => {
+        const pageSize = Math.max(params.minPageSize, Math.min(100, remaining));
+        const sp = new URLSearchParams({
+          ...params.baseQuery,
+          max_results: String(pageSize),
+        });
+        if (params.includeMedia) {
+          sp.set("expansions", "attachments.media_keys");
+          sp.set("media.fields", MEDIA_FIELDS);
+        }
+        if (cursor) sp.set(params.tokenParam, cursor);
 
-      const { data, rateLimit } = await this.apiJson<Record<string, unknown>>(
-        "GET",
-        `${params.endpoint}?${sp.toString()}`,
-        params.capability,
-        { signal: params.signal },
-      );
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-      errors.push(...parsePartialErrors(data));
+        const { data, rateLimit } = await this.apiJson<Record<string, unknown>>(
+          "GET",
+          `${params.endpoint}?${sp.toString()}`,
+          params.capability,
+          { signal: params.signal },
+        );
+        errors.push(...parsePartialErrors(data));
 
-      const mediaMap = parseMediaIncludes(data);
-      const rawItems = Array.isArray(data["data"]) ? (data["data"] as Array<Record<string, unknown>>) : [];
-      const meta = data["meta"] as Record<string, unknown> | undefined;
-      if (pagesFetched === 1 && typeof meta?.["newest_id"] === "string") {
-        newestId = meta["newest_id"];
-      }
+        const mediaMap = parseMediaIncludes(data);
+        const rawItems = Array.isArray(data["data"]) ? (data["data"] as Array<Record<string, unknown>>) : [];
+        const meta = data["meta"] as Record<string, unknown> | undefined;
+        if (pageNumber === 1 && typeof meta?.["newest_id"] === "string") {
+          newestId = meta["newest_id"];
+        }
 
-      // Preserve every already-billed tweet returned on this page (never silently discard billed tweets).
-      for (const raw of rawItems) {
-        const rec = normalizeTweet(raw, mediaMap, params.usernameHint);
-        if (seen.has(rec.id)) continue;
-        seen.add(rec.id);
-        if (params.includeTypes && !params.includeTypes.has(rec.kind)) continue;
-        items.push(rec);
-      }
-
-      const nextToken = typeof meta?.["next_token"] === "string" ? meta["next_token"] : undefined;
-      if (!nextToken || rawItems.length === 0) {
-        cursor = undefined;
-        hasMore = false;
-        break;
-      }
-      cursor = nextToken;
-      hasMore = true;
-    }
+        // Preserve every already-billed tweet returned on this page (never silently discard billed tweets).
+        const rows = rawItems.map((raw) => normalizeTweet(raw, mediaMap, params.usernameHint));
+        const nextToken = typeof meta?.["next_token"] === "string" ? meta["next_token"] : undefined;
+        return { rows, nextCursor: nextToken, rateLimit };
+      },
+      mapRow: (row) => row,
+      getKey: (item) => item.id,
+    });
 
     return {
-      items,
+      ...paged,
       errors,
-      newestId: newestId ?? items[0]?.id ?? null,
-      nextCursor: cursor ?? null,
-      hasMore,
-      pagesFetched,
-      rateLimit: lastRateLimit,
+      newestId: newestId ?? paged.items[0]?.id ?? null,
     };
   }
 
@@ -536,7 +455,7 @@ export class XClient {
     }
 
     return this.paginateTweets({
-      endpoint: `${this.baseUrl}/2/users/${encodeURIComponent(userId)}/tweets`,
+      endpoint: `${X_BASE_URL}/2/users/${encodeURIComponent(userId)}/tweets`,
       capability: options.includePrivateMetrics ? "user-any" : "read-any",
       tokenParam: "pagination_token",
       minPageSize: 5,
@@ -545,7 +464,6 @@ export class XClient {
       cursor: options.cursor,
       baseQuery,
       includeMedia: options.includeMedia,
-      includeTypes: options.includeTypes ? new Set(options.includeTypes) : null,
       usernameHint: this.credentials.account?.username,
       signal: options.signal,
     });
@@ -576,7 +494,7 @@ export class XClient {
     }
 
     return this.paginateTweets({
-      endpoint: `${this.baseUrl}${endpoint}`,
+      endpoint: `${X_BASE_URL}${endpoint}`,
       // Full-archive search requires App-Only Bearer when available.
       capability: options.archive ? "app-or-read-any" : "read-any",
       tokenParam: "next_token",
@@ -599,7 +517,7 @@ export class XClient {
       throw new PubKitError("args.invalid", `Invalid X list ID: "${listId}"`);
     }
     return this.paginateTweets({
-      endpoint: `${this.baseUrl}/2/lists/${encodeURIComponent(cleanId)}/tweets`,
+      endpoint: `${X_BASE_URL}/2/lists/${encodeURIComponent(cleanId)}/tweets`,
       capability: "read-any",
       tokenParam: "pagination_token",
       minPageSize: 1,
@@ -890,8 +808,4 @@ export class XClient {
 
     return { checked, updated, unchanged, notFoundIds: allNotFoundIds, errors: allErrors };
   }
-}
-
-export function createXClient(options: XClientOptions): XClient {
-  return new XClient(options);
 }

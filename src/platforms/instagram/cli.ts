@@ -3,29 +3,25 @@
  */
 
 import {
-  CLI_EXIT_CODES,
-  PubKitError,
-  collectCredentialSecrets,
-  loadInstagramCredentials,
-} from "../../core/index.ts";
-import {
   SHARED_STORAGE_OPTIONS,
+  STORAGE_FLAG_NAMES,
   enumOpt,
   intOpt,
   loadJsonFile,
   parseCommandArgs,
-  parseDownloadMediaFlag,
   parseStorage,
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  resolvePlatformClientConfig,
   resolvePlatformCommandHelp,
   type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
+import { loadInstagramCredentials } from "../../core/credentials.ts";
+import { CLI_EXIT_CODES, PubKitError } from "../../core/errors.ts";
 import { InstagramClient } from "./client.ts";
 import type {
-  InstagramHashtagPolicy,
   InstagramPostInput,
   InstagramPostKind,
   InstagramTrialGraduationStrategy,
@@ -38,8 +34,7 @@ Usage:
   pubkit instagram <command> [options]
 
 Commands:
-  validate                    Validate caption, hashtags, JPEG/aspect-ratio, and video limits offline
-  post                        Publish photo, carousel (--file), reel, or trial-reel (--dry-run supported)
+  post                        Publish photo, carousel (--file), reel, or trial-reel (--dry-run validates without sending)
   delete <media-id>           Delete an Instagram media post
   sync                        Idempotent Canonical JSON sync + expiring signed-URL media archival
   refresh-metrics             Refresh post-April 2025 unified views Insights schema
@@ -66,11 +61,9 @@ const IG_FLAG_HELP: Record<string, string> = {
   "alt-text": "--alt-text <text>            Alt text for photo post",
   "trial-strategy": "--trial-strategy <mode>      MANUAL | SS_PERFORMANCE (for trial-reel)",
   "first-comment": "--first-comment <text>       Optional first comment posted after publish",
-  "first-comment-delay-ms": "--first-comment-delay-ms <ms> Delay before posting --first-comment",
   "share-to-feed": "--share-to-feed              Show reel on main profile grid",
   "no-share-to-feed": "--no-share-to-feed           Keep reel off main profile grid",
   file: "--file <post.json>           Path to JSON InstagramPostInput object (required for carousel)",
-  "hashtag-policy": "--hashtag-policy <mode>      warn-5 | strict-5 | legacy-30",
   "raw-media": "--raw-media                  Upload local video bytes untouched (skip metadata stripping)",
   since: "--since <iso-utc|unix>       Start timestamp for account-insights",
   until: "--until <iso-utc|unix>       End timestamp for account-insights",
@@ -78,8 +71,7 @@ const IG_FLAG_HELP: Record<string, string> = {
 };
 
 const IG_COMMAND_HELP: Record<string, CommandHelpSpec> = {
-  validate: { usage: "validate [options]", summary: "Validate caption, hashtags, JPEG/aspect-ratio, and video limits offline" },
-  post: { usage: "post [options]", summary: "Publish photo, carousel (--file), reel, or trial-reel (--dry-run supported)" },
+  post: { usage: "post [options]", summary: "Publish photo, carousel (--file), reel, or trial-reel (--dry-run validates without sending)" },
   delete: { usage: "delete <media-id> [options]", summary: "Delete an Instagram media post" },
   sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON sync + expiring signed-URL media archival" },
   "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [media-id...] [options]", summary: "Refresh post-April 2025 unified views Insights schema" },
@@ -89,7 +81,6 @@ const IG_COMMAND_HELP: Record<string, CommandHelpSpec> = {
 };
 
 const COMMON_FLAGS = ["credentials", "timeout-ms"];
-const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 const POST_FLAGS = [
   "kind",
   "caption",
@@ -101,66 +92,31 @@ const POST_FLAGS = [
   "alt-text",
   "trial-strategy",
   "first-comment",
-  "first-comment-delay-ms",
   "share-to-feed",
   "no-share-to-feed",
   "file",
-  "hashtag-policy",
   "raw-media",
   "no-file-check",
 ];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  validate: new Set(POST_FLAGS),
   post: new Set([...COMMON_FLAGS, ...POST_FLAGS, "dry-run"]),
   delete: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
-  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "cursor", "full-sync", "refresh-existing", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "recent-days"]),
   "account-insights": new Set([...COMMON_FLAGS, "since", "until"]),
   "discover-profile": new Set(COMMON_FLAGS),
   "hashtag-search": new Set([...COMMON_FLAGS, "mode"]),
 };
 
-async function buildClient(
-  values: Record<string, unknown>,
-  hashtagPolicy: InstagramHashtagPolicy | undefined,
-  ctx: PlatformCliContext,
-): Promise<InstagramClient> {
-  const credPath =
-    (typeof values["credentials"] === "string" ? values["credentials"] : undefined) ??
-    process.env["PUBKIT_INSTAGRAM_CREDENTIALS_FILE"];
-  if (!credPath) {
-    throw new PubKitError(
-      "auth.missing",
-      "Instagram credentials file required: pass --credentials <path> or set PUBKIT_INSTAGRAM_CREDENTIALS_FILE.",
-    );
-  }
-  const credentials = await loadInstagramCredentials(credPath, (w) => ctx.writeStderr(`Warning: ${w}`));
-  ctx.logger.addSecrets(collectCredentialSecrets(credentials));
-  const timeoutMs = intOpt(
-    typeof values["timeout-ms"] === "string" ? values["timeout-ms"] : undefined,
-    "timeout-ms",
-    { min: 1 },
-  );
-  return new InstagramClient({ credentials, timeoutMs, hashtagPolicy, logger: ctx.logger });
-}
-
 export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> {
-  const resolved = resolvePlatformCommandHelp(
-    "instagram",
-    ctx,
-    IG_HELP,
-    ALLOWED_FLAGS,
-    IG_COMMAND_HELP,
-    IG_FLAG_HELP,
-  );
+  const resolved = resolvePlatformCommandHelp("instagram", ctx, IG_HELP, ALLOWED_FLAGS, IG_COMMAND_HELP, IG_FLAG_HELP);
   if ("exitCode" in resolved) return resolved.exitCode;
   const { command, rest, allowed } = resolved;
 
   const parsed = parseCommandArgs(rest, {
     credentials: { type: "string" },
     "timeout-ms": { type: "string" },
-    "hashtag-policy": { type: "string" },
     kind: { type: "string" },
     caption: { type: "string" },
     "caption-file": { type: "string" },
@@ -171,7 +127,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     "alt-text": { type: "string" },
     "trial-strategy": { type: "string" },
     "first-comment": { type: "string" },
-    "first-comment-delay-ms": { type: "string" },
     "share-to-feed": { type: "boolean" },
     "no-share-to-feed": { type: "boolean" },
     file: { type: "string" },
@@ -187,7 +142,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
     ...SHARED_STORAGE_OPTIONS,
     "full-sync": { type: "boolean" },
     "refresh-existing": { type: "boolean" },
-    "download-media": { type: "boolean" },
     "no-download-media": { type: "boolean" },
     "hydrate-metrics": { type: "boolean" },
     "recent-days": { type: "string" },
@@ -197,11 +151,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
   const pos = parsed.positionals;
   rejectUnsupportedFlags(v as Record<string, unknown>, allowed, `instagram ${command}`);
 
-  const hashtagPolicy = enumOpt(v["hashtag-policy"], "hashtag-policy", [
-    "warn-5",
-    "strict-5",
-    "legacy-30",
-  ] as const) as InstagramHashtagPolicy | undefined;
   const explicitKind = enumOpt(v.kind, "kind", ["photo", "carousel", "reel", "trial-reel"] as const) as
     | InstagramPostKind
     | undefined;
@@ -224,7 +173,6 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
         "alt-text",
         "trial-strategy",
         "first-comment",
-        "first-comment-delay-ms",
         "share-to-feed",
         "no-share-to-feed",
       ].filter((k) => (v as Record<string, unknown>)[k] !== undefined);
@@ -259,34 +207,28 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       shareToFeed,
       trialGraduationStrategy: trialStrategy,
       firstComment: v["first-comment"],
-      firstCommentDelayMs: intOpt(v["first-comment-delay-ms"], "first-comment-delay-ms"),
       ...(v["raw-media"] ? { rawMedia: true } : {}),
     };
   };
 
-  if (command === "validate") {
-    rejectExtraPositionals(pos, 0, "instagram validate");
-    const input = await buildPostInput();
-    const res = validateInstagramPost(input, {
-      hashtagPolicy,
-      checkFiles: !v["no-file-check"],
-    });
-    ctx.writeStdout(res);
-    return res.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-  }
-
   if (command === "post" && v["dry-run"]) {
     rejectExtraPositionals(pos, 0, "instagram post");
     const input = await buildPostInput();
-    const check = validateInstagramPost(input, {
-      hashtagPolicy,
-      checkFiles: !v["no-file-check"],
-    });
+    const check = validateInstagramPost(input, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, caption: check.normalizedText } });
     return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  const client = await buildClient(v as Record<string, unknown>, hashtagPolicy, ctx);
+  const { credentials, timeoutMs } = await resolvePlatformClientConfig({
+    platform: "instagram",
+    label: "Instagram",
+    envVar: "PUBKIT_INSTAGRAM_CREDENTIALS_FILE",
+    loadCredentials: loadInstagramCredentials,
+    values: v as Record<string, unknown>,
+    ctx,
+  });
+  const client = new InstagramClient({ credentials, timeoutMs, logger: ctx.logger });
+
   switch (command) {
     case "post": {
       rejectExtraPositionals(pos, 0, "instagram post");
@@ -307,7 +249,7 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       const result = await client.sync(storage, {
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
-        downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),
+        downloadMedia: v["no-download-media"] ? false : undefined,
         hydrateMetrics: v["hydrate-metrics"],
         cursor: v.cursor,
         maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
@@ -327,24 +269,21 @@ export async function runInstagramCli(ctx: PlatformCliContext): Promise<number> 
       ctx.writeStdout(result);
       return result.failedIds.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
-    case "account-insights": {
+    case "account-insights":
       rejectExtraPositionals(pos, 0, "instagram account-insights");
       ctx.writeStdout(await client.getAccountInsights({ since: v.since, until: v.until, signal: ctx.signal }));
       return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "discover-profile": {
+    case "discover-profile":
       rejectExtraPositionals(pos, 1, "instagram discover-profile");
       if (!pos[0]) throw new PubKitError("args.invalid", "discover-profile requires <username>.");
       ctx.writeStdout(await client.discoverProfile(pos[0], ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "hashtag-search": {
+    default: {
+      // "hashtag-search"
       rejectExtraPositionals(pos, 1, "instagram hashtag-search");
       if (!pos[0]) throw new PubKitError("args.invalid", "hashtag-search requires <tag>.");
       ctx.writeStdout(await client.hashtagSearch(pos[0], hashtagMode ?? "top", ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
     }
-    default:
-      throw new PubKitError("args.invalid", `Unknown instagram command "${command}". Run "pubkit instagram --help".`);
   }
 }

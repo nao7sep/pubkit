@@ -1,19 +1,22 @@
 /**
  * Shared CLI option parsing, validation, per-command help formatting, stdin reading,
- * JSON loading, storage flags, and thread-receipt exit-code mapping across platform CLIs.
+ * JSON loading, client setup, storage flags, and thread-receipt helpers across platform CLIs.
  */
 
 import { readFile } from "node:fs/promises";
+import { text as readStreamText } from "node:stream/consumers";
 import { parseArgs, type ParseArgsConfig } from "node:util";
-import {
-  CLI_EXIT_CODES,
-  PubKitError,
-  exitCodeForError,
-  fsError,
-  type StorageGrouping,
-  type StorageLayout,
-  type ThreadReceipt,
-} from "./core/index.ts";
+import type { PlatformCliContext } from "./cli.ts";
+import { collectCredentialSecrets, type AnyPlatformCredentials } from "./core/credentials.ts";
+import { CLI_EXIT_CODES, PubKitError, exitCodeForError, fsError, throwIfAborted } from "./core/errors.ts";
+import { SessionStore } from "./core/session-store.ts";
+import type {
+  PlatformId,
+  StorageGrouping,
+  StorageLayout,
+  ThreadReceipt,
+  ValidationResult,
+} from "./core/types.ts";
 
 export const SHARED_STORAGE_OPTIONS = {
   dir: { type: "string" as const },
@@ -25,6 +28,8 @@ export const SHARED_STORAGE_OPTIONS = {
   "videos-dir": { type: "string" as const },
   grouping: { type: "string" as const },
 };
+
+export const STORAGE_FLAG_NAMES = Object.keys(SHARED_STORAGE_OPTIONS);
 
 export const SHARED_FLAG_HELP: Record<string, string> = {
   "timeout-ms": "--timeout-ms <ms>            Per-request HTTP timeout in milliseconds",
@@ -38,7 +43,6 @@ export const SHARED_FLAG_HELP: Record<string, string> = {
   grouping: "--grouping <ym|flat>         Bucket archived files by UTC YYYY/MM (default: ym) or flat",
   "full-sync": "--full-sync                  Walk full timeline window and hydrate missing items only",
   "refresh-existing": "--refresh-existing           Re-fetch and merge already-archived items",
-  "download-media": "--download-media             Download media attachments during sync",
   "no-download-media": "--no-download-media          Skip media binary downloads even when --dir/--media-dir is set",
   "hydrate-metrics": "--hydrate-metrics            Fetch engagement metrics/insights during sync",
   "recent-days": "--recent-days <n>            Only refresh locally synced posts from the last <n> days",
@@ -46,7 +50,6 @@ export const SHARED_FLAG_HELP: Record<string, string> = {
   "max-pages": "--max-pages <n>              Max API pages to fetch per stream",
   "dry-run": "--dry-run                    Validate locally and print normalized input without calling the API",
   "no-file-check": "--no-file-check              Skip local media file existence/size checks during validation",
-  "delay-ms": "--delay-ms <ms>              Delay between consecutive thread posts in milliseconds",
   cursor: "--cursor <token>             Pagination cursor to resume from",
 };
 
@@ -109,7 +112,6 @@ export function resolvePlatformCommandHelp(
   allowedFlags: Record<string, ReadonlySet<string>>,
   commandHelp: Record<string, CommandHelpSpec>,
   flagHelp: Record<string, string>,
-  resolveHelpFlags?: (command: string, allowed: ReadonlySet<string>) => Iterable<string>,
 ): { exitCode: number } | { command: string; rest: string[]; allowed: ReadonlySet<string> } {
   const [command, ...rest] = ctx.args;
   if (!command) {
@@ -129,8 +131,7 @@ export function resolvePlatformCommandHelp(
   const terminatorIdx = rest.indexOf("--");
   const optionTokens = terminatorIdx === -1 ? rest : rest.slice(0, terminatorIdx);
   if (optionTokens.includes("-h") || optionTokens.includes("--help")) {
-    const flags = resolveHelpFlags ? resolveHelpFlags(command, allowed) : allowed;
-    writeHelpText(ctx, formatCommandHelp(platform, command, commandHelp[command]!, flags, flagHelp));
+    writeHelpText(ctx, formatCommandHelp(platform, command, commandHelp[command]!, allowed, flagHelp));
     return { exitCode: CLI_EXIT_CODES.SUCCESS };
   }
 
@@ -225,42 +226,6 @@ export function enumOpt<const T extends readonly string[]>(
   return val as T[number];
 }
 
-async function readStdinAbortable(signal?: AbortSignal): Promise<string> {
-  if (signal?.aborted) {
-    throw new PubKitError("cancelled", "Operation cancelled while reading stdin.");
-  }
-  return new Promise<string>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    const cleanup = () => {
-      process.stdin.off("data", onData);
-      process.stdin.off("end", onEnd);
-      process.stdin.off("error", onError);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const onData = (chunk: Buffer | string) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    };
-    const onEnd = () => {
-      cleanup();
-      resolve(Buffer.concat(chunks).toString("utf8"));
-    };
-    const onError = (err: unknown) => {
-      cleanup();
-      reject(fsError("stdin", "reading standard input", err));
-    };
-    const onAbort = () => {
-      cleanup();
-      process.stdin.pause();
-      reject(new PubKitError("cancelled", "Operation cancelled while reading stdin."));
-    };
-    process.stdin.on("data", onData);
-    process.stdin.once("end", onEnd);
-    process.stdin.once("error", onError);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    process.stdin.resume();
-  });
-}
-
 export async function readTextOption(
   textOpt: string | undefined,
   textFileOpt: string | undefined,
@@ -276,7 +241,15 @@ export async function readTextOption(
       throw new PubKitError("args.invalid", `${names.fileFlag} path cannot be empty.`);
     }
     if (textFileOpt === "-") {
-      return readStdinAbortable(signal);
+      throwIfAborted(signal);
+      try {
+        const result = await readStreamText(process.stdin);
+        throwIfAborted(signal);
+        return result;
+      } catch (cause) {
+        if (cause instanceof PubKitError) throw cause;
+        throw fsError("stdin", "reading standard input", cause);
+      }
     }
     try {
       return await readFile(textFileOpt, "utf8");
@@ -289,7 +262,7 @@ export async function readTextOption(
 
 export async function loadJsonFile(filePath: string): Promise<unknown> {
   if (!filePath.trim()) {
-    throw new PubKitError("args.invalid", "--file path cannot be empty.");
+    throw new PubKitError("args.invalid", "JSON file path cannot be empty.");
   }
   let raw: string;
   try {
@@ -305,6 +278,70 @@ export async function loadJsonFile(filePath: string): Promise<unknown> {
   }
 }
 
+export async function loadThreadFileItems<T extends object>(
+  pos: readonly string[],
+  command: string,
+  rawMedia?: boolean,
+): Promise<T[]> {
+  rejectExtraPositionals(pos, 1, command);
+  const threadFile = pos[0];
+  if (!threadFile) {
+    throw new PubKitError("args.invalid", "thread requires <items.json>.");
+  }
+  const items = await loadJsonFile(threadFile);
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new PubKitError("args.invalid", "Thread file must contain a non-empty JSON array of post objects.");
+  }
+  return (items as T[]).map((item) => (rawMedia ? ({ ...item, rawMedia: true } as T) : item));
+}
+
+export function runThreadDryRun<T>(
+  items: readonly T[],
+  validateItem: (item: T) => ValidationResult,
+  ctx: PlatformCliContext,
+): number {
+  const results = items.map((item) => validateItem(item));
+  const valid = results.every((r) => r.valid);
+  ctx.writeStdout({ dryRun: true, valid, results });
+  return valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+}
+
+export async function resolvePlatformClientConfig<TCreds extends AnyPlatformCredentials>(params: {
+  platform: PlatformId;
+  label: string;
+  envVar: string;
+  loadCredentials: (filePath: string, onWarn?: (message: string) => void) => Promise<TCreds>;
+  values: Record<string, unknown>;
+  ctx: PlatformCliContext;
+  withSession?: boolean;
+}): Promise<{ credentials: TCreds; sessionStore?: SessionStore; timeoutMs?: number }> {
+  const credPath =
+    (typeof params.values["credentials"] === "string" ? params.values["credentials"] : undefined) ??
+    process.env[params.envVar];
+  if (!credPath) {
+    throw new PubKitError(
+      "auth.missing",
+      `${params.label} credentials file required: pass --credentials <path> or set ${params.envVar}.`,
+    );
+  }
+  const onWarn = (w: string) => params.ctx.writeStderr(`Warning: ${w}`);
+  const credentials = await params.loadCredentials(credPath, onWarn);
+  params.ctx.logger.addSecrets(collectCredentialSecrets(credentials));
+  const sessionFile =
+    params.withSession && typeof params.values["session-file"] === "string"
+      ? params.values["session-file"]
+      : undefined;
+  const sessionStore = sessionFile
+    ? new SessionStore({ platform: params.platform, sessionFile, onWarn })
+    : undefined;
+  const timeoutMs = intOpt(
+    typeof params.values["timeout-ms"] === "string" ? params.values["timeout-ms"] : undefined,
+    "timeout-ms",
+    { min: 1 },
+  );
+  return { credentials, sessionStore, timeoutMs };
+}
+
 function nonEmptyFlag(values: Record<string, unknown>, flag: string): string | undefined {
   const raw = values[flag];
   if (raw === undefined) return undefined;
@@ -313,17 +350,6 @@ function nonEmptyFlag(values: Record<string, unknown>, flag: string): string | u
     throw new PubKitError("args.invalid", `--${flag} cannot be empty.`);
   }
   return trimmed;
-}
-
-export function parseDownloadMediaFlag(values: Record<string, unknown>): boolean | undefined {
-  const yes = values["download-media"] === true;
-  const no = values["no-download-media"] === true;
-  if (yes && no) {
-    throw new PubKitError("args.invalid", "Specify either --download-media or --no-download-media, not both.");
-  }
-  if (no) return false;
-  if (yes) return true;
-  return undefined;
 }
 
 export function parseStorage(values: Record<string, unknown>): StorageLayout {

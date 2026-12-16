@@ -158,11 +158,11 @@ export interface ThreadsSearchOptions {
 
 export interface ThreadsClientOptions {
   credentials: ThreadsCredentials;
-  baseUrl?: string;
   fetch?: FetchLike;
   timeoutMs?: number;
   sessionStore?: SessionStore;
   logger?: DiagnosticLogger;
+  onWarn?: (message: string) => void;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }

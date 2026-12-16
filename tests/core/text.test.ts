@@ -6,7 +6,7 @@ import {
   stripVolatileUrlQuery,
   unescapeBasicHtmlEntities,
   utf8ByteLength,
-} from "../../src/core/index.ts";
+} from "../../src/core/text.ts";
 
 describe("core text utilities", () => {
   it("normalizes CRLF, bare CR, NFD, and optional trailing whitespace", () => {

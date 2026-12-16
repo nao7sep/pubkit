@@ -77,8 +77,6 @@ export interface PrepareOutboundImageOptions {
   maxBytes: number;
   /** Skip sanitization, color conversion, format conversion, and resizing; send untouched bytes. */
   rawMedia?: boolean;
-  /** Override base bounding box long edge (defaults to 3840). */
-  maxEdge?: number;
 }
 
 export interface PreparedOutboundImage {
@@ -218,12 +216,14 @@ function uprightDimensions(
  * starts at `baseEdge` (8/8) and steps down by 1/8 increments (7/8..2/8), skipping any step
  * larger than the source's own longest edge after the initial pass.
  */
-export function buildImageStepEdges(sourceLongEdge: number | undefined, baseEdge = OUTBOUND_IMAGE_MAX_EDGE): number[] {
+export function buildImageStepEdges(sourceLongEdge: number | undefined): number[] {
   const effectiveInitial =
-    sourceLongEdge !== undefined && sourceLongEdge > 0 ? Math.min(sourceLongEdge, baseEdge) : baseEdge;
-  const edges: number[] = [baseEdge];
+    sourceLongEdge !== undefined && sourceLongEdge > 0
+      ? Math.min(sourceLongEdge, OUTBOUND_IMAGE_MAX_EDGE)
+      : OUTBOUND_IMAGE_MAX_EDGE;
+  const edges: number[] = [OUTBOUND_IMAGE_MAX_EDGE];
   for (const num of OUTBOUND_IMAGE_STEP_NUMERATORS.slice(1)) {
-    const candidate = Math.round((baseEdge * num) / 8);
+    const candidate = Math.round((OUTBOUND_IMAGE_MAX_EDGE * num) / 8);
     if (candidate >= 1 && candidate < effectiveInitial) {
       edges.push(candidate);
     }
@@ -287,7 +287,7 @@ export async function prepareOutboundImage(
     };
   }
 
-  const baseEdge = options.maxEdge ?? OUTBOUND_IMAGE_MAX_EDGE;
+  const baseEdge = OUTBOUND_IMAGE_MAX_EDGE;
 
   // Encode directly on the first pass so libvips shrink-on-load operates at `baseEdge` without
   // materializing a full-resolution uncompressed pixel buffer in memory.
@@ -323,7 +323,7 @@ export async function prepareOutboundImage(
   }
 
   const srcLongEdge = Math.max(origWidth, origHeight);
-  const stepEdges = buildImageStepEdges(srcLongEdge, baseEdge);
+  const stepEdges = buildImageStepEdges(srcLongEdge);
   const retryEdges = stepEdges.slice(1);
   if (retryEdges.length > 0) {
     // Materialize a single `baseEdge`-capped raw pixel buffer for step-down retries, still
@@ -418,45 +418,17 @@ function runFfmpeg(
       windowsHide: true,
     });
 
-    const headChunks: Buffer[] = [];
-    let headBytes = 0;
-    const tailChunks: Buffer[] = [];
-    let tailBytes = 0;
-    const MAX_HEAD_BYTES = 128 * 1024;
-    const MAX_TAIL_BYTES = 128 * 1024;
+    const stderrChunks: Buffer[] = [];
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (headBytes < MAX_HEAD_BYTES) {
-        const take = Math.min(chunk.byteLength, MAX_HEAD_BYTES - headBytes);
-        headChunks.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
-        headBytes += take;
-        if (take < chunk.byteLength) {
-          const rest = chunk.subarray(take);
-          tailChunks.push(rest);
-          tailBytes += rest.byteLength;
-        }
-      } else {
-        tailChunks.push(chunk);
-        tailBytes += chunk.byteLength;
-      }
-      while (tailBytes > MAX_TAIL_BYTES && tailChunks.length > 1) {
-        const dropped = tailChunks.shift()!;
-        tailBytes -= dropped.byteLength;
-      }
-      if (tailBytes > MAX_TAIL_BYTES && tailChunks.length === 1) {
-        const only = tailChunks[0]!;
-        tailChunks[0] = only.subarray(only.byteLength - MAX_TAIL_BYTES);
-        tailBytes = MAX_TAIL_BYTES;
-      }
+      stderrChunks.push(chunk);
     });
 
     let settled = false;
     let aborted = false;
-    let abortTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (err?: unknown, result?: { code: number | null; stderr: string }) => {
       if (settled) return;
       settled = true;
-      if (abortTimer) clearTimeout(abortTimer);
       signal?.removeEventListener("abort", onAbort);
       if (err !== undefined) reject(err);
       else resolve(result!);
@@ -469,10 +441,6 @@ function runFfmpeg(
       } catch {
         // Child may already have exited.
       }
-      // Wait briefly for `close` so Windows releases output file handles before callers delete temp dirs.
-      abortTimer = setTimeout(() => {
-        finish(new PubKitError("cancelled", "Video preparation cancelled."));
-      }, 2_000);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -487,11 +455,7 @@ function runFfmpeg(
       if (aborted) {
         finish(new PubKitError("cancelled", "Video preparation cancelled."));
       } else {
-        const combined =
-          tailChunks.length > 0
-            ? Buffer.concat([...headChunks, Buffer.from("\n"), ...tailChunks]).toString("utf8")
-            : Buffer.concat(headChunks).toString("utf8");
-        finish(undefined, { code, stderr: combined });
+        finish(undefined, { code, stderr: Buffer.concat(stderrChunks).toString("utf8") });
       }
     });
   });

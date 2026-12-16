@@ -160,7 +160,6 @@ export interface XUserRecord {
 
 export interface XActivityOptions extends DeltaCursor, BudgetCap {
   userId?: string;
-  includeTypes?: XPostKind[];
   includeMedia?: boolean;
   includePrivateMetrics?: boolean;
   signal?: AbortSignal;
@@ -211,7 +210,6 @@ export interface XRefreshMetricsResult {
 
 export interface XClientOptions {
   credentials: XCredentials;
-  baseUrl?: string;
   fetch?: FetchLike;
   timeoutMs?: number;
   logger?: DiagnosticLogger;

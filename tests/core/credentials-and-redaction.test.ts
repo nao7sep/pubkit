@@ -152,7 +152,6 @@ describe("1-file-per-account credential loaders", () => {
     );
     const ig = await loadInstagramCredentials(igFile);
     expect(ig.account.igUserId).toBe("1784140000");
-    expect(ig.account.facebookPageId).toBe("9999");
 
     const badIgFile = path.join(dir, "ig-bad.json");
     await writeFile(
@@ -231,17 +230,16 @@ describe("credential redaction and user-content exclusion", () => {
     expect("caption" in sanitized).toBe(false);
   });
 
-  it("redacts nested Maps, spaced sensitive keys, and strips raw SyntaxError messages", () => {
-    const nestedMap = new Map<string, unknown>([
-      ["caption", "Secret draft caption"],
-      ["Access Token", "tok-val"],
-      ["note", "contains my7char inside"],
-    ]);
+  it("redacts spaced sensitive keys, nested objects, and strips raw SyntaxError messages", () => {
     const syntaxErr = new SyntaxError('Unexpected token "sk-secret-raw-json" at position 0');
     const sanitized = sanitizeDiagnosticValue(
       {
         "Access Token": "top-secret",
-        bag: nestedMap,
+        bag: {
+          caption: "Secret draft caption",
+          "Access Token": "tok-val",
+          note: "contains my7char inside",
+        },
         parseErr: syntaxErr,
       },
       ["my7char"],

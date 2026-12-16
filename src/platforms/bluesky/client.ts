@@ -8,30 +8,24 @@
 import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
+import { collectCredentialSecrets } from "../../core/credentials.ts";
+import { PubKitError, isPubKitError } from "../../core/errors.ts";
+import { HttpTransport } from "../../core/http.ts";
+import { paginateCursor, pollUntilDone, runThreadLoop } from "../../core/loops.ts";
+import { prepareOutboundImage, prepareOutboundVideo } from "../../core/media-prep.ts";
+import { redactString } from "../../core/redact.ts";
+import { SESSION_FORMAT, SessionStore, type StoredSessionRecord } from "../../core/session-store.ts";
+import { sleep as defaultSleep } from "../../core/sleep.ts";
+import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
-  HttpTransport,
-  PubKitError,
-  SESSION_FORMAT,
-  SessionStore,
   archiveMediaList,
-  collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
-  isPubKitError,
   mergeExistingMediaList,
-  normalizeUtcTimestamp,
   persistRefreshedMetrics,
-  prepareOutboundImage,
-  prepareOutboundVideo,
-  readSyncState,
-  redactString,
-  resolveStorageLayout,
   runArchiveSync,
-  sleep as defaultSleep,
-  type StorageLayout,
-  type StoredSessionRecord,
-  type ThreadReceipt,
-  type ValidationResult,
-} from "../../core/index.ts";
+} from "../../core/sync-runner.ts";
+import { normalizeUtcTimestamp } from "../../core/text.ts";
+import type { StorageLayout, ThreadReceipt } from "../../core/types.ts";
 import { detectBlueskyFacets } from "./facets.ts";
 import {
   assertHttpsPdsEndpoint,
@@ -67,10 +61,10 @@ import {
   validateBlueskyPost,
 } from "./validate.ts";
 
-const DEFAULT_ENTRYWAY = "https://bsky.social";
-const DEFAULT_PUBLIC_API = "https://public.api.bsky.app";
-const DEFAULT_VIDEO_SERVICE = "https://video.bsky.app";
-const DEFAULT_PLC_DIRECTORY = "https://plc.directory";
+const ENTRYWAY_URL = "https://bsky.social";
+const PUBLIC_API_URL = "https://public.api.bsky.app";
+const VIDEO_SERVICE_URL = "https://video.bsky.app";
+const PLC_DIRECTORY_URL = "https://plc.directory";
 
 function extForMime(mime: string): string {
   const clean = mime.toLowerCase().split(";")[0]?.trim() ?? "";
@@ -219,10 +213,6 @@ function classifyBskyError(
 
 export class BlueskyClient {
   private readonly credentials: BlueskyClientOptions["credentials"];
-  private readonly entrywayUrl: string;
-  private readonly publicApiUrl: string;
-  private readonly videoServiceUrl: string;
-  private readonly plcDirectoryUrl: string;
   private readonly http: HttpTransport;
   private readonly sessionStore: SessionStore;
   private readonly logger?: BlueskyClientOptions["logger"];
@@ -233,10 +223,6 @@ export class BlueskyClient {
 
   constructor(options: BlueskyClientOptions) {
     this.credentials = options.credentials;
-    this.entrywayUrl = (options.entrywayUrl ?? DEFAULT_ENTRYWAY).replace(/\/+$/, "");
-    this.publicApiUrl = (options.publicApiUrl ?? DEFAULT_PUBLIC_API).replace(/\/+$/, "");
-    this.videoServiceUrl = (options.videoServiceUrl ?? DEFAULT_VIDEO_SERVICE).replace(/\/+$/, "");
-    this.plcDirectoryUrl = (options.plcDirectoryUrl ?? DEFAULT_PLC_DIRECTORY).replace(/\/+$/, "");
     this.logger = options.logger;
     this.uploadTimeoutMs = options.timeoutMs ?? 300_000;
     this.now = options.now ?? (() => Date.now());
@@ -250,26 +236,11 @@ export class BlueskyClient {
       secrets,
       now: this.now,
     });
-    this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "bluesky", now: this.now });
-  }
-
-  validatePost(input: BlueskyPostInput, options?: { checkFiles?: boolean }): ValidationResult {
-    return validateBlueskyPost(input, options);
-  }
-
-  validateThread(items: readonly BlueskyPostInput[], options?: { checkFiles?: boolean }): {
-    valid: boolean;
-    results: ValidationResult[];
-  } {
-    if (items.length === 0) {
-      throw new PubKitError("args.invalid", "Thread requires at least one post item.");
-    }
-    const results = items.map((item) => validateBlueskyPost(item, options));
-    return { valid: results.every((r) => r.valid), results };
+    this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "bluesky" });
   }
 
   async resolveHandle(handle: string, signal?: AbortSignal): Promise<string> {
-    return resolveHandleToDid(handle, this.http, this.publicApiUrl, signal);
+    return resolveHandleToDid(handle, this.http, PUBLIC_API_URL, signal);
   }
 
   /**
@@ -282,13 +253,13 @@ export class BlueskyClient {
 
     const acc = this.credentials.account;
     const pinnedDid = acc.did;
-    const did = pinnedDid ?? (await resolveHandleToDid(acc.handle!, this.http, this.publicApiUrl, signal));
+    const did = pinnedDid ?? (await resolveHandleToDid(acc.handle!, this.http, PUBLIC_API_URL, signal));
     let pdsEndpoint = acc.pdsEndpoint ? assertHttpsPdsEndpoint(acc.pdsEndpoint) : undefined;
     let handle = acc.handle ?? did;
 
     const mustVerifyHandle = !pinnedDid && Boolean(acc.handle);
     if (!pdsEndpoint || isBlueskyEntrywayHost(pdsEndpoint) || mustVerifyHandle) {
-      const doc = await resolveDidDocument(did, this.http, this.plcDirectoryUrl, signal);
+      const doc = await resolveDidDocument(did, this.http, PLC_DIRECTORY_URL, signal);
       if (mustVerifyHandle) {
         const expectedAka = `at://${acc.handle!.replace(/^@/, "").trim().toLowerCase()}`;
         const matches = doc.alsoKnownAs.some((entry) => entry.toLowerCase() === expectedAka);
@@ -320,7 +291,7 @@ export class BlueskyClient {
 
   async ensureSession(signal?: AbortSignal): Promise<StoredSessionRecord> {
     const identity = await this.resolveIdentity(signal);
-    const authHost = isBlueskyHostedPds(identity.pdsEndpoint) ? this.entrywayUrl : identity.pdsEndpoint;
+    const authHost = isBlueskyHostedPds(identity.pdsEndpoint) ? ENTRYWAY_URL : identity.pdsEndpoint;
 
     const session = await this.sessionStore.ensureSession(
       (s) => this.isSessionFresh(s),
@@ -509,7 +480,7 @@ export class BlueskyClient {
       }
 
       const streamBody = Readable.toWeb(createReadStream(prepared.path)) as ReadableStream;
-      const uploadUrl = `${this.videoServiceUrl}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(identity.did)}&name=${encodeURIComponent(prepared.filename)}`;
+      const uploadUrl = `${VIDEO_SERVICE_URL}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(identity.did)}&name=${encodeURIComponent(prepared.filename)}`;
       const upRes = await this.http.requestJson<Record<string, unknown>>(uploadUrl, {
         method: "POST",
         headers: {
@@ -536,23 +507,26 @@ export class BlueskyClient {
       const detectedAspect =
         prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : undefined;
 
-      // Poll getJobStatus with tolerance for isolated transient 5xx/network blips.
-      let consecutivePollErrors = 0;
-      for (let poll = 0; poll < 150; poll += 1) {
-        try {
+      return await pollUntilDone<{ blob: BlueskyBlobRef; aspectRatio?: { width: number; height: number } }>({
+        timeoutMessage: `Timed out waiting for Bluesky video job ${jobId}.`,
+        sleep: this.sleep,
+        signal,
+        check: async () => {
           const { data: stData } = await this.xrpc<{ jobStatus?: Record<string, unknown> }>(
             "GET",
-            this.videoServiceUrl,
+            VIDEO_SERVICE_URL,
             "app.bsky.video.getJobStatus",
             { query: new URLSearchParams({ jobId }), signal },
           );
-          consecutivePollErrors = 0;
           const js = stData?.jobStatus;
           const state = String(js?.["state"] ?? "");
           if (state === "JOB_STATE_COMPLETED" && js?.["blob"]) {
             return {
-              blob: js["blob"] as BlueskyBlobRef,
-              ...(detectedAspect ? { aspectRatio: detectedAspect } : {}),
+              done: true,
+              value: {
+                blob: js["blob"] as BlueskyBlobRef,
+                ...(detectedAspect ? { aspectRatio: detectedAspect } : {}),
+              },
             };
           }
           if (state === "JOB_STATE_FAILED") {
@@ -561,19 +535,9 @@ export class BlueskyClient {
               `Bluesky video transcoding failed (${jobId}): ${String(js?.["message"] ?? js?.["error"] ?? "unknown")}`,
             );
           }
-        } catch (err) {
-          const transient =
-            isPubKitError(err) &&
-            (err.code === "api.network" ||
-              err.code === "api.timeout" ||
-              (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
-          if (!transient || consecutivePollErrors >= 2) throw err;
-          consecutivePollErrors += 1;
-        }
-        await this.sleep(2_000, signal);
-      }
-
-      throw new PubKitError("api.timeout", `Timed out waiting for Bluesky video job ${jobId}.`);
+          return { done: false };
+        },
+      });
     } finally {
       await prepared.cleanup();
     }
@@ -748,63 +712,26 @@ export class BlueskyClient {
     items: readonly BlueskyPostInput[],
     options: BlueskyThreadOptions = {},
   ): Promise<ThreadReceipt<BlueskyPostRecord>> {
-    const preflight = this.validateThread(items, { checkFiles: true });
-    if (!preflight.valid) {
-      const errors = preflight.results.flatMap((r, idx) =>
-        r.issues.filter((i) => i.severity === "error").map((i) => `[item ${idx}] ${i.message}`),
-      );
-      throw new PubKitError(
-        "validation.failed",
-        `Bluesky thread validation failed before posting item 0: ${errors.join("; ")}`,
-        { details: { results: preflight.results } },
-      );
-    }
-
-    const delayMs = options.delayMs ?? 500;
-    const completed: ThreadReceipt<BlueskyPostRecord>["completed"] = [];
-    let rootRef: BlueskyStrongRef | undefined = items[0]!.reply?.root;
-    let parentRef: BlueskyStrongRef | undefined = items[0]!.reply?.parent;
-
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i]!;
-      const effective: BlueskyPostInput =
-        i === 0 ? item : { ...item, reply: { root: rootRef!, parent: parentRef! } };
-
-      try {
-        if (i > 0 && delayMs > 0) {
-          await this.sleep(delayMs, options.signal);
-        }
-        const created = await this.post(effective, options.signal);
-        completed.push({ index: i, result: created });
-        const ref: BlueskyStrongRef = { uri: created.uri, cid: created.cid };
-        if (i === 0 && !rootRef) {
-          rootRef = ref;
-        }
-        parentRef = ref;
-      } catch (err) {
-        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
-        this.logger?.error(
-          "bluesky.thread.failed",
-          `Bluesky thread failed at item ${i} (${completed.length} already published)`,
-          { failed_index: i, completed_count: completed.length, code: pkErr.code },
-          pkErr,
-        );
-        return {
-          ok: false,
-          partial: completed.length > 0,
-          completed,
-          failedIndex: i,
-          error: {
-            code: pkErr.code,
-            message: pkErr.message,
-            ...(pkErr.httpStatus !== undefined ? { httpStatus: pkErr.httpStatus } : {}),
-            ...(pkErr.rateLimit ? { rateLimit: pkErr.rateLimit } : {}),
-          },
-        };
-      }
-    }
-
-    return { ok: true, partial: false, completed };
+    const initialRoot = items[0]?.reply?.root;
+    return runThreadLoop({
+      platform: "bluesky",
+      platformLabel: "Bluesky",
+      items,
+      validateItem: (item) => validateBlueskyPost(item, { checkFiles: true }),
+      buildEffectiveItem: (item, index, completed) => {
+        if (index === 0) return item;
+        const first = completed[0]!.result;
+        const prev = completed[index - 1]!.result;
+        const root: BlueskyStrongRef = initialRoot ?? { uri: first.uri, cid: first.cid };
+        const parent: BlueskyStrongRef = { uri: prev.uri, cid: prev.cid };
+        return { ...item, reply: { root, parent } };
+      },
+      publishItem: (item, signal) => this.post(item, signal),
+      delayMs: options.delayMs ?? 500,
+      sleep: this.sleep,
+      logger: this.logger,
+      signal: options.signal,
+    });
   }
 
   async delete(
@@ -847,20 +774,22 @@ export class BlueskyClient {
     return { rkey, collection: targetCollection, deleted: true };
   }
 
+  private async resolveReadAuth(signal?: AbortSignal): Promise<{ host: string; bearer?: string }> {
+    if (!this.credentials.auth?.appPassword) {
+      return { host: PUBLIC_API_URL };
+    }
+    const identity = await this.resolveIdentity(signal);
+    const session = await this.ensureSession(signal);
+    return { host: identity.pdsEndpoint, bearer: session.accessToken };
+  }
+
   async getPosts(uris: readonly string[], signal?: AbortSignal): Promise<BlueskyPostRecord[]> {
     const clean = [...new Set(uris.map((u) => u.trim()).filter((u) => u.length > 0))];
     if (clean.length === 0) {
       throw new PubKitError("args.invalid", "At least one AT-URI is required.");
     }
 
-    let host = this.publicApiUrl;
-    let bearer: string | undefined;
-    if (this.credentials.auth?.appPassword) {
-      const identity = await this.resolveIdentity(signal);
-      const session = await this.ensureSession(signal);
-      host = identity.pdsEndpoint;
-      bearer = session.accessToken;
-    }
+    const { host, bearer } = await this.resolveReadAuth(signal);
 
     const out: BlueskyPostRecord[] = [];
     for (let i = 0; i < clean.length; i += 25) {
@@ -885,131 +814,69 @@ export class BlueskyClient {
     options: { maxPages?: number; maxItems?: number; cursor?: string; reverse?: boolean; signal?: AbortSignal } = {},
   ): Promise<BlueskyFeedResult> {
     const identity = await this.resolveIdentity(options.signal);
-    const maxPages = options.maxPages ?? 10;
-    const maxItems = options.maxItems ?? 500;
-    let bearer: string | undefined;
-    if (this.credentials.auth?.appPassword) {
-      const session = await this.ensureSession(options.signal);
-      bearer = session.accessToken;
-    }
+    const bearer = this.credentials.auth?.appPassword
+      ? (await this.ensureSession(options.signal)).accessToken
+      : undefined;
 
-    const items: BlueskyPostRecord[] = [];
-    const seen = new Set<string>();
-    const seenCursors = new Set<string>();
-    let cursor = options.cursor?.trim() || undefined;
-    if (cursor) seenCursors.add(cursor);
-    let pagesFetched = 0;
-    let hasMore = false;
-    let lastRateLimit: BlueskyFeedResult["rateLimit"];
-
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const limit = Math.min(100, maxItems - items.length);
-      const q = new URLSearchParams({ repo: identity.did, collection, limit: String(limit) });
-      if (cursor) q.set("cursor", cursor);
-      if (options.reverse) q.set("reverse", "true");
-
-      const { data, rateLimit } = await this.xrpc<{
-        records?: Array<{ uri: string; cid: string; value: Record<string, unknown> }>;
-        cursor?: string;
-      }>("GET", identity.pdsEndpoint, "com.atproto.repo.listRecords", { query: q, bearer, signal: options.signal });
-
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-
-      const recs = data?.records ?? [];
-      for (const r of recs) {
-        if (seen.has(r.uri)) continue;
-        seen.add(r.uri);
-        items.push(normalizeRawRepoPost(r.uri, r.cid, r.value, identity.handle));
-      }
-
-      if (!data?.cursor || recs.length === 0) {
-        cursor = undefined;
-        hasMore = false;
-        break;
-      }
-      if (seenCursors.has(data.cursor)) {
-        throw new PubKitError("api.http", "Bluesky pagination cursor repeated.", {
-          details: { collection, cursor: data.cursor },
+    return paginateCursor({
+      maxPages: options.maxPages ?? 10,
+      maxItems: options.maxItems ?? 500,
+      initialCursor: options.cursor,
+      stopOnEmptyRows: true,
+      label: "Bluesky",
+      fetchPage: async ({ cursor, remaining }) => {
+        const q = new URLSearchParams({
+          repo: identity.did,
+          collection,
+          limit: String(Math.min(100, remaining)),
         });
-      }
-      seenCursors.add(data.cursor);
-      cursor = data.cursor;
-      hasMore = true;
-    }
-
-    return { items, nextCursor: cursor ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
+        if (cursor) q.set("cursor", cursor);
+        if (options.reverse) q.set("reverse", "true");
+        const { data, rateLimit } = await this.xrpc<{
+          records?: Array<{ uri: string; cid: string; value: Record<string, unknown> }>;
+          cursor?: string;
+        }>("GET", identity.pdsEndpoint, "com.atproto.repo.listRecords", { query: q, bearer, signal: options.signal });
+        return { rows: data?.records ?? [], nextCursor: data?.cursor, rateLimit };
+      },
+      mapRow: (r) => normalizeRawRepoPost(r.uri, r.cid, r.value, identity.handle),
+      getKey: (item) => item.uri,
+    });
   }
 
   async search(query: string, options: BlueskySearchOptions = {}): Promise<BlueskyFeedResult> {
     const clean = query.trim();
     if (!clean) throw new PubKitError("args.invalid", "Bluesky search query cannot be empty.");
 
-    let host = this.publicApiUrl;
-    let bearer: string | undefined;
-    if (this.credentials.auth?.appPassword) {
-      const identity = await this.resolveIdentity(options.signal);
-      const session = await this.ensureSession(options.signal);
-      host = identity.pdsEndpoint;
-      bearer = session.accessToken;
-    }
-
-    const maxPages = options.maxPages ?? 3;
-    const maxItems = options.maxItems ?? 50;
-    const items: BlueskyPostRecord[] = [];
-    const seen = new Set<string>();
-    const seenCursors = new Set<string>();
-    let cursor = options.cursor?.trim() || undefined;
-    if (cursor) seenCursors.add(cursor);
-    let pagesFetched = 0;
-    let hasMore = false;
-    let lastRateLimit: BlueskyFeedResult["rateLimit"];
-
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const limit = Math.min(100, maxItems - items.length);
-      const q = new URLSearchParams({ q: clean, limit: String(limit) });
-      if (options.sort) q.set("sort", options.sort);
-      if (options.since) q.set("since", options.since);
-      if (options.until) q.set("until", options.until);
-      if (options.author) q.set("author", options.author);
-      if (options.lang) q.set("lang", options.lang);
-      if (options.domain) q.set("domain", options.domain);
-      if (options.tags) {
-        for (const t of options.tags) q.append("tag", t.replace(/^#/, ""));
-      }
-      if (cursor) q.set("cursor", cursor);
-
-      const { data, rateLimit } = await this.xrpc<{ posts?: Array<Record<string, unknown>>; cursor?: string }>(
-        "GET",
-        host,
-        "app.bsky.feed.searchPosts",
-        { query: q, bearer, signal: options.signal },
-      );
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-      const posts = data?.posts ?? [];
-      for (const p of posts) {
-        const rec = normalizePostView(p);
-        if (seen.has(rec.uri)) continue;
-        seen.add(rec.uri);
-        items.push(rec);
-      }
-      if (!data?.cursor || posts.length === 0) {
-        cursor = undefined;
-        hasMore = false;
-        break;
-      }
-      if (seenCursors.has(data.cursor)) {
-        throw new PubKitError("api.http", "Bluesky search pagination cursor repeated.", {
-          details: { cursor: data.cursor },
-        });
-      }
-      seenCursors.add(data.cursor);
-      cursor = data.cursor;
-      hasMore = true;
-    }
-
-    return { items, nextCursor: cursor ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
+    const { host, bearer } = await this.resolveReadAuth(options.signal);
+    return paginateCursor({
+      maxPages: options.maxPages ?? 3,
+      maxItems: options.maxItems ?? 50,
+      initialCursor: options.cursor,
+      stopOnEmptyRows: true,
+      label: "Bluesky search",
+      fetchPage: async ({ cursor, remaining }) => {
+        const q = new URLSearchParams({ q: clean, limit: String(Math.min(100, remaining)) });
+        if (options.sort) q.set("sort", options.sort);
+        if (options.since) q.set("since", options.since);
+        if (options.until) q.set("until", options.until);
+        if (options.author) q.set("author", options.author);
+        if (options.lang) q.set("lang", options.lang);
+        if (options.domain) q.set("domain", options.domain);
+        if (options.tags) {
+          for (const t of options.tags) q.append("tag", t.replace(/^#/, ""));
+        }
+        if (cursor) q.set("cursor", cursor);
+        const { data, rateLimit } = await this.xrpc<{ posts?: Array<Record<string, unknown>>; cursor?: string }>(
+          "GET",
+          host,
+          "app.bsky.feed.searchPosts",
+          { query: q, bearer, signal: options.signal },
+        );
+        return { rows: data?.posts ?? [], nextCursor: data?.cursor, rateLimit };
+      },
+      mapRow: (p) => normalizePostView(p),
+      getKey: (item) => item.uri,
+    });
   }
 
   async getFeed(
@@ -1040,60 +907,25 @@ export class BlueskyClient {
     paramValue: string,
     options: { maxPages?: number; maxItems?: number; cursor?: string; signal?: AbortSignal },
   ): Promise<BlueskyFeedResult> {
-    let host = this.publicApiUrl;
-    let bearer: string | undefined;
-    if (this.credentials.auth?.appPassword) {
-      const identity = await this.resolveIdentity(options.signal);
-      const session = await this.ensureSession(options.signal);
-      host = identity.pdsEndpoint;
-      bearer = session.accessToken;
-    }
-
-    const maxPages = options.maxPages ?? 3;
-    const maxItems = options.maxItems ?? 50;
-    const items: BlueskyPostRecord[] = [];
-    const seen = new Set<string>();
-    const seenCursors = new Set<string>();
-    let cursor = options.cursor?.trim() || undefined;
-    if (cursor) seenCursors.add(cursor);
-    let pagesFetched = 0;
-    let hasMore = false;
-    let lastRateLimit: BlueskyFeedResult["rateLimit"];
-
-    while (pagesFetched < maxPages && items.length < maxItems) {
-      const limit = Math.min(100, maxItems - items.length);
-      const q = new URLSearchParams({ [paramName]: paramValue, limit: String(limit) });
-      if (cursor) q.set("cursor", cursor);
-      const { data, rateLimit } = await this.xrpc<{
-        feed?: Array<{ post: Record<string, unknown> }>;
-        cursor?: string;
-      }>("GET", host, nsid, { query: q, bearer, signal: options.signal });
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-      const feed = data?.feed ?? [];
-      for (const entry of feed) {
-        if (!entry.post) continue;
-        const rec = normalizePostView(entry.post);
-        if (seen.has(rec.uri)) continue;
-        seen.add(rec.uri);
-        items.push(rec);
-      }
-      if (!data?.cursor || feed.length === 0) {
-        cursor = undefined;
-        hasMore = false;
-        break;
-      }
-      if (seenCursors.has(data.cursor)) {
-        throw new PubKitError("api.http", `Bluesky ${nsid} pagination cursor repeated.`, {
-          details: { nsid, cursor: data.cursor },
-        });
-      }
-      seenCursors.add(data.cursor);
-      cursor = data.cursor;
-      hasMore = true;
-    }
-
-    return { items, nextCursor: cursor ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
+    const { host, bearer } = await this.resolveReadAuth(options.signal);
+    return paginateCursor({
+      maxPages: options.maxPages ?? 3,
+      maxItems: options.maxItems ?? 50,
+      initialCursor: options.cursor,
+      stopOnEmptyRows: true,
+      label: `Bluesky ${nsid}`,
+      fetchPage: async ({ cursor, remaining }) => {
+        const q = new URLSearchParams({ [paramName]: paramValue, limit: String(Math.min(100, remaining)) });
+        if (cursor) q.set("cursor", cursor);
+        const { data, rateLimit } = await this.xrpc<{
+          feed?: Array<{ post: Record<string, unknown> }>;
+          cursor?: string;
+        }>("GET", host, nsid, { query: q, bearer, signal: options.signal });
+        return { rows: data?.feed ?? [], nextCursor: data?.cursor, rateLimit };
+      },
+      mapRow: (entry) => (entry.post ? normalizePostView(entry.post) : null),
+      getKey: (item) => item.uri,
+    });
   }
 
   async sync(storageInput: StorageLayout, options: BlueskySyncOptions = {}): Promise<BlueskySyncResult> {
@@ -1186,7 +1018,6 @@ export class BlueskyClient {
           media = mergeExistingMediaList(
             media as unknown as Record<string, unknown>[],
             existingMedia,
-            (m) => String(m["cid"] ?? ""),
           ) as unknown as BlueskyMediaRecord[];
         }
 
@@ -1299,8 +1130,4 @@ export class BlueskyClient {
 
     return { checked, updated, unchanged, notFoundUris };
   }
-}
-
-export function createBlueskyClient(options: BlueskyClientOptions): BlueskyClient {
-  return new BlueskyClient(options);
 }

@@ -7,14 +7,13 @@ import path from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  OUTBOUND_IMAGE_MAX_EDGE,
   buildImageStepEdges,
   inspectOutboundVideo,
   parseFfmpegProbeStderr,
   prepareOutboundImage,
   prepareOutboundVideo,
   resolveFfmpegBinary,
-} from "../../src/core/index.ts";
+} from "../../src/core/media-prep.ts";
 
 const tempDirs: string[] = [];
 
@@ -32,9 +31,9 @@ afterEach(async () => {
 
 describe("outbound media preparation (images and video)", () => {
   it("computes 1/8 resolution step-down ladder without duplicating steps above source size", () => {
-    expect(buildImageStepEdges(5000, OUTBOUND_IMAGE_MAX_EDGE)).toEqual([3840, 3360, 2880, 2400, 1920, 1440, 960]);
-    expect(buildImageStepEdges(2000, OUTBOUND_IMAGE_MAX_EDGE)).toEqual([3840, 1920, 1440, 960]);
-    expect(buildImageStepEdges(800, OUTBOUND_IMAGE_MAX_EDGE)).toEqual([3840]);
+    expect(buildImageStepEdges(5000)).toEqual([3840, 3360, 2880, 2400, 1920, 1440, 960]);
+    expect(buildImageStepEdges(2000)).toEqual([3840, 1920, 1440, 960]);
+    expect(buildImageStepEdges(800)).toEqual([3840]);
   });
 
   it("bakes EXIF orientation, converts embedded ICC to independently valid sRGB, strips metadata, and keeps rawMedia opt-out untouched", async () => {

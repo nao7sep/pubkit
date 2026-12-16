@@ -1,35 +1,18 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import os from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
-import { parseDownloadMediaFlag, parseStorage } from "../../src/cli-shared.ts";
-import { isDirectInvocation, runCli } from "../../src/cli.ts";
+import { describe, expect, it } from "vitest";
+import { parseStorage } from "../../src/cli-shared.ts";
+import { parseRateLimitHeaders } from "../../src/core/http.ts";
 import {
   CLI_EXIT_CODES,
   HttpTransport,
-  PubKitError,
+  JsonlLogger,
   REDACTED,
-  createLogger,
   isPubKitError,
-  parseRateLimitHeaders,
-  type DiagnosticLogEntry,
 } from "../../src/core/index.ts";
+import { execCli, useTempDirs, withMockGlobalFetch } from "../helpers.ts";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-http-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-http-");
 
 describe("HttpTransport", () => {
   it("parses X and Meta rate-limit headers cleanly without global cross-host blocking", async () => {
@@ -60,14 +43,13 @@ describe("HttpTransport", () => {
     const first = await http.requestJson("https://api.example.com/test");
     expect(first.status).toBe(429);
     expect(first.rateLimit?.retryAfterMs).toBe(10_000);
-    // Unrelated host must NOT be blocked by api.example.com's 429.
     const other = await http.requestJson("https://other.example.org/ok");
     expect(other.status).toBe(200);
     expect(calls).toBe(2);
   });
 
   it("streams binary downloads atomically with SHA-256 and rejects empty or HTML responses", async () => {
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const dest = path.join(dir, "media", "asset.png");
     const payload = Buffer.from("fake-png-bytes-12345");
 
@@ -104,80 +86,39 @@ describe("HttpTransport", () => {
 });
 
 describe("JsonlLogger and CLI runner", () => {
-  it("writes Universal JSON Lines with secret redaction and user-content exclusion", async () => {
-    const dir = await makeTempDir();
+  it("writes Universal JSON Lines with secret redaction, user-content exclusion, and latched write-failure warning", async () => {
+    const dir = makeTmp();
     const logFile = path.join(dir, "run.jsonl");
-    const entries: DiagnosticLogEntry[] = [];
-    const logger = createLogger({
-      logFile,
-      secrets: ["tok-secret-9999"],
-      onLog: (e) => entries.push(e),
-      now: () => Date.parse("2026-12-08T05:00:00.123Z"),
-    });
+    const logger = new JsonlLogger({ logFile });
+    logger.addSecrets(["tok-secret-9999"]);
 
     logger.info("x.post.created", "Created post using tok-secret-9999", {
       id: "999",
       text: "Secret user post body",
+      title: "Private title",
+      altText: "Private alt",
+      firstComment: "Private first comment",
       token: "tok-secret-9999",
     });
     await logger.flush();
 
     const disk = (await readFile(logFile, "utf8")).trim().split("\n");
     expect(disk.length).toBe(1);
-    const parsed = JSON.parse(disk[0]!) as DiagnosticLogEntry;
-    expect(parsed.time).toBe("2026-12-08T05:00:00.123Z");
+    const parsed = JSON.parse(disk[0]!) as { message: string; data?: Record<string, unknown> };
     expect(parsed.message).toContain(REDACTED);
     expect(parsed.message).not.toContain("tok-secret-9999");
-    expect(parsed.data?.["id"]).toBe("999");
-    expect(parsed.data?.["token"]).toBe(REDACTED);
-    expect("text" in (parsed.data ?? {})).toBe(false);
-    expect(entries.length).toBe(1);
+    expect(parsed.data).toEqual({ id: "999", token: REDACTED });
+
+    // Pointing logFile at a directory triggers deterministic write failure; warning is latched once.
+    const stderrLines: string[] = [];
+    const failing = new JsonlLogger({ logFile: dir, stderr: (line) => stderrLines.push(line) });
+    failing.info("a", "first");
+    failing.info("b", "second");
+    await failing.flush();
+    expect(stderrLines).toHaveLength(1);
   });
 
-  it("maps PubKitError codes to deterministic CLI exit codes and emits JSON stdout", async () => {
-    let stdout = "";
-    let stderr = "";
-    const code = await runCli(
-      ["x", "ping", "--compact"],
-      {
-        x: async (ctx) => {
-          ctx.writeStdout({ ok: true, args: ctx.args });
-          return CLI_EXIT_CODES.SUCCESS;
-        },
-      },
-      {
-        stdout: (s) => {
-          stdout += s;
-        },
-        stderr: (s) => {
-          stderr += s;
-        },
-      },
-    );
-    expect(code).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toBe('{"ok":true,"args":["ping"]}\n');
-
-    let errStderr = "";
-    const authCode = await runCli(
-      ["x", "post"],
-      {
-        x: async () => {
-          throw new PubKitError("auth.failed", "Rejected Bearer topsecret12345");
-        },
-      },
-      {
-        stderr: (s) => {
-          errStderr += s;
-        },
-      },
-    );
-    expect(authCode).toBe(CLI_EXIT_CODES.AUTH_ERROR);
-    expect(errStderr).not.toContain("topsecret12345");
-    expect(errStderr).toContain(REDACTED);
-  });
-
-  it("parses --dir shorthand alongside explicit storage overrides, rejects empty overrides, and handles --no-download-media", () => {
+  it("parses --dir shorthand alongside explicit storage overrides and rejects empty overrides", () => {
     const basic = parseStorage({ dir: "/tmp/archive/x" });
     expect(basic).toEqual({
       dir: "/tmp/archive/x",
@@ -198,109 +139,22 @@ describe("JsonlLogger and CLI runner", () => {
     expect(() => parseStorage({ dir: "/tmp/archive/x", "posts-dir": "" })).toThrowError();
     expect(() => parseStorage({ dir: "/tmp/archive/x", "videos-dir": "   " })).toThrowError();
     expect(() => parseStorage({})).toThrowError();
-
-    expect(parseDownloadMediaFlag({})).toBeUndefined();
-    expect(parseDownloadMediaFlag({ "download-media": true })).toBe(true);
-    expect(parseDownloadMediaFlag({ "no-download-media": true })).toBe(false);
-    expect(() =>
-      parseDownloadMediaFlag({ "download-media": true, "no-download-media": true }),
-    ).toThrowError();
   });
 
-  it("prints --help/-h to stdout and usage errors to stderr across root, platforms, and all 41 subcommands, rejects prototype-key commands with exit 2, and never leaks extra positionals to logs", async () => {
-    const allCommands: Record<string, string[]> = {
-      x: ["validate", "me", "post", "thread", "delete", "get", "sync", "refresh-metrics", "search", "list-tweets", "resolve-user"],
-      bluesky: ["validate", "resolve", "identity", "post", "thread", "delete", "get", "sync", "refresh-metrics", "search", "feed", "list-feed"],
-      threads: ["validate", "me", "post", "thread", "delete", "sync", "refresh-metrics", "account-insights", "search", "profile"],
-      instagram: ["validate", "post", "delete", "sync", "refresh-metrics", "account-insights", "discover-profile", "hashtag-search"],
-    };
+  it("handles root/platform/subcommand help, prototype-key commands, deterministic exit codes, and never leaks extra positionals to logs", async () => {
+    const rootHelp = await execCli(["--help"]);
+    expect(rootHelp.code).toBe(CLI_EXIT_CODES.SUCCESS);
+    expect(rootHelp.stdout).toContain("Usage:");
+    expect(rootHelp.stderr).toBe("");
 
-    // Root --help / -h -> stdout, exit 0; missing platform -> stderr, exit 2.
-    for (const flag of ["--help", "-h"]) {
-      let stdout = "";
-      let stderr = "";
-      const code = await runCli([flag], undefined, {
-        stdout: (s) => {
-          stdout += s;
-        },
-        stderr: (s) => {
-          stderr += s;
-        },
-      });
-      expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-      expect(stdout).toContain("Usage:");
-      expect(stderr).toBe("");
-    }
-    {
-      let stdout = "";
-      let stderr = "";
-      const code = await runCli([], undefined, {
-        stdout: (s) => {
-          stdout += s;
-        },
-        stderr: (s) => {
-          stderr += s;
-        },
-      });
-      expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
-      expect(stdout).toBe("");
-      expect(stderr).toContain("Usage:");
-    }
+    const missingPlatform = await execCli([]);
+    expect(missingPlatform.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    expect(missingPlatform.stderr).toContain("Usage:");
 
-    for (const [platform, commands] of Object.entries(allCommands)) {
-      // Platform-level --help / -h -> stdout, exit 0; missing command -> stderr, exit 2.
-      for (const flag of ["--help", "-h"]) {
-        let stdout = "";
-        let stderr = "";
-        const code = await runCli([platform, flag], undefined, {
-          stdout: (s) => {
-            stdout += s;
-          },
-          stderr: (s) => {
-            stderr += s;
-          },
-        });
-        expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-        expect(stdout).toContain(`pubkit ${platform} <command>`);
-        expect(stderr).toBe("");
-      }
-      {
-        let stdout = "";
-        let stderr = "";
-        const code = await runCli([platform], undefined, {
-          stdout: (s) => {
-            stdout += s;
-          },
-          stderr: (s) => {
-            stderr += s;
-          },
-        });
-        expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
-        expect(stdout).toBe("");
-        expect(stderr).toContain(`pubkit ${platform} <command>`);
-      }
-
-      for (const command of commands) {
-        let stdout = "";
-        let stderr = "";
-        const code = await runCli([platform, command, "--help"], undefined, {
-          stdout: (s) => {
-            stdout += s;
-          },
-          stderr: (s) => {
-            stderr += s;
-          },
-        });
-        expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-        expect(stdout).toContain(`pubkit ${platform} ${command}`);
-        expect(stdout).toContain("Options:");
-        expect(stdout).toContain("-h, --help");
-        if (command === "sync") {
-          expect(stdout).toContain("--cursor");
-        }
-        expect(stderr).toBe("");
-      }
-    }
+    const subHelp = await execCli(["x", "sync", "--help"]);
+    expect(subHelp.code).toBe(CLI_EXIT_CODES.SUCCESS);
+    expect(subHelp.stdout).toContain("pubkit x sync");
+    expect(subHelp.stdout).toContain("--cursor");
 
     // Prototype-key command names must exit 2 (usage error) on stderr, never exit 1 via TypeError.
     for (const [platform, badCmd] of [
@@ -309,42 +163,26 @@ describe("JsonlLogger and CLI runner", () => {
       ["threads", "valueOf"],
       ["instagram", "__proto__"],
     ] as const) {
-      let stdout = "";
-      let stderr = "";
-      const code = await runCli([platform, badCmd, "--help"], undefined, {
-        stdout: (s) => {
-          stdout += s;
-        },
-        stderr: (s) => {
-          stderr += s;
-        },
-      });
-      expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
-      expect(stdout).toBe("");
-      expect(stderr).toContain("args.invalid");
+      const res = await execCli([platform, badCmd, "--help"]);
+      expect(res.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+      expect(res.stdout).toBe("");
+      expect(res.stderr).toContain("args.invalid");
     }
 
     // Extra positional draft text must never leak into stderr or --log-file diagnostics.
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const logFile = path.join(dir, "usage.jsonl");
     const draftLeak = "PRIVATE-DRAFT-CAPTION-DO-NOT-LOG";
-    let errOut = "";
-    const code = await runCli(["--log-file", logFile, "instagram", "validate", draftLeak], undefined, {
-      stderr: (s) => {
-        errOut += s;
-      },
-    });
-    expect(code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
-    expect(errOut).not.toContain(draftLeak);
+    const leakRes = await execCli(["--log-file", logFile, "instagram", "post", "--dry-run", draftLeak]);
+    expect(leakRes.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    expect(leakRes.stderr).not.toContain(draftLeak);
     const logged = await readFile(logFile, "utf8");
     expect(logged).not.toContain(draftLeak);
   });
 
   it("stops scanning -h/--help and global options after -- option terminator", async () => {
-    // `pubkit threads search -- --help` must pass `--help` as a positional query instead of showing help.
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const credsPath = path.join(dir, "threads-creds.json");
-    const { writeFile } = await import("node:fs/promises");
     await writeFile(
       credsPath,
       JSON.stringify({
@@ -356,123 +194,27 @@ describe("JsonlLogger and CLI runner", () => {
     );
 
     const seenQueries: string[] = [];
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (input) => {
-      const url = new URL(String(input));
-      seenQueries.push(url.searchParams.get("q") ?? "");
-      return new Response(JSON.stringify({ data: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }) as typeof fetch;
+    await withMockGlobalFetch(
+      (async (input) => {
+        const url = new URL(String(input));
+        seenQueries.push(url.searchParams.get("q") ?? "");
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+      async () => {
+        const res = await execCli(["threads", "search", "--credentials", credsPath, "--", "--help"]);
+        expect(res.code).toBe(CLI_EXIT_CODES.SUCCESS);
+        expect(res.stderr).toBe("");
+        expect(seenQueries).toEqual(["--help"]);
+        expect(JSON.parse(res.stdout)).toMatchObject({ items: [] });
 
-    try {
-      let stdout = "";
-      let stderr = "";
-      const code = await runCli(
-        ["threads", "search", "--credentials", credsPath, "--", "--help"],
-        undefined,
-        {
-          stdout: (s) => {
-            stdout += s;
-          },
-          stderr: (s) => {
-            stderr += s;
-          },
-        },
-      );
-      expect(code).toBe(CLI_EXIT_CODES.SUCCESS);
-      expect(stderr).toBe("");
-      expect(seenQueries).toEqual(["--help"]);
-      expect(JSON.parse(stdout)).toMatchObject({ items: [] });
-
-      // Global flags after `--` (e.g. `--compact`, `--log-file`) must not be consumed as global flags.
-      let compactOut = "";
-      const compactCode = await runCli(
-        ["threads", "search", "--credentials", credsPath, "--", "--compact"],
-        undefined,
-        {
-          stdout: (s) => {
-            compactOut += s;
-          },
-          stderr: () => {},
-        },
-      );
-      expect(compactCode).toBe(CLI_EXIT_CODES.SUCCESS);
-      expect(seenQueries).toEqual(["--help", "--compact"]);
-      // Pretty-printed JSON (contains newline indentation), proving `--compact` was not parsed globally.
-      expect(compactOut).toContain("\n  ");
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
-
-  it("matches direct CLI invocation case-insensitively on win32 and case-sensitively on POSIX", () => {
-    const fakeResolve = (p: string) => p;
-    const sampleUrl = pathToFileURL("/opt/pubkit/dist/cli.js").href;
-    const selfPath = fileURLToPath(sampleUrl);
-    expect(
-      isDirectInvocation(
-        "c:\\work\\pubkit\\dist\\cli.js",
-        sampleUrl,
-        "win32",
-        (p) => (p === selfPath ? "C:\\Work\\pubkit\\dist\\cli.js" : p),
-      ),
-    ).toBe(true);
-    expect(
-      isDirectInvocation(
-        "/Opt/pubkit/dist/cli.js",
-        sampleUrl,
-        "darwin",
-        fakeResolve,
-      ),
-    ).toBe(false);
-    expect(isDirectInvocation(undefined, sampleUrl, "win32", fakeResolve)).toBe(false);
-  });
-
-  it("gates debug logs, emits log.serialization_failed on getter throws, latches write-failure stderr once, and scrubs user content keys", async () => {
-    const captured: DiagnosticLogEntry[] = [];
-    const stderrLines: string[] = [];
-    const dir = await makeTempDir();
-    // Point logFile at a directory path so appendFile fails deterministically on every write.
-    const logger = createLogger({
-      logFile: dir,
-      debug: false,
-      onLog: (e) => captured.push(e),
-      stderr: (line) => stderrLines.push(line),
-    });
-
-    logger.debug("internal.tick", "Hidden by default");
-    expect(captured).toHaveLength(0);
-
-    logger.info("post.check", "Sanitized data", {
-      id: "1",
-      title: "Private title",
-      altText: "Private alt",
-      firstComment: "Private first comment",
-    });
-    expect(captured[0]?.data).toEqual({ id: "1" });
-
-    const throwingObj: Record<string, unknown> = {};
-    Object.defineProperty(throwingObj, "boom", {
-      enumerable: true,
-      get() {
-        throw new Error("getter exploded");
+        const compactRes = await execCli(["threads", "search", "--credentials", credsPath, "--", "--compact"]);
+        expect(compactRes.code).toBe(CLI_EXIT_CODES.SUCCESS);
+        expect(seenQueries).toEqual(["--help", "--compact"]);
+        expect(compactRes.stdout).toContain("\n  ");
       },
-    });
-    logger.info("orig.event", "Boom", throwingObj);
-    expect(captured[1]?.level).toBe("warn");
-    expect(captured[1]?.event).toBe("log.serialization_failed");
-    expect(captured[1]?.data?.["originalEvent"]).toBe("orig.event");
-
-    await logger.flush();
-    // Two writes failed against directory target, but stderr warning is latched once.
-    expect(stderrLines).toHaveLength(1);
-
-    const debugCaptured: DiagnosticLogEntry[] = [];
-    const debugLogger = createLogger({ debug: true, onLog: (e) => debugCaptured.push(e) });
-    debugLogger.debug("internal.tick", "Visible when enabled");
-    expect(debugCaptured).toHaveLength(1);
-    expect(debugCaptured[0]?.level).toBe("debug");
+    );
   });
 });

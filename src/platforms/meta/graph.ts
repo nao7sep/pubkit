@@ -1,23 +1,13 @@
 /**
- * Shared Meta Graph API transport, error classification, unversioned long-lived token refresh
- * (with safe fallback to still-valid tokens on proactive refresh errors), media URL helpers,
+ * Shared Meta Graph API transport, error classification, media URL helpers,
  * and Insights metric parsing shared by Threads and Instagram adapters.
  */
 
 import path from "node:path";
-import {
-  PubKitError,
-  SESSION_FORMAT,
-  redactString,
-  type HttpTransport,
-  type PlatformId,
-  type RateLimitInfo,
-  type SessionStore,
-  type StoredSessionRecord,
-} from "../../core/index.ts";
-
-export const META_MIN_REFRESH_AGE_MS = 24 * 60 * 60 * 1000;
-export const META_REFRESH_BEFORE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+import { PubKitError } from "../../core/errors.ts";
+import type { HttpTransport } from "../../core/http.ts";
+import { redactString } from "../../core/redact.ts";
+import type { RateLimitInfo } from "../../core/types.ts";
 
 /**
  * Classifies Meta Graph API errors (Threads & Instagram), checking rate-limit codes BEFORE
@@ -134,158 +124,6 @@ export function parseMetaInsightsMap(data: unknown): Map<string, number> {
     if (typeof val === "number") values.set(entry.name, val);
   }
   return values;
-}
-
-export function isMetaSessionExpired(
-  session: StoredSessionRecord | null,
-  nowMs: number,
-): boolean {
-  if (!session?.expiresAt) return false;
-  const expMs = Date.parse(session.expiresAt);
-  return Number.isFinite(expMs) && nowMs >= expMs;
-}
-
-export function needsMetaProactiveRefresh(
-  session: StoredSessionRecord | null,
-  nowMs: number,
-): boolean {
-  if (!session?.accessToken) return false;
-  const expMs = session.expiresAt ? Date.parse(session.expiresAt) : NaN;
-  if (!Number.isFinite(expMs) || nowMs >= expMs) return false;
-  // When issuedAt is omitted, assume token may already be >=24h old once inside the 7-day expiry window.
-  const issuedMs = session.issuedAt ? Date.parse(session.issuedAt) : NaN;
-  if (Number.isFinite(issuedMs) && nowMs - issuedMs < META_MIN_REFRESH_AGE_MS) {
-    return false;
-  }
-  return expMs - nowMs <= META_REFRESH_BEFORE_EXPIRY_MS;
-}
-
-/**
- * Resolves the active Meta access token:
- * - Prefers whichever of stored session vs credentials has the later expiry (so updated credentials
- *   are never shadowed by an expired session file).
- * - Proactively refreshes inside the 7-day window via unversioned `/refresh_access_token`,
- *   and if proactive refresh fails while the current token is still valid, warns & falls back to the
- *   unexpired token instead of blocking all calls.
- */
-export async function resolveMetaAccessToken(params: {
-  platform: PlatformId;
-  platformLabel: "Threads" | "Instagram";
-  grantType: "th_refresh_token";
-  accountId: string;
-  credentialsAuth: { accessToken: string; issuedAt?: string; expiresAt?: string };
-  graphBaseUrl: string;
-  http: HttpTransport;
-  sessionStore: SessionStore;
-  now: () => number;
-  onProactiveRefreshFailure?: (err: unknown) => void;
-  signal?: AbortSignal;
-}): Promise<string> {
-  const existing = await params.sessionStore.load();
-  const credSession: StoredSessionRecord = {
-    format: SESSION_FORMAT,
-    platform: params.platform,
-    accountId: params.accountId,
-    accessToken: params.credentialsAuth.accessToken,
-    ...(params.credentialsAuth.issuedAt ? { issuedAt: params.credentialsAuth.issuedAt } : {}),
-    ...(params.credentialsAuth.expiresAt ? { expiresAt: params.credentialsAuth.expiresAt } : {}),
-  };
-
-  let active = credSession;
-  if (existing) {
-    const existExp = existing.expiresAt ? Date.parse(existing.expiresAt) : NaN;
-    const credExp = credSession.expiresAt ? Date.parse(credSession.expiresAt) : NaN;
-    const nowMs = params.now();
-    // Prefer session only if it is not expired (or expires later than credentials).
-    if (!Number.isFinite(existExp) || existExp > nowMs) {
-      if (!Number.isFinite(credExp) || !Number.isFinite(existExp) || existExp >= credExp) {
-        active = existing;
-      }
-    }
-  }
-
-  params.http.addSecrets([active.accessToken]);
-
-  if (!needsMetaProactiveRefresh(active, params.now())) {
-    return active.accessToken;
-  }
-
-  try {
-    const refreshed = await params.sessionStore.ensureSession(
-      (s) => {
-        if (!s?.accessToken) return false;
-        const nowMs = params.now();
-        return !isMetaSessionExpired(s, nowMs) && !needsMetaProactiveRefresh(s, nowMs);
-      },
-      async (current) => {
-        const nowMs = params.now();
-        const tokenToRefresh =
-          current?.accessToken && !isMetaSessionExpired(current, nowMs)
-            ? current.accessToken
-            : active.accessToken;
-        const next = await refreshMetaLongLivedToken({
-          platform: params.platform,
-          platformLabel: params.platformLabel,
-          grantType: params.grantType,
-          accountId: params.accountId,
-          graphBaseUrl: params.graphBaseUrl,
-          currentToken: tokenToRefresh,
-          http: params.http,
-          now: params.now,
-          signal: params.signal,
-        });
-        params.http.addSecrets([next.accessToken]);
-        return next;
-      },
-      params.signal,
-    );
-    return refreshed.accessToken;
-  } catch (err) {
-    // Token is still unexpired (we only attempt proactive refresh before expMs); fall back safely.
-    params.onProactiveRefreshFailure?.(err);
-    return active.accessToken;
-  }
-}
-
-export async function refreshMetaLongLivedToken(params: {
-  platform: PlatformId;
-  platformLabel: "Threads" | "Instagram";
-  grantType: "th_refresh_token";
-  accountId: string;
-  graphBaseUrl: string;
-  currentToken: string;
-  http: HttpTransport;
-  now: () => number;
-  signal?: AbortSignal;
-}): Promise<StoredSessionRecord> {
-  const unversionedHost = params.graphBaseUrl.replace(/\/v\d+\.\d+$/, "");
-  const sp = new URLSearchParams({
-    grant_type: params.grantType,
-    access_token: params.currentToken,
-  });
-  const res = await params.http.requestJson<{ access_token?: string; expires_in?: number }>(
-    `${unversionedHost}/refresh_access_token?${sp.toString()}`,
-    { method: "GET", signal: params.signal },
-  );
-  if (res.status < 200 || res.status >= 300 || !res.data?.access_token) {
-    throw classifyMetaGraphError(
-      params.platformLabel,
-      res.status,
-      res.data,
-      params.http.getSecrets(),
-      res.rateLimit,
-    );
-  }
-  const nowMs = params.now();
-  const expiresInSec = res.data.expires_in ?? 60 * 24 * 60 * 60;
-  return {
-    format: SESSION_FORMAT,
-    platform: params.platform,
-    accountId: params.accountId,
-    accessToken: res.data.access_token,
-    issuedAt: new Date(nowMs).toISOString(),
-    expiresAt: new Date(nowMs + expiresInSec * 1000).toISOString(),
-  };
 }
 
 export async function requestMetaGraph<T>(params: {

@@ -5,16 +5,11 @@
 
 import { open, stat } from "node:fs/promises";
 import path from "node:path";
-import {
-  PubKitError,
-  fsError,
-  isPubKitError,
-  prepareOutboundImage,
-  prepareOutboundVideo,
-  throwIfAborted,
-  type HttpTransport,
-  type RateLimitInfo,
-} from "../../core/index.ts";
+import { PubKitError, fsError, throwIfAborted } from "../../core/errors.ts";
+import type { HttpTransport } from "../../core/http.ts";
+import { pollUntilDone } from "../../core/loops.ts";
+import { prepareOutboundImage, prepareOutboundVideo } from "../../core/media-prep.ts";
+import type { RateLimitInfo } from "../../core/types.ts";
 import type { XAuthProvider } from "./auth.ts";
 import type { XMediaCategory, XMediaInput, XMediaRecord } from "./types.ts";
 import { X_MAX_IMAGE_BYTES, X_MAX_VIDEO_BYTES, inferXMediaCategory } from "./validate.ts";
@@ -197,34 +192,29 @@ async function uploadChunkedMedia(
   let proc = finData?.["processing_info"] as Record<string, unknown> | undefined;
 
   // 4. STATUS polling if server returns processing_info
-  let polls = 0;
-  let consecutiveTransient = 0;
-  while (proc && (proc["state"] === "pending" || proc["state"] === "in_progress")) {
-    polls += 1;
-    if (polls > 90) {
-      throw new PubKitError("api.timeout", `X media processing timed out for media ${mediaId}.`);
-    }
-    const waitSec = typeof proc["check_after_secs"] === "number" ? proc["check_after_secs"] : 3;
-    await deps.sleep(Math.max(1, waitSec) * 1000, deps.signal);
-
-    try {
-      const statusRes = await xMediaRequest(
-        "GET",
-        `${deps.baseUrl}/2/media/upload?command=STATUS&media_id=${encodeURIComponent(mediaId)}`,
-        deps,
-      );
-      consecutiveTransient = 0;
-      const stData = (statusRes["data"] as Record<string, unknown> | undefined) ?? statusRes;
-      proc = stData?.["processing_info"] as Record<string, unknown> | undefined;
-    } catch (err) {
-      const transient =
-        isPubKitError(err) &&
-        (err.code === "api.network" ||
-          err.code === "api.timeout" ||
-          (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
-      if (!transient || consecutiveTransient >= 2) throw err;
-      consecutiveTransient += 1;
-    }
+  if (proc && (proc["state"] === "pending" || proc["state"] === "in_progress")) {
+    const firstWaitSec = typeof proc["check_after_secs"] === "number" ? proc["check_after_secs"] : 3;
+    proc = await pollUntilDone({
+      initialDelayMs: Math.max(1, firstWaitSec) * 1000,
+      defaultDelayMs: 3_000,
+      timeoutMessage: `X media processing timed out for media ${mediaId}.`,
+      sleep: deps.sleep,
+      signal: deps.signal,
+      check: async () => {
+        const statusRes = await xMediaRequest(
+          "GET",
+          `${deps.baseUrl}/2/media/upload?command=STATUS&media_id=${encodeURIComponent(mediaId)}`,
+          deps,
+        );
+        const stData = (statusRes["data"] as Record<string, unknown> | undefined) ?? statusRes;
+        const nextProc = stData?.["processing_info"] as Record<string, unknown> | undefined;
+        if (!nextProc || (nextProc["state"] !== "pending" && nextProc["state"] !== "in_progress")) {
+          return { done: true, value: nextProc };
+        }
+        const waitSec = typeof nextProc["check_after_secs"] === "number" ? nextProc["check_after_secs"] : 3;
+        return { done: false, delayMs: Math.max(1, waitSec) * 1000 };
+      },
+    });
   }
 
   if (proc && proc["state"] === "failed") {

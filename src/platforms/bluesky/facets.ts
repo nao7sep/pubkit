@@ -2,12 +2,8 @@
  * AT Protocol rich-text facet detection and validation using exact UTF-8 byte offsets.
  */
 
-import {
-  countGraphemes,
-  trimUrlTrailingPunct,
-  utf8ByteLength,
-  type ValidationIssue,
-} from "../../core/index.ts";
+import { countGraphemes, trimUrlTrailingPunct, utf8ByteLength } from "../../core/text.ts";
+import type { ValidationIssue } from "../../core/types.ts";
 import type { BlueskyFacet } from "./types.ts";
 
 const UTF8 = new TextEncoder();

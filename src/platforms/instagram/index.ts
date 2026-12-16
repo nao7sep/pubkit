@@ -1,4 +1,21 @@
-export * from "./types.ts";
-export * from "./validate.ts";
-export * from "./client.ts";
-export * from "./cli.ts";
+export { InstagramClient } from "./client.ts";
+export type * from "./types.ts";
+export {
+  IG_HARD_MAX_HASHTAGS,
+  IG_MAX_ALT_TEXT,
+  IG_MAX_CAPTION_CHARS,
+  IG_MAX_CAROUSEL_ITEMS,
+  IG_MAX_CAROUSEL_VIDEO_BYTES,
+  IG_MAX_CAROUSEL_VIDEO_DURATION_SEC,
+  IG_MAX_IMAGE_BYTES,
+  IG_MAX_MENTIONS,
+  IG_MAX_REEL_BYTES,
+  IG_MAX_REEL_DURATION_SEC,
+  IG_MIN_ASPECT_RATIO,
+  IG_MIN_CAROUSEL_ITEMS,
+  IG_MIN_VIDEO_DURATION_SEC,
+  IG_SAFE_MAX_ASPECT_RATIO,
+  IG_SAFE_MIN_ASPECT_RATIO,
+  IG_SOFT_MAX_HASHTAGS,
+  validateInstagramPost,
+} from "./validate.ts";

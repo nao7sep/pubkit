@@ -174,10 +174,6 @@ export interface BlueskyRefreshMetricsResult {
 
 export interface BlueskyClientOptions {
   credentials: BlueskyCredentials;
-  entrywayUrl?: string;
-  publicApiUrl?: string;
-  videoServiceUrl?: string;
-  plcDirectoryUrl?: string;
   fetch?: FetchLike;
   timeoutMs?: number;
   sessionStore?: SessionStore;

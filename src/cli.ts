@@ -6,16 +6,10 @@
 import { realpathSync } from "node:fs";
 import { isSea } from "node:sea";
 import { fileURLToPath } from "node:url";
-import {
-  CLI_EXIT_CODES,
-  PubKitError,
-  createLogger,
-  exitCodeForError,
-  isPubKitError,
-  redactString,
-  type DiagnosticLogger,
-  type PlatformId,
-} from "./core/index.ts";
+import { CLI_EXIT_CODES, PubKitError, exitCodeForError, isPubKitError } from "./core/errors.ts";
+import { JsonlLogger } from "./core/logger.ts";
+import { redactString } from "./core/redact.ts";
+import type { DiagnosticLogger, PlatformId } from "./core/types.ts";
 import { runBlueskyCli } from "./platforms/bluesky/cli.ts";
 import { runInstagramCli } from "./platforms/instagram/cli.ts";
 import { runThreadsCli } from "./platforms/threads/cli.ts";
@@ -49,7 +43,12 @@ Global options:
   -h, --help           Show help
 `;
 
-const PLATFORMS = new Set<PlatformId>(["x", "bluesky", "threads", "instagram"]);
+const HANDLERS: Record<PlatformId, PlatformCliHandler> = {
+  x: runXCli,
+  bluesky: runBlueskyCli,
+  threads: runThreadsCli,
+  instagram: runInstagramCli,
+};
 
 function extractGlobalFlags(argv: readonly string[]): {
   platform?: string;
@@ -115,16 +114,8 @@ function extractGlobalFlags(argv: readonly string[]): {
   return { platform, rest, compact, logFile, help };
 }
 
-const DEFAULT_HANDLERS: Partial<Record<PlatformId, PlatformCliHandler>> = {
-  x: runXCli,
-  bluesky: runBlueskyCli,
-  threads: runThreadsCli,
-  instagram: runInstagramCli,
-};
-
 export async function runCli(
   argv: readonly string[],
-  handlers: Partial<Record<PlatformId, PlatformCliHandler>> = DEFAULT_HANDLERS,
   io: {
     stdout?: (text: string) => void;
     stderr?: (text: string) => void;
@@ -152,7 +143,7 @@ export async function runCli(
     return CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
-  if (!PLATFORMS.has(parsed.platform as PlatformId)) {
+  if (!Object.hasOwn(HANDLERS, parsed.platform)) {
     writeRawStderr(
       `Error: Unknown platform "${parsed.platform}". Expected one of: x, bluesky, threads, instagram.\n`,
     );
@@ -160,13 +151,9 @@ export async function runCli(
   }
 
   const platform = parsed.platform as PlatformId;
-  const handler = handlers[platform];
-  if (!handler) {
-    writeRawStderr(`Error: Platform "${platform}" CLI adapter is not registered yet.\n`);
-    return CLI_EXIT_CODES.RUNTIME_ERROR;
-  }
+  const handler = HANDLERS[platform];
 
-  const logger = createLogger({
+  const logger = new JsonlLogger({
     logFile: parsed.logFile,
     stderr: (line) => writeRawStderr(`${line}\n`),
   });
@@ -215,20 +202,15 @@ export async function runCli(
   }
 }
 
-export function isDirectInvocation(
-  entry: string | undefined = process.argv[1],
-  moduleUrl: string = import.meta.url,
-  platform: NodeJS.Platform = process.platform,
-  resolvePath: (p: string) => string = realpathSync,
-): boolean {
+function isDirectInvocation(): boolean {
+  const entry = process.argv[1];
   if (!entry) return false;
   try {
-    const resolvedEntry = resolvePath(entry);
-    const resolvedSelf = resolvePath(fileURLToPath(moduleUrl));
-    if (platform === "win32") {
-      return resolvedEntry.toLowerCase() === resolvedSelf.toLowerCase();
-    }
-    return resolvedEntry === resolvedSelf;
+    const resolvedEntry = realpathSync(entry);
+    const resolvedSelf = realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === "win32"
+      ? resolvedEntry.toLowerCase() === resolvedSelf.toLowerCase()
+      : resolvedEntry === resolvedSelf;
   } catch {
     return false;
   }

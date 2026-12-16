@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { loadXCredentials } from "../../src/core/index.ts";
-import { createXClient } from "../../src/platforms/x/index.ts";
+import { XClient } from "../../src/platforms/x/index.ts";
 
 describe("X API v2 live smoke test", () => {
   it("authenticates, posts a minimal disposable tweet, reads it back, and deletes it", async () => {
@@ -18,7 +18,7 @@ describe("X API v2 live smoke test", () => {
     }
 
     const credentials = await loadXCredentials(credPath);
-    const client = createXClient({ credentials });
+    const client = new XClient({ credentials });
 
     const me = await client.getMe();
     expect(me.id).toMatch(/^\d+$/);

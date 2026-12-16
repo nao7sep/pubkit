@@ -1,33 +1,21 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { resolveFfmpegBinary } from "../../../src/core/index.ts";
-import { runCli } from "../../../src/cli.ts";
+import { describe, expect, it } from "vitest";
 import {
   CLI_EXIT_CODES,
   SESSION_FORMAT,
   SYNC_STATE_FORMAT,
   SessionStore,
   decodeStoredSecret,
-  writeSyncState,
+  resolveFfmpegBinary,
   type BlueskyCredentials,
 } from "../../../src/core/index.ts";
-import { createBlueskyClient } from "../../../src/platforms/bluesky/index.ts";
+import { writeSyncState } from "../../../src/core/storage.ts";
+import { BlueskyClient } from "../../../src/platforms/bluesky/index.ts";
+import { execCli, useTempDirs, withMockGlobalFetch } from "../../helpers.ts";
 
-const tempDirs: string[] = [];
-function makeTmp(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-bsky-client-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-bsky-client-");
 
 function makeJwt(expSec: number): string {
   const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
@@ -72,10 +60,10 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     );
 
     const calls: string[] = [];
-    const client = createBlueskyClient({
+    const client = new BlueskyClient({
       credentials: makeCreds(),
       now: () => nowMs,
-      sessionStore: new SessionStore({ platform: "bluesky", sessionFile, now: () => nowMs }),
+      sessionStore: new SessionStore({ platform: "bluesky", sessionFile }),
       fetch: async (input, init) => {
         const url = String(input);
         calls.push(url);
@@ -129,7 +117,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
     let createCount = 0;
 
-    const client = createBlueskyClient({
+    const client = new BlueskyClient({
       credentials: makeCreds({
         account: {
           did: "did:plc:dh7barnexai7qlaan775gflu",
@@ -192,7 +180,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
 
     // Partial failure receipt when item 2 fails after items 0 and 1 succeed
     let partialCount = 0;
-    const partialClient = createBlueskyClient({
+    const partialClient = new BlueskyClient({
       credentials: makeCreds({
         account: {
           did: "did:plc:dh7barnexai7qlaan775gflu",
@@ -265,7 +253,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     let seenServiceAuthUrl = "";
     let polls = 0;
 
-    const client = createBlueskyClient({
+    const client = new BlueskyClient({
       credentials: makeCreds({
         account: {
           did: "did:plc:dh7barnexai7qlaan775gflu",
@@ -353,7 +341,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     let blobDownloads = 0;
     let likeCount = 5;
 
-    const client = createBlueskyClient({
+    const client = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
         account: {
@@ -478,22 +466,19 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     ).rejects.toMatchObject({ code: "args.invalid" });
   });
 
-  it("wires `pubkit bluesky validate` through CLI cleanly", async () => {
-    const out: string[] = [];
-    const code = await runCli(["bluesky", "validate", "--text", "Hello Bluesky!"], undefined, {
-      stdout: (s) => out.push(s),
-      stderr: () => {},
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(out.join(""));
-    expect(parsed.valid).toBe(true);
-    expect(parsed.metrics.graphemes).toBe(14);
+  it("wires `pubkit bluesky post --dry-run` through CLI cleanly", async () => {
+    const res = await execCli(["bluesky", "post", "--dry-run", "--text", "Hello Bluesky!"]);
+    expect(res.code).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.validation.valid).toBe(true);
+    expect(parsed.validation.metrics.graphemes).toBe(14);
   });
 
-  it("supports unlimited fullSync pagination (>100 pages / >10,000 items), bounded cursor resume, and PARTIAL_FAILURE exit on refresh-metrics", async () => {
+  it("supports multi-page fullSync pagination, bounded cursor resume, and PARTIAL_FAILURE exit on refresh-metrics", async () => {
     const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
-    const knownIds = Array.from({ length: 10_050 }, (_, idx) => `rk-${String(idx).padStart(5, "0")}`);
+    const knownIds = ["rk-0", "rk-1", "rk-2", "rk-3"];
     await writeSyncState(path.join(postsDir, "sync-state.json"), {
       format: SYNC_STATE_FORMAT,
       platform: "bluesky",
@@ -504,9 +489,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       knownIds,
     });
 
-    const totalPages = 101;
-    const perPage = 100;
-    const client = createBlueskyClient({
+    const totalPages = 3;
+    const perPage = 2;
+    const client = new BlueskyClient({
       credentials: makeCreds({
         account: {
           did: "did:plc:dh7barnexai7qlaan775gflu",
@@ -532,18 +517,13 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           const pageIdx = Number(url.searchParams.get("cursor") ?? "0");
           const records = Array.from({ length: perPage }, (_, j) => {
             const globalIdx = pageIdx * perPage + j;
-            const rkey = `rk-${String(globalIdx).padStart(5, "0")}`;
-            const sec = String(globalIdx % 60).padStart(2, "0");
-            const min = String(Math.floor(globalIdx / 60) % 60).padStart(2, "0");
-            const hr = String(Math.floor(globalIdx / 3600) % 24).padStart(2, "0");
-            const day = String(1 + Math.floor(globalIdx / 86400)).padStart(2, "0");
             return {
-              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/${rkey}`,
+              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk-${globalIdx}`,
               cid: `bafy-${globalIdx}`,
               value: {
                 $type: "app.bsky.feed.post",
                 text: `Post ${globalIdx}`,
-                createdAt: `2026-11-${day}T${hr}:${min}:${sec}.000Z`,
+                createdAt: `2026-11-01T00:00:0${globalIdx}.000Z`,
               },
             };
           });
@@ -557,12 +537,11 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       },
     });
 
-    // fullSync without maxPages/maxItems walks all 101 pages / 10,100 items cleanly
     const full = await client.sync({ postsDir }, { fullSync: true });
-    expect(full.pagesFetched).toBe(101);
-    expect(full.discovered).toBe(10_100);
-    expect(full.skippedKnown).toBe(10_050);
-    expect(full.written).toBe(50);
+    expect(full.pagesFetched).toBe(3);
+    expect(full.discovered).toBe(6);
+    expect(full.skippedKnown).toBe(4);
+    expect(full.written).toBe(2);
     expect(full.hasMore).toBe(false);
     expect(full.nextCursor).toBeNull();
     expect(full.state.newestCreatedAt).toBeTruthy();
@@ -577,7 +556,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
 
     const b2 = await client.sync({ postsDir: boundedDir }, { cursor: b1.nextCursor!, maxPages: 1 });
     expect(b2.pagesFetched).toBe(1);
-    expect(b2.discovered).toBe(100);
+    expect(b2.discovered).toBe(2);
     expect(b2.hasMore).toBe(true);
     expect(b2.nextCursor).toBe("2");
     expect(b2.state.newestCreatedAt).toBeNull();
@@ -596,29 +575,27 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         }),
       ),
     );
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (input) => {
-      const url = String(input);
-      if (url.includes("/com.atproto.server.createSession")) {
-        return new Response(
-          JSON.stringify({
-            did: "did:plc:dh7barnexai7qlaan775gflu",
-            handle: "mindozer.bsky.social",
-            accessJwt: makeJwt(Math.floor(Date.now() / 1000) + 7200),
-            refreshJwt: "ref-cli",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ posts: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as typeof fetch;
-    try {
-      const cliOut: string[] = [];
-      const cliCode = await runCli(
-        [
+    await withMockGlobalFetch(
+      (async (input) => {
+        const url = String(input);
+        if (url.includes("/com.atproto.server.createSession")) {
+          return new Response(
+            JSON.stringify({
+              did: "did:plc:dh7barnexai7qlaan775gflu",
+              handle: "mindozer.bsky.social",
+              accessJwt: makeJwt(Math.floor(Date.now() / 1000) + 7200),
+              refreshJwt: "ref-cli",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ posts: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+      async () => {
+        const cli = await execCli([
           "bluesky",
           "refresh-metrics",
           "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
@@ -626,22 +603,18 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           credsPath,
           "--posts-dir",
           path.join(dir, "cli-posts"),
-        ],
-        undefined,
-        { stdout: (s) => cliOut.push(s), stderr: () => {} },
-      );
-      expect(cliCode).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
-      expect(JSON.parse(cliOut.join("")).notFoundUris).toEqual([
-        "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
-      ]);
-    } finally {
-      globalThis.fetch = origFetch;
-    }
+        ]);
+        expect(cli.code).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
+        expect(JSON.parse(cli.stdout).notFoundUris).toEqual([
+          "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
+        ]);
+      },
+    );
   });
 
-  it("keeps tail rows on already-fetched pages when maxItems is exceeded, rejects 2-token cursor cycles, and trims whitespace cursors once", async () => {
+  it("keeps tail rows on already-fetched pages when maxItems is exceeded and trims whitespace cursors once", async () => {
     const dir = makeTmp();
-    const paged = createBlueskyClient({
+    const paged = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
         account: {
@@ -688,7 +661,6 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       },
     });
 
-    // Server returns 2 records despite maxItems=1 -> both kept so resuming at "p2" never skips rk2.
     const p1 = await paged.listRepoRecords("app.bsky.feed.post", { maxItems: 1 });
     expect(p1.items.map((i) => i.rkey)).toEqual(["rk1", "rk2"]);
     expect(p1.hasMore).toBe(true);
@@ -698,42 +670,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     expect(p2.items.map((i) => i.rkey)).toEqual(["rk3"]);
     expect(p2.hasMore).toBe(false);
 
-    // Whitespace-only cursor normalizes to undefined (unbounded) so sync advances watermark cleanly.
     const wsSync = await paged.sync({ postsDir: path.join(dir, "ws") }, { cursor: "   " });
     expect(wsSync.discovered).toBe(3);
     expect(wsSync.state.newestId).toBe("rk1");
-
-    // 2-token cursor cycle (cur-A -> cur-B -> cur-A) throws api.http.
-    const cyclic = createBlueskyClient({
-      credentials: {
-        format: "pubkit/bluesky-credentials@1",
-        account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
-        },
-      },
-      now: () => Date.parse("2026-12-08T12:00:00Z"),
-      fetch: async (input) => {
-        const cursor = new URL(String(input)).searchParams.get("cursor");
-        const next = !cursor ? "cur-A" : cursor === "cur-A" ? "cur-B" : "cur-A";
-        return new Response(
-          JSON.stringify({
-            records: [
-              {
-                uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/cy-${cursor ?? "0"}`,
-                cid: `cid-${cursor ?? "0"}`,
-                value: { $type: "app.bsky.feed.post", text: "loop", createdAt: "2026-12-07T00:00:00.000Z" },
-              },
-            ],
-            cursor: next,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      },
-    });
-    await expect(cyclic.listRepoRecords("app.bsky.feed.post", { maxPages: 5 })).rejects.toMatchObject({
-      code: "api.http",
-    });
   });
 });

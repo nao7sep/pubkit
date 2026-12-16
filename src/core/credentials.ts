@@ -95,14 +95,6 @@ function optionalSecret(
   return decoded;
 }
 
-function optionalStringArray(obj: Record<string, unknown> | undefined, key: string): string[] | undefined {
-  if (!obj || obj[key] === undefined) return undefined;
-  const val = obj[key];
-  if (!Array.isArray(val)) return undefined;
-  const items = val.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-  return items.length > 0 ? items : undefined;
-}
-
 function assertCredentialFormat(raw: Record<string, unknown>, platform: PlatformId, filePath: string): void {
   assertPubKitFileHeader(raw, `${platform}-credentials`, filePath, "Credential file");
 }
@@ -151,7 +143,6 @@ export interface XCredentials {
     userId?: string;
   };
   app?: {
-    owner?: string;
     bearerToken?: string;
   };
   oauth1?: {
@@ -180,7 +171,6 @@ export async function loadXCredentials(
 
   const app = appRaw
     ? {
-        owner: optionalPlainString(appRaw, "owner"),
         bearerToken: optionalSecret(appRaw, "bearerToken", filePath, "app.bearerToken"),
       }
     : undefined;
@@ -267,7 +257,6 @@ export interface ThreadsCredentials {
     accessToken: string;
     issuedAt?: string;
     expiresAt?: string;
-    scopes?: string[];
   };
 }
 
@@ -307,7 +296,6 @@ export async function loadThreadsCredentials(
       accessToken,
       issuedAt: optionalPlainString(authRaw, "issuedAt"),
       expiresAt: optionalPlainString(authRaw, "expiresAt"),
-      scopes: optionalStringArray(authRaw, "scopes"),
     },
   };
 }
@@ -317,17 +305,9 @@ export interface InstagramCredentials {
   account: {
     username?: string;
     igUserId: string;
-    facebookPageId?: string;
-  };
-  app?: {
-    appId?: string;
-    appSecret?: string;
   };
   auth: {
     accessToken: string;
-    issuedAt?: string;
-    expiresAt?: string;
-    scopes?: string[];
   };
 }
 
@@ -352,7 +332,6 @@ export async function loadInstagramCredentials(
       { details: { path: filePath } },
     );
   }
-  const appRaw = asOptionalObject(raw["app"], filePath, "app");
   const authRaw = asObject(raw["auth"], filePath, 'Field "auth"');
   const accessToken = optionalSecret(authRaw, "accessToken", filePath, "auth.accessToken");
   if (!accessToken) {
@@ -368,19 +347,9 @@ export async function loadInstagramCredentials(
     account: {
       username: optionalPlainString(accRaw, "username"),
       igUserId,
-      facebookPageId: optionalPlainString(accRaw, "facebookPageId"),
     },
-    app: appRaw
-      ? {
-          appId: optionalPlainString(appRaw, "appId"),
-          appSecret: optionalSecret(appRaw, "appSecret", filePath, "app.appSecret"),
-        }
-      : undefined,
     auth: {
       accessToken,
-      issuedAt: optionalPlainString(authRaw, "issuedAt"),
-      expiresAt: optionalPlainString(authRaw, "expiresAt"),
-      scopes: optionalStringArray(authRaw, "scopes"),
     },
   };
 }
@@ -415,7 +384,6 @@ export function collectCredentialSecrets(creds: AnyPlatformCredentials): string[
       push(creds.auth.accessToken);
       break;
     case "pubkit/instagram-credentials@1":
-      push(creds.app?.appSecret);
       push(creds.auth.accessToken);
       break;
   }

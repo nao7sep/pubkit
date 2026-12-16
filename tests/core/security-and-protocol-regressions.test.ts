@@ -1,8 +1,6 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { runCli } from "../../src/cli.ts";
+import { describe, expect, it } from "vitest";
 import {
   CLI_EXIT_CODES,
   REDACTED,
@@ -11,47 +9,26 @@ import {
   SessionStore,
   canonicalJson,
   encodeObfSecret,
-  readSyncState,
   redactString,
-  stripVolatileUrlQuery,
-  writeSyncState,
 } from "../../src/core/index.ts";
-import { createBlueskyClient, detectBlueskyFacets } from "../../src/platforms/bluesky/index.ts";
-import { createInstagramClient, validateInstagramPost } from "../../src/platforms/instagram/index.ts";
-import { createThreadsClient, extractUniqueLinks } from "../../src/platforms/threads/index.ts";
-import { computeXWeightedLength, createXClient } from "../../src/platforms/x/index.ts";
+import { readSyncState, writeSyncState } from "../../src/core/storage.ts";
+import { stripVolatileUrlQuery } from "../../src/core/text.ts";
+import { BlueskyClient, detectBlueskyFacets } from "../../src/platforms/bluesky/index.ts";
+import { InstagramClient, validateInstagramPost } from "../../src/platforms/instagram/index.ts";
+import { ThreadsClient, extractUniqueLinks } from "../../src/platforms/threads/index.ts";
+import { XClient, computeXWeightedLength } from "../../src/platforms/x/index.ts";
+import { execCli, useTempDirs } from "../helpers.ts";
 
-const tempDirs: string[] = [];
-function makeTmp(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-p2-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-p2-");
 
 describe("Security, data-loss, and protocol regressions", () => {
-  it("rejects reusing SessionStore or SyncState across different accounts or authModes", async () => {
+  it("rejects reusing SessionStore or SyncState across different accounts", async () => {
     const dir = makeTmp();
     const sessionFile = path.join(dir, "sess.json");
-    const storeA = new SessionStore({ platform: "instagram", sessionFile, binding: { accountId: "111", authMode: "instagram-login" } });
-    await storeA.save({
-      format: SESSION_FORMAT,
-      platform: "instagram",
-      accountId: "111",
-      authMode: "instagram-login",
-      accessToken: "tok-a",
-    });
-
-    const storeB = new SessionStore({ platform: "instagram", sessionFile, binding: { accountId: "222", authMode: "instagram-login" } });
+    const storeA = new SessionStore({ platform: "threads", sessionFile, binding: { accountId: "111" } });
+    await storeA.save({ format: SESSION_FORMAT, platform: "threads", accountId: "111", accessToken: "tok-a" });
+    const storeB = new SessionStore({ platform: "threads", sessionFile, binding: { accountId: "222" } });
     await expect(storeB.load()).rejects.toMatchObject({ code: "store.invalid" });
-
-    const storeWrongMode = new SessionStore({ platform: "instagram", sessionFile, binding: { accountId: "111", authMode: "facebook-login" } });
-    await expect(storeWrongMode.load()).rejects.toMatchObject({ code: "store.invalid" });
 
     const stateFile = path.join(dir, "sync-state.json");
     await writeSyncState(stateFile, {
@@ -69,7 +46,7 @@ describe("Security, data-loss, and protocol regressions", () => {
   });
 
   it("rejects non-HTTPS Bluesky PDS endpoints and unverified handle->DID redirects", async () => {
-    const httpClient = createBlueskyClient({
+    const httpClient = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
         account: { did: "did:plc:abc", pdsEndpoint: "http://evil.example.com" },
@@ -78,7 +55,7 @@ describe("Security, data-loss, and protocol regressions", () => {
     });
     await expect(httpClient.resolveIdentity()).rejects.toMatchObject({ code: "auth.failed" });
 
-    const unpinnedClient = createBlueskyClient({
+    const unpinnedClient = new BlueskyClient({
       credentials: {
         format: "pubkit/bluesky-credentials@1",
         account: { handle: "victim.bsky.social" },
@@ -110,7 +87,7 @@ describe("Security, data-loss, and protocol regressions", () => {
     const nowMs = Date.parse("2026-12-08T12:00:00Z");
 
     let hasNextToken = true;
-    const client = createXClient({
+    const client = new XClient({
       credentials: {
         format: "pubkit/x-credentials@1",
         account: { userId: "1", username: "u" },
@@ -203,36 +180,40 @@ describe("Security, data-loss, and protocol regressions", () => {
     expect(redacted).toContain(REDACTED);
 
     // --dry-run on delete must fail with exit 2 (not execute live).
-    const deleteDryCode = await runCli(["x", "delete", "123", "--dry-run"], undefined, {
-      stdout: () => {},
-      stderr: () => {},
-    });
-    expect(deleteDryCode).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    const deleteDry = await execCli(["x", "delete", "123", "--dry-run"]);
+    expect(deleteDry.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
 
     // --text on instagram post must fail with exit 2 (not publish empty caption).
-    const igTextCode = await runCli(
-      ["instagram", "validate", "--image-url", "https://cdn.example.com/a.jpg", "--text", "Wrong flag"],
-      undefined,
-      { stdout: () => {}, stderr: () => {} },
-    );
-    expect(igTextCode).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    const igText = await execCli([
+      "instagram",
+      "post",
+      "--dry-run",
+      "--image-url",
+      "https://cdn.example.com/a.jpg",
+      "--text",
+      "Wrong flag",
+    ]);
+    expect(igText.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
 
     // --trial-strategy without --kind infers trial-reel (never silently publishes a public Reel).
-    const igOut: string[] = [];
-    const igTrialCode = await runCli(
-      ["instagram", "validate", "--video-url", "https://cdn.example.com/v.mp4", "--trial-strategy", "MANUAL"],
-      undefined,
-      { stdout: (s) => igOut.push(s), stderr: () => {} },
-    );
-    expect(igTrialCode).toBe(CLI_EXIT_CODES.SUCCESS);
-    expect(JSON.parse(igOut.join("")).metrics.kind).toBe("trial-reel");
+    const igTrial = await execCli([
+      "instagram",
+      "post",
+      "--dry-run",
+      "--video-url",
+      "https://cdn.example.com/v.mp4",
+      "--trial-strategy",
+      "MANUAL",
+    ]);
+    expect(igTrial.code).toBe(CLI_EXIT_CODES.SUCCESS);
+    expect(JSON.parse(igTrial.stdout).validation.metrics.kind).toBe("trial-reel");
 
     // Unknown --kind must fail validation rather than returning valid: true.
     expect(validateInstagramPost({ kind: "unknown" as never }).valid).toBe(false);
   });
 
   it("Instagram preserves live pub.id when firstComment fails and uses Story-safe insights metrics", async () => {
-    const fbClient = createInstagramClient({
+    const fbClient = new InstagramClient({
       credentials: {
         format: "pubkit/instagram-credentials@1",
         account: { igUserId: "100" },
@@ -290,9 +271,10 @@ describe("Security, data-loss, and protocol regressions", () => {
     // Threads preserves URL path case (youtu.be/Ab !== youtu.be/aB).
     expect(extractUniqueLinks("https://youtu.be/Ab https://youtu.be/aB")).toHaveLength(2);
 
-    // Threads calls unversioned /refresh_access_token and falls back safely to still-valid token on 500.
+    // Threads calls unversioned /refresh_access_token, surfaces a visible warning on 500, and continues with still-valid token.
     let seenRefreshUrl = "";
-    const th = createThreadsClient({
+    const refreshWarnings: string[] = [];
+    const th = new ThreadsClient({
       credentials: {
         format: "pubkit/threads-credentials@1",
         account: { userId: "u1" },
@@ -302,6 +284,7 @@ describe("Security, data-loss, and protocol regressions", () => {
           expiresAt: "2026-12-10T00:00:00.000Z",
         },
       },
+      onWarn: (msg) => refreshWarnings.push(msg),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
       fetch: async (input) => {
         const u = String(input);
@@ -319,6 +302,8 @@ describe("Security, data-loss, and protocol regressions", () => {
     expect(me.id).toBe("u1");
     expect(seenRefreshUrl).toMatch(/^https:\/\/graph\.threads\.net\/refresh_access_token\?/);
     expect(seenRefreshUrl).not.toContain("/v1.0/refresh_access_token");
+    expect(refreshWarnings).toHaveLength(1);
+    expect(refreshWarnings[0]).toContain("Proactive Threads token refresh failed");
 
     // Case-insensitive stripVolatileUrlQuery, verbatim canonicalJson, and __proto__ safety.
     expect(stripVolatileUrlQuery("https://cdn.test/a.jpg?x-amz-signature=abc&Keep=1")).toBe("https://cdn.test/a.jpg?Keep=1");

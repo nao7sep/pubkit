@@ -2,36 +2,29 @@
  * Meta Threads API client (`graph.threads.net/v1.0`) using shared Meta Graph helpers and archive sync.
  */
 
+import { collectCredentialSecrets } from "../../core/credentials.ts";
+import { PubKitError, isPubKitError, throwIfAborted } from "../../core/errors.ts";
+import { HttpTransport } from "../../core/http.ts";
+import { paginateCursor, pollUntilDone, runThreadLoop } from "../../core/loops.ts";
+import { redactString } from "../../core/redact.ts";
+import { SESSION_FORMAT, SessionStore, type StoredSessionRecord } from "../../core/session-store.ts";
+import { sleep as defaultSleep } from "../../core/sleep.ts";
+import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
-  HttpTransport,
-  PubKitError,
-  SessionStore,
   archiveMediaList,
-  collectCredentialSecrets,
   filterRecentIdsBeforeFetch,
   isFatalSyncError,
-  isPubKitError,
   mergeExistingMediaList,
-  normalizeUtcTimestamp,
   persistRefreshedMetrics,
-  readSyncState,
-  resolveStorageLayout,
   runArchiveSync,
-  sleep as defaultSleep,
-  stripVolatileUrlQuery,
-  throwIfAborted,
-  type StorageLayout,
-  type StoredSessionRecord,
-  type SyncItemError,
-  type ThreadReceipt,
-  type ValidationResult,
-} from "../../core/index.ts";
+} from "../../core/sync-runner.ts";
+import { normalizeUtcTimestamp, stripVolatileUrlQuery } from "../../core/text.ts";
+import type { StorageLayout, SyncItemError, ThreadReceipt } from "../../core/types.ts";
 import {
+  classifyMetaGraphError,
   extFromMediaUrl,
   parseMetaInsightsMap,
-  refreshMetaLongLivedToken,
   requestMetaGraph,
-  resolveMetaAccessToken,
 } from "../meta/graph.ts";
 import type {
   ThreadsActivityOptions,
@@ -51,8 +44,29 @@ import type {
 } from "./types.ts";
 import { inferThreadsMediaType, validateThreadsPost } from "./validate.ts";
 
-const DEFAULT_THREADS_BASE_URL = "https://graph.threads.net/v1.0";
+const THREADS_BASE_URL = "https://graph.threads.net/v1.0";
+const THREADS_REFRESH_URL = "https://graph.threads.net/refresh_access_token";
+const THREADS_MIN_REFRESH_AGE_MS = 24 * 60 * 60 * 1000;
+const THREADS_REFRESH_BEFORE_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 const THREADS_CURSOR_PREFIX = "pk1.";
+
+function isSessionExpired(session: StoredSessionRecord | null, nowMs: number): boolean {
+  if (!session?.expiresAt) return false;
+  const expMs = Date.parse(session.expiresAt);
+  return Number.isFinite(expMs) && nowMs >= expMs;
+}
+
+function needsProactiveRefresh(session: StoredSessionRecord | null, nowMs: number): boolean {
+  if (!session?.accessToken) return false;
+  const expMs = session.expiresAt ? Date.parse(session.expiresAt) : NaN;
+  if (!Number.isFinite(expMs) || nowMs >= expMs) return false;
+  // When issuedAt is omitted, assume token may already be >=24h old once inside the 7-day expiry window.
+  const issuedMs = session.issuedAt ? Date.parse(session.issuedAt) : NaN;
+  if (Number.isFinite(issuedMs) && nowMs - issuedMs < THREADS_MIN_REFRESH_AGE_MS) {
+    return false;
+  }
+  return expMs - nowMs <= THREADS_REFRESH_BEFORE_EXPIRY_MS;
+}
 
 interface ThreadsCursorState {
   t?: string | null;
@@ -220,19 +234,19 @@ function normalizeThreadsPost(raw: Record<string, unknown>): ThreadsPostRecord {
 
 export class ThreadsClient {
   private readonly credentials: ThreadsClientOptions["credentials"];
-  private readonly baseUrl: string;
   private readonly http: HttpTransport;
   private readonly sessionStore: SessionStore;
   private readonly sessionAccountId: string;
   private readonly logger?: ThreadsClientOptions["logger"];
+  private readonly onWarn: (message: string) => void;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private cachedUserId: string | null;
 
   constructor(options: ThreadsClientOptions) {
     this.credentials = options.credentials;
-    this.baseUrl = (options.baseUrl ?? DEFAULT_THREADS_BASE_URL).replace(/\/+$/, "");
     this.logger = options.logger;
+    this.onWarn = options.onWarn ?? ((msg) => process.stderr.write(`Warning: ${msg}\n`));
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? defaultSleep;
     this.cachedUserId = options.credentials.account?.userId ?? null;
@@ -245,7 +259,7 @@ export class ThreadsClient {
       secrets,
       now: this.now,
     });
-    this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "threads", now: this.now });
+    this.sessionStore = options.sessionStore ?? new SessionStore({ platform: "threads" });
     // Anchor session binding to immutable identity (never hash rotating access tokens so re-auth succeeds).
     this.sessionAccountId = this.credentials.account?.userId
       ? this.credentials.account.userId
@@ -257,57 +271,82 @@ export class ThreadsClient {
     this.sessionStore.setBinding({ accountId: this.sessionAccountId });
   }
 
-  validatePost(input: ThreadsPostInput): ValidationResult {
-    return validateThreadsPost(input);
-  }
-
-  validateThread(items: readonly ThreadsPostInput[]): { valid: boolean; results: ValidationResult[] } {
-    if (items.length === 0) {
-      throw new PubKitError("args.invalid", "Thread requires at least one post item.");
-    }
-    const results = items.map((item) => validateThreadsPost(item));
-    return { valid: results.every((r) => r.valid), results };
-  }
-
   private async getAccessToken(signal?: AbortSignal): Promise<string> {
-    return resolveMetaAccessToken({
+    const existing = await this.sessionStore.load();
+    const credSession: StoredSessionRecord = {
+      format: SESSION_FORMAT,
       platform: "threads",
-      platformLabel: "Threads",
-      grantType: "th_refresh_token",
       accountId: this.sessionAccountId,
-      credentialsAuth: this.credentials.auth,
-      graphBaseUrl: this.baseUrl,
-      http: this.http,
-      sessionStore: this.sessionStore,
-      now: this.now,
-      onProactiveRefreshFailure: (err) => {
-        this.logger?.warn("threads.token.refresh_fallback", "Proactive Threads token refresh failed; continuing with unexpired token", {}, err);
-      },
-      signal,
-    });
-  }
+      accessToken: this.credentials.auth.accessToken,
+      ...(this.credentials.auth.issuedAt ? { issuedAt: this.credentials.auth.issuedAt } : {}),
+      ...(this.credentials.auth.expiresAt ? { expiresAt: this.credentials.auth.expiresAt } : {}),
+    };
 
-  async refreshLongLivedToken(signal?: AbortSignal): Promise<StoredSessionRecord> {
-    const accountId = this.sessionAccountId;
-    return this.sessionStore.ensureSession(
-      () => false,
-      async (current) => {
-        const next = await refreshMetaLongLivedToken({
-          platform: "threads",
-          platformLabel: "Threads",
-          grantType: "th_refresh_token",
-          accountId,
-          graphBaseUrl: this.baseUrl,
-          currentToken: current?.accessToken ?? this.credentials.auth.accessToken,
-          http: this.http,
-          now: this.now,
-          signal,
-        });
-        this.http.addSecrets([next.accessToken]);
-        return next;
-      },
-      signal,
-    );
+    let active = credSession;
+    if (existing) {
+      const existExp = existing.expiresAt ? Date.parse(existing.expiresAt) : NaN;
+      const credExp = credSession.expiresAt ? Date.parse(credSession.expiresAt) : NaN;
+      const nowMs = this.now();
+      if (!Number.isFinite(existExp) || existExp > nowMs) {
+        if (!Number.isFinite(credExp) || !Number.isFinite(existExp) || existExp >= credExp) {
+          active = existing;
+        }
+      }
+    }
+
+    this.http.addSecrets([active.accessToken]);
+
+    if (!needsProactiveRefresh(active, this.now())) {
+      return active.accessToken;
+    }
+
+    try {
+      const refreshed = await this.sessionStore.ensureSession(
+        (s) => {
+          if (!s?.accessToken) return false;
+          const nowMs = this.now();
+          return !isSessionExpired(s, nowMs) && !needsProactiveRefresh(s, nowMs);
+        },
+        async (current) => {
+          const nowMs = this.now();
+          const tokenToRefresh =
+            current?.accessToken && !isSessionExpired(current, nowMs)
+              ? current.accessToken
+              : active.accessToken;
+          const sp = new URLSearchParams({
+            grant_type: "th_refresh_token",
+            access_token: tokenToRefresh,
+          });
+          const res = await this.http.requestJson<{ access_token?: string; expires_in?: number }>(
+            `${THREADS_REFRESH_URL}?${sp.toString()}`,
+            { method: "GET", signal },
+          );
+          if (res.status < 200 || res.status >= 300 || !res.data?.access_token) {
+            throw classifyMetaGraphError("Threads", res.status, res.data, this.http.getSecrets(), res.rateLimit);
+          }
+          const refreshedAt = this.now();
+          const expiresInSec = res.data.expires_in ?? 60 * 24 * 60 * 60;
+          const next: StoredSessionRecord = {
+            format: SESSION_FORMAT,
+            platform: "threads",
+            accountId: this.sessionAccountId,
+            accessToken: res.data.access_token,
+            issuedAt: new Date(refreshedAt).toISOString(),
+            expiresAt: new Date(refreshedAt + expiresInSec * 1000).toISOString(),
+          };
+          this.http.addSecrets([next.accessToken]);
+          return next;
+        },
+        signal,
+      );
+      return refreshed.accessToken;
+    } catch (err) {
+      const reason = redactString(err instanceof Error ? err.message : String(err), this.http.getSecrets());
+      const message = `Proactive Threads token refresh failed (${reason}); continuing with current unexpired token.`;
+      this.logger?.warn("threads.token.refresh_fallback", message, {}, err);
+      this.onWarn(message);
+      return active.accessToken;
+    }
   }
 
   private async requestGraph<T>(
@@ -319,7 +358,7 @@ export class ThreadsClient {
     const token = await this.getAccessToken(signal);
     return requestMetaGraph<T>({
       platformLabel: "Threads",
-      graphBaseUrl: this.baseUrl,
+      graphBaseUrl: THREADS_BASE_URL,
       method,
       endpoint,
       token,
@@ -357,35 +396,25 @@ export class ThreadsClient {
   }
 
   private async pollContainer(creationId: string, signal?: AbortSignal): Promise<void> {
-    let consecutiveTransient = 0;
-    for (let attempt = 0; attempt < 150; attempt += 1) {
-      try {
+    await pollUntilDone<void>({
+      timeoutMessage: `Timed out waiting for Threads container ${creationId}.`,
+      timeoutDetails: { creationId },
+      sleep: this.sleep,
+      signal,
+      check: async () => {
         const { data } = await this.requestGraph<Record<string, unknown>>(
           "GET",
           `/${encodeURIComponent(creationId)}`,
           { fields: "id,status,error_message" },
           signal,
         );
-        consecutiveTransient = 0;
         const status = String(data["status"] ?? "").toUpperCase();
-        if (status === "FINISHED" || status === "PUBLISHED") return;
+        if (status === "FINISHED" || status === "PUBLISHED") return { done: true, value: undefined };
         if (status === "ERROR" || status === "EXPIRED") {
-          const errMsg = String(data["error_message"] ?? status);
-          throw classifyContainerStatusError(errMsg);
+          throw classifyContainerStatusError(String(data["error_message"] ?? status));
         }
-      } catch (err) {
-        const transient =
-          isPubKitError(err) &&
-          (err.code === "api.network" ||
-            err.code === "api.timeout" ||
-            (err.code === "api.http" && (err.httpStatus ?? 0) >= 500));
-        if (!transient || consecutiveTransient >= 2) throw err;
-        consecutiveTransient += 1;
-      }
-      await this.sleep(2_000, signal);
-    }
-    throw new PubKitError("api.timeout", `Timed out waiting for Threads container ${creationId}.`, {
-      details: { creationId },
+        return { done: false };
+      },
     });
   }
 
@@ -516,56 +545,21 @@ export class ThreadsClient {
     items: readonly ThreadsPostInput[],
     options: ThreadsThreadOptions = {},
   ): Promise<ThreadReceipt<ThreadsPostRecord>> {
-    const preflight = this.validateThread(items);
-    if (!preflight.valid) {
-      const errors = preflight.results.flatMap((r, idx) =>
-        r.issues.filter((i) => i.severity === "error").map((i) => `[item ${idx}] ${i.message}`),
-      );
-      throw new PubKitError(
-        "validation.failed",
-        `Threads chain validation failed before publishing item 0: ${errors.join("; ")}`,
-        { details: { results: preflight.results } },
-      );
-    }
-
-    const delayMs = options.delayMs ?? 1_000;
-    const completed: ThreadReceipt<ThreadsPostRecord>["completed"] = [];
-    let replyToId = items[0]!.replyToId;
-
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i]!;
-      const effective: ThreadsPostInput = replyToId ? { ...item, replyToId } : item;
-      try {
-        if (i > 0 && delayMs > 0) {
-          await this.sleep(delayMs, options.signal);
-        }
-        const created = await this.post(effective, options.signal);
-        completed.push({ index: i, result: created });
-        replyToId = created.id;
-      } catch (err) {
-        const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
-        this.logger?.error(
-          "threads.thread.failed",
-          `Threads chain failed at item ${i} (${completed.length} published)`,
-          { failed_index: i, completed_count: completed.length, code: pkErr.code },
-          pkErr,
-        );
-        return {
-          ok: false,
-          partial: completed.length > 0,
-          completed,
-          failedIndex: i,
-          error: {
-            code: pkErr.code,
-            message: pkErr.message,
-            ...(pkErr.httpStatus !== undefined ? { httpStatus: pkErr.httpStatus } : {}),
-            ...(pkErr.rateLimit ? { rateLimit: pkErr.rateLimit } : {}),
-          },
-        };
-      }
-    }
-
-    return { ok: true, partial: false, completed };
+    return runThreadLoop({
+      platform: "threads",
+      platformLabel: "Threads",
+      items,
+      validateItem: (item) => validateThreadsPost(item),
+      buildEffectiveItem: (item, index, completed) => {
+        const replyToId = index === 0 ? item.replyToId : completed[index - 1]!.result.id;
+        return replyToId ? { ...item, replyToId } : item;
+      },
+      publishItem: (item, signal) => this.post(item, signal),
+      delayMs: options.delayMs ?? 1_000,
+      sleep: this.sleep,
+      logger: this.logger,
+      signal: options.signal,
+    });
   }
 
   async delete(mediaId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
@@ -587,57 +581,30 @@ export class ThreadsClient {
     extraParams: Record<string, string>,
     options: { maxPages: number; maxItems: number; cursor?: string; signal?: AbortSignal },
   ): Promise<ThreadsFeedResult> {
-    const items: ThreadsPostRecord[] = [];
-    const seen = new Set<string>();
-    const seenCursors = new Set<string>();
-    let after: string | undefined = options.cursor?.trim() || undefined;
-    if (after) seenCursors.add(after);
-    let pagesFetched = 0;
-    let hasMore = false;
-    let lastRateLimit: ThreadsFeedResult["rateLimit"];
+    return paginateCursor({
+      maxPages: options.maxPages,
+      maxItems: options.maxItems,
+      initialCursor: options.cursor,
+      label: `Threads ${edgePath}`,
+      fetchPage: async ({ cursor, remaining }) => {
+        const params: Record<string, string> = {
+          fields: THREAD_FIELDS,
+          limit: String(Math.min(100, remaining)),
+          ...extraParams,
+        };
+        if (cursor) params["after"] = cursor;
 
-    while (pagesFetched < options.maxPages && items.length < options.maxItems) {
-      const limit = Math.min(100, options.maxItems - items.length);
-      const params: Record<string, string> = {
-        fields: THREAD_FIELDS,
-        limit: String(limit),
-        ...extraParams,
-      };
-      if (after) params["after"] = after;
+        const { data, rateLimit } = await this.requestGraph<{
+          data?: Array<Record<string, unknown>>;
+          paging?: { cursors?: { after?: string }; next?: string };
+        }>("GET", edgePath, params, options.signal);
 
-      const { data, rateLimit } = await this.requestGraph<{
-        data?: Array<Record<string, unknown>>;
-        paging?: { cursors?: { after?: string }; next?: string };
-      }>("GET", edgePath, params, options.signal);
-
-      pagesFetched += 1;
-      lastRateLimit = rateLimit;
-
-      const rows = data?.data ?? [];
-      for (const row of rows) {
-        const rec = normalizeThreadsPost(row);
-        if (!rec.id || seen.has(rec.id)) continue;
-        seen.add(rec.id);
-        items.push(rec);
-      }
-
-      const nextAfter = data?.paging?.cursors?.after;
-      if (!nextAfter || !data?.paging?.next) {
-        after = undefined;
-        hasMore = false;
-        break;
-      }
-      if (seenCursors.has(nextAfter)) {
-        throw new PubKitError("api.http", `Threads pagination cursor repeated on ${edgePath}.`, {
-          details: { edgePath, cursor: nextAfter },
-        });
-      }
-      seenCursors.add(nextAfter);
-      after = nextAfter;
-      hasMore = true;
-    }
-
-    return { items, nextCursor: after ?? null, hasMore, pagesFetched, rateLimit: lastRateLimit };
+        const nextCursor = data?.paging?.next ? data?.paging?.cursors?.after : undefined;
+        return { rows: data?.data ?? [], nextCursor, rateLimit };
+      },
+      mapRow: (row) => normalizeThreadsPost(row),
+      getKey: (item) => item.id,
+    });
   }
 
   async getActivity(options: ThreadsActivityOptions = {}): Promise<ThreadsFeedResult> {
@@ -988,8 +955,4 @@ export class ThreadsClient {
       ...(typeof data["is_verified"] === "boolean" ? { isVerified: data["is_verified"] } : {}),
     };
   }
-}
-
-export function createThreadsClient(options: ThreadsClientOptions): ThreadsClient {
-  return new ThreadsClient(options);
 }

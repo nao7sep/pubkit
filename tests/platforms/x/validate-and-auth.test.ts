@@ -1,32 +1,19 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { isPubKitError, type XCredentials } from "../../../src/core/index.ts";
+import { XAuthProvider, buildOAuth1Header } from "../../../src/platforms/x/auth.ts";
 import {
-  XAuthProvider,
   X_PPU_POST_NO_URL_USD,
   X_PPU_POST_WITH_URL_USD,
-  buildOAuth1Header,
   computeXWeightedLength,
   validateXPost,
   validateXSearchQuery,
 } from "../../../src/platforms/x/index.ts";
+import { useTempDirs } from "../../helpers.ts";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-x-val-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-x-val-");
+const makeTempDir = async (): Promise<string> => makeTmp();
 
 describe("X weighted length and pre-flight validation", () => {
   it("computes twitter-text v3 weights for ASCII, CJK, ZWJ emoji, and t.co URLs", () => {

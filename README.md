@@ -13,9 +13,9 @@ PubKit is built for automated pipelines, scripts, and agents that need predictab
 Platform SDKs (where they even exist—Threads and Instagram lack official Node publishing SDKs) wrap raw endpoints, leaving every script or agent to rebuild the operational safeguards around them. PubKit focuses strictly on the publishing, curation, and archiving layer with consistent cross-platform guarantees:
 
 - **Direct, minimal official-API coverage:** One thin HTTP transport across X, Bluesky, Threads, and Instagram with structured error codes, secret redaction, timeout/abort propagation, and rate-limit parsing.
-- **Offline pre-flight validation:** Catch weighted character limits, X Pay-Per-Use URL surcharges, Bluesky grapheme/byte/facet rules, and Meta aspect-ratio/hashtag constraints via `validate` or `--dry-run` before touching any API.
+- **Offline pre-flight validation:** Catch weighted character limits, X Pay-Per-Use URL surcharges, Bluesky grapheme/byte/facet rules, and Meta aspect-ratio/hashtag constraints via `post --dry-run` or `thread --dry-run` before touching any API.
 - **Batteries-included outbound media sanitization:** Local images and videos are automatically cleaned and sized before upload (using bundled `sharp` and pure-GPLv3 FFmpeg `9.1`, with no OS-installed FFmpeg required), while leaving source files on disk untouched.
-- **Pre-validated threads with partial-failure receipts:** Multi-post threads validate text, facets, and constraints across all items before post #1 and return structured partial-completion receipts if a later post fails; rotating OAuth/JWT tokens use process-locked atomic `--session-file` storage.
+- **Pre-validated threads with partial-failure receipts:** Multi-post threads validate text, facets, and constraints across all items before post #1 and return structured partial-completion receipts if a later post fails; rotating OAuth/JWT tokens use atomic `0600` `--session-file` storage.
 - **Git-friendly idempotent local sync:** `sync` and `refresh-metrics` write recursive sorted-key Canonical JSON with byte-equality no-op writes and zero-HTTP media deduplication (`media_key`, `cid`, `media_id`).
 
 ## Quickstart
@@ -37,14 +37,14 @@ Extract the archive and run directly from the extracted folder:
 
 ```bash
 ./pubkit --help
-./pubkit x validate --text "Hello from PubKit!"
+./pubkit x post --dry-run --text "Hello from PubKit!"
 ```
 
 On Windows PowerShell:
 
 ```powershell
 .\pubkit.exe --help
-.\pubkit.exe x validate --text "Hello from PubKit!"
+.\pubkit.exe x post --dry-run --text "Hello from PubKit!"
 ```
 
 ### Option B: From Source (Node.js / TypeScript)
@@ -68,11 +68,11 @@ You can invoke the CLI directly with `node dist/cli.js` (or run `npm link` to ex
 ### 1. Run an offline validation (no credentials required)
 
 ```bash
-node dist/cli.js x validate --text "Hello from PubKit!"
-node dist/cli.js bluesky validate --text "Hello from PubKit!" --lang en
+node dist/cli.js x post --dry-run --text "Hello from PubKit!"
+node dist/cli.js bluesky post --dry-run --text "Hello from PubKit!" --lang en
 ```
 
-Every platform supports offline `validate` and `post --dry-run` (plus `thread --dry-run` on X, Bluesky, and Threads) to check platform-specific length rules, URL/emoji weighting, media constraints, and normalized payloads before calling any API.
+Every platform supports offline `post --dry-run` (plus `thread --dry-run` on X, Bluesky, and Threads) to check platform-specific length rules, URL/emoji weighting, media constraints, and normalized payloads before calling any API.
 
 ### 2. Configure credentials and run authenticated commands
 
@@ -109,10 +109,10 @@ node dist/cli.js x sync --help
 
 | Platform | Authentication | Core Capabilities | Notable Platform Limits |
 | --- | --- | --- | --- |
-| **X** (`x`) | OAuth 1.0a user context + optional App Bearer | `validate`, `me`, `post`, `thread`, `delete`, `get`, `sync`, `refresh-metrics`, `search` (recent & `--archive`), `list-tweets`, `resolve-user` | X API reads are billed per resource returned and writes per request; `non_public_metrics` / `organic_metrics` cover posts up to 30 days old. |
-| **Bluesky** (`bluesky`) | App Password + automatic DID/PDS discovery | `validate`, `resolve`, `identity`, `post` (images), `thread` (images & local MP4 video via JSON/library), `delete`, `get`, `sync` (lossless `getBlob`), `refresh-metrics`, `search`, `feed`, `list-feed` | Pass `--session-file` to reuse JWTs and avoid login rate limits; `delete` is scoped to `app.bsky.feed.post`. |
-| **Threads** (`threads`) | OAuth 2.0 + proactive 60-day token refresh | `validate`, `me`, `post`, `thread`, `delete`, `sync` (posts + replies), `refresh-metrics`, `account-insights`, `search`, `profile` | In Meta Development Mode, `search` is scoped to your own tester posts and `profile` requires App Review / Advanced Access; `saves` is unavailable (`null`). |
-| **Instagram** (`instagram`) | Facebook Login (`graph.facebook.com` + `rupload.facebook.com`) | `validate`, `post` (photo + `--first-comment`, carousel, local MP4/MOV `reel`, `trial-reel`), `delete`, `sync`, `refresh-metrics` (unified `views`), `account-insights`, `discover-profile`, `hashtag-search` | `trial-reel` requires 1,000+ followers; `hashtag-search` requires Meta App Review (`Instagram Public Content Access`). |
+| **X** (`x`) | OAuth 1.0a user context + optional App Bearer | `me`, `post`, `thread`, `delete`, `get`, `sync`, `refresh-metrics`, `search` (recent & `--archive`), `list-tweets`, `resolve-user` | X API reads are billed per resource returned and writes per request; `non_public_metrics` / `organic_metrics` cover posts up to 30 days old. |
+| **Bluesky** (`bluesky`) | App Password + automatic DID/PDS discovery | `resolve`, `identity`, `post` (images), `thread` (images & local MP4 video via JSON/library), `delete`, `get`, `sync` (lossless `getBlob`), `refresh-metrics`, `search`, `feed`, `list-feed` | Pass `--session-file` to reuse JWTs and avoid login rate limits; `delete` is scoped to `app.bsky.feed.post`. |
+| **Threads** (`threads`) | OAuth 2.0 + proactive 60-day token refresh | `me`, `post`, `thread`, `delete`, `sync` (posts + replies), `refresh-metrics`, `account-insights`, `search`, `profile` | In Meta Development Mode, `search` is scoped to your own tester posts and `profile` requires App Review / Advanced Access; `saves` is unavailable (`null`). |
+| **Instagram** (`instagram`) | Facebook Login (`graph.facebook.com` + `rupload.facebook.com`) | `post` (photo + `--first-comment`, carousel, local MP4/MOV `reel`, `trial-reel`), `delete`, `sync`, `refresh-metrics` (unified `views`), `account-insights`, `discover-profile`, `hashtag-search` | `trial-reel` requires 1,000+ followers; `hashtag-search` requires Meta App Review (`Instagram Public Content Access`). |
 
 ## Outbound Media Sanitization and Optimization
 
@@ -120,7 +120,7 @@ For every platform that accepts local binary uploads (**X** images/videos, **Blu
 
 - **Images (`sharp`, in memory):** Bakes EXIF orientation upright, converts any embedded ICC profile (such as Display P3) into independently valid sRGB, strips all EXIF/XMP/IPTC/ICC metadata (including GPS coordinates and timestamps), bounds dimensions inside `3840 × 3840` without enlargement, and encodes as WebP (`quality 82`, `effort 4`, `smartSubsample`, `alphaQuality 100`). If the encoded WebP still exceeds the platform's hard byte cap (e.g. Bluesky `2 MB`, Bluesky external thumbnail `1 MB`, X `5 MB`), quality stays fixed at `82` while the bounding box steps down in `1/8` increments (`3360 → 2880 → 2400 → 1920 → 1440 → 960` px) until it fits. Animated GIFs, animated WebP, and APNG pass through untouched, and Bluesky automatically populates `aspectRatio` from the prepared single-frame dimensions.
 - **Videos (FFmpeg `9.1`, lossless stream copy):** Inspects duration and dimensions and remuxes via `-map_metadata -1 -map_metadata:s:v -1 -map_metadata:s:a -1 -map_chapters -1 -map 0:V -map 0:a? -c copy -movflags +faststart` inside a private (`0700`) temporary directory cleaned up immediately after upload, stripping global and stream-level GPS, timestamps, and non-AV telemetry tracks without re-encoding.
-- **Raw opt-out (`--raw-media` / `rawMedia: true`):** Pass `--raw-media` on CLI (`post`, `thread`, `validate`) or `rawMedia: true` in library inputs to bypass resizing, color conversion, metadata stripping, and ffmpeg invocation and upload the original file bytes untouched.
+- **Raw opt-out (`--raw-media` / `rawMedia: true`):** Pass `--raw-media` on CLI (`post`, `thread`) or `rawMedia: true` in library inputs to bypass resizing, color conversion, metadata stripping, and ffmpeg invocation and upload the original file bytes untouched.
 
 ## Local Archive Storage Layout
 
@@ -144,7 +144,7 @@ PubKit exports a unified entry point (`pubkit`) as well as per-platform subpath 
 
 ```ts
 import { loadBlueskyCredentials, SessionStore } from "pubkit";
-import { BlueskyClient } from "pubkit/bluesky";
+import { BlueskyClient, validateBlueskyPost } from "pubkit/bluesky";
 
 const credentials = await loadBlueskyCredentials("/path/to/bsky-account.json");
 const sessionStore = new SessionStore({
@@ -153,7 +153,7 @@ const sessionStore = new SessionStore({
 });
 
 const client = new BlueskyClient({ credentials, sessionStore });
-const check = client.validatePost({ text: "Hello from PubKit!", langs: ["en"] });
+const check = validateBlueskyPost({ text: "Hello from PubKit!", langs: ["en"] });
 if (check.valid) {
   const result = await client.sync({ dir: "/path/to/archive/bluesky" });
   console.log(result.written, result.mediaDownloaded);
@@ -162,7 +162,7 @@ if (check.valid) {
 
 ## Security and Diagnostics
 
-- **Credential hygiene:** Keep credential and `--session-file` files `chmod 600` on POSIX systems (after verifying a valid PubKit format header, PubKit warns on `stderr` and automatically tightens group/world-readable files to `chmod 600`). Rotating session tokens stay in lock-protected `--session-file` files rather than mutating static credential files.
+- **Credential hygiene:** Keep credential and `--session-file` files `chmod 600` on POSIX systems (after verifying a valid PubKit format header, PubKit warns on `stderr` and automatically tightens group/world-readable files to `chmod 600`). Rotating session tokens stay in atomic `--session-file` files rather than mutating static credential files.
 - **Structured logging:** Pass `--log-file <path>` to append Universal JSON Lines diagnostics (`0600` on POSIX). Registered secrets, OAuth parameters, Bearer/OAuth headers, and sensitive query parameters are redacted automatically, and user post text/captions are excluded from logs.
 - **Deterministic exit codes:** `0` success, `1` runtime/API error, `2` usage or validation error, `3` authentication error, `4` rate limit, `5` partial failure (e.g., mid-thread failure or per-item sync errors), `130` cancelled (`SIGINT`/`SIGTERM`).
 

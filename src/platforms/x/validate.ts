@@ -5,13 +5,8 @@
 
 import { statSync } from "node:fs";
 import path from "node:path";
-import {
-  normalizeText,
-  segmentGraphemes,
-  trimUrlTrailingPunct,
-  type ValidationIssue,
-  type ValidationResult,
-} from "../../core/index.ts";
+import { normalizeText, segmentGraphemes, trimUrlTrailingPunct } from "../../core/text.ts";
+import type { ValidationIssue, ValidationResult } from "../../core/types.ts";
 import type { XMediaCategory, XMediaInput, XPostInput } from "./types.ts";
 
 export const X_STANDARD_MAX_WEIGHTED = 280;

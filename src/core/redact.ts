@@ -6,7 +6,7 @@ import { REDACTED, maskCredentials, sanitizeSecrets, serializeError } from "appk
 
 export { REDACTED };
 
-const PUBKIT_SENSITIVE_QUERY_KEYS = new Set([
+const SENSITIVE_QUERY_KEYS = [
   "access_token",
   "client_secret",
   "fb_exchange_token",
@@ -27,7 +27,9 @@ const PUBKIT_SENSITIVE_QUERY_KEYS = new Set([
   "x-amz-signature",
   "x-amz-security-token",
   "signature",
-]);
+] as const;
+
+const PUBKIT_SENSITIVE_QUERY_KEYS = new Set<string>(SENSITIVE_QUERY_KEYS);
 
 const PUBKIT_SENSITIVE_OBJECT_KEYS = new Set([
   "accesstoken",
@@ -72,8 +74,7 @@ const EXCLUDED_USER_CONTENT_KEYS = new Set([
 const BEARER_OR_BASIC_PERCENT_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=%-]{6,}/gi;
 const BARE_OAUTH_TOKEN_RE = /\b(OAuth)\s+(?!oauth_)[A-Za-z0-9._~+/=%-]{6,}/gi;
 const OAUTH_PARAM_RE = /(oauth_(?:signature|token|token_secret|consumer_key)=")([^"]+)(")/gi;
-const PUBKIT_QUERY_PARAM_RE =
-  /([?&](?:access_token|client_secret|fb_exchange_token|ig_exchange_token|refresh_token|oauth_token|oauth_token_secret|oauth_signature|oauth_consumer_key|password|app_password|api_key|oh|oe)=)([^&\s]+)/gi;
+const PUBKIT_QUERY_PARAM_RE = new RegExp(`([?&](?:${SENSITIVE_QUERY_KEYS.join("|")})=)([^&\\s]+)`, "gi");
 
 export function maskUrlCredentials(rawUrl: string, secrets: readonly string[] = []): string {
   try {
@@ -147,30 +148,6 @@ function stripPubKitDiagnosticFields(
 
   if (Array.isArray(value)) {
     return value.map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
-  }
-  if (value instanceof Map) {
-    const out: Record<string, unknown> = {};
-    for (const [rawKey, val] of value.entries()) {
-      const key = typeof rawKey === "string" ? rawKey : String(rawKey);
-      const norm = normalizeKeyForCheck(key);
-      const compact = norm.replace(/[-_]/g, "");
-      if (EXCLUDED_USER_CONTENT_KEYS.has(norm) || EXCLUDED_USER_CONTENT_KEYS.has(compact)) {
-        continue;
-      }
-      if (PUBKIT_SENSITIVE_OBJECT_KEYS.has(compact)) {
-        out[key] = REDACTED;
-        continue;
-      }
-      if (norm === "url" && typeof val === "string") {
-        out[key] = maskUrlCredentials(val, secrets);
-        continue;
-      }
-      out[key] = stripPubKitDiagnosticFields(val, secrets, seen);
-    }
-    return out;
-  }
-  if (value instanceof Set) {
-    return [...value].map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
   }
 
   const out: Record<string, unknown> = {};

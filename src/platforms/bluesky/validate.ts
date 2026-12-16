@@ -4,13 +4,8 @@
 
 import { statSync } from "node:fs";
 import path from "node:path";
-import {
-  countGraphemes,
-  normalizeText,
-  utf8ByteLength,
-  type ValidationIssue,
-  type ValidationResult,
-} from "../../core/index.ts";
+import { countGraphemes, normalizeText, utf8ByteLength } from "../../core/text.ts";
+import type { ValidationIssue, ValidationResult } from "../../core/types.ts";
 import { validateBlueskyFacets } from "./facets.ts";
 import type { BlueskyPostInput } from "./types.ts";
 

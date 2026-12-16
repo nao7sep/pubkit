@@ -13,7 +13,6 @@ import type {
 
 export type InstagramPostKind = "photo" | "carousel" | "reel" | "trial-reel";
 export type InstagramTrialGraduationStrategy = "MANUAL" | "SS_PERFORMANCE";
-export type InstagramHashtagPolicy = "warn-5" | "strict-5" | "legacy-30";
 
 export interface InstagramMediaDimensions {
   width: number;
@@ -143,16 +142,11 @@ export interface InstagramRefreshMetricsResult {
 }
 
 export interface InstagramValidateOptions {
-  hashtagPolicy?: InstagramHashtagPolicy;
   checkFiles?: boolean;
 }
 
 export interface InstagramClientOptions {
   credentials: InstagramCredentials;
-  apiVersion?: string;
-  graphBaseUrl?: string;
-  ruploadBaseUrl?: string;
-  hashtagPolicy?: InstagramHashtagPolicy;
   fetch?: FetchLike;
   timeoutMs?: number;
   logger?: DiagnosticLogger;

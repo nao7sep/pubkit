@@ -1,17 +1,8 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import {
-  HttpTransport,
-  PubKitError,
-  SESSION_FORMAT,
-  SessionStore,
-  readSyncState,
-  runArchiveSync,
-  writeSyncState,
-} from "../../src/core/index.ts";
-import { runCli } from "../../src/cli.ts";
+import { describe, expect, it } from "vitest";
+import { HttpTransport, PubKitError, SESSION_FORMAT, SessionStore } from "../../src/core/index.ts";
+import { readSyncState, writeSyncState } from "../../src/core/storage.ts";
 import { BlueskyClient } from "../../src/platforms/bluesky/client.ts";
 import { InstagramClient } from "../../src/platforms/instagram/client.ts";
 import { classifyMetaGraphError } from "../../src/platforms/meta/graph.ts";
@@ -19,19 +10,10 @@ import { ThreadsClient } from "../../src/platforms/threads/client.ts";
 import { extractUniqueLinks } from "../../src/platforms/threads/validate.ts";
 import { XClient } from "../../src/platforms/x/client.ts";
 import { computeXWeightedLength } from "../../src/platforms/x/validate.ts";
+import { execCli, useTempDirs, withMockGlobalFetch } from "../helpers.ts";
 
-const tempDirs: string[] = [];
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    await rm(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-reg-");
+const makeTempDir = async (_prefix: string): Promise<string> => makeTmp();
 
 describe("Sync, watermark, and protocol regressions", () => {
   it("X watermark respects bounded windows, failed older items, and full-sync recovery across skippedKnown", async () => {
@@ -185,7 +167,7 @@ describe("Sync, watermark, and protocol regressions", () => {
     const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
 
     // Pre-write an EXPIRED session bound to user:alice; credentials have a fresh token inside 7d refresh window.
-    const preStore = new SessionStore({ platform: "threads", sessionFile, now: () => nowMs });
+    const preStore = new SessionStore({ platform: "threads", sessionFile });
     await preStore.save({
       format: SESSION_FORMAT,
       platform: "threads",
@@ -206,7 +188,7 @@ describe("Sync, watermark, and protocol regressions", () => {
           expiresAt: new Date(nowMs + 5 * 86_400_000).toISOString(),
         },
       },
-      sessionStore: new SessionStore({ platform: "threads", sessionFile, now: () => nowMs }),
+      sessionStore: new SessionStore({ platform: "threads", sessionFile }),
       now: () => nowMs,
       fetch: async (input) => {
         const url = new URL(String(input));
@@ -240,7 +222,7 @@ describe("Sync, watermark, and protocol regressions", () => {
         format: "pubkit/threads-credentials@1",
         auth: { accessToken: "OTHER_ACCOUNT_TOKEN" },
       },
-      sessionStore: new SessionStore({ platform: "threads", sessionFile, now: () => nowMs }),
+      sessionStore: new SessionStore({ platform: "threads", sessionFile }),
       now: () => nowMs,
       fetch: async () => new Response("{}", { status: 200 }),
     });
@@ -424,28 +406,26 @@ describe("Sync, watermark, and protocol regressions", () => {
       }),
     );
 
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({ error: { code: 100, error_subcode: 33, message: "Object does not exist" } }),
-        { status: 400, headers: { "content-type": "application/json" } },
-      )) as typeof fetch;
-
-    try {
-      const out: string[] = [];
-      const code = await runCli(
-        ["threads", "refresh-metrics", "missing_id", "--credentials", credsPath, "--posts-dir", postsDir],
-        undefined,
-        {
-          stdout: (chunk) => out.push(chunk),
-          stderr: () => {},
-        },
-      );
-      expect(code).toBe(5);
-      expect(JSON.parse(out.join(""))).toMatchObject({ failedIds: ["missing_id"] });
-    } finally {
-      globalThis.fetch = origFetch;
-    }
+    await withMockGlobalFetch(
+      (async () =>
+        new Response(
+          JSON.stringify({ error: { code: 100, error_subcode: 33, message: "Object does not exist" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        )) as typeof fetch,
+      async () => {
+        const res = await execCli([
+          "threads",
+          "refresh-metrics",
+          "missing_id",
+          "--credentials",
+          credsPath,
+          "--posts-dir",
+          postsDir,
+        ]);
+        expect(res.code).toBe(5);
+        expect(JSON.parse(res.stdout)).toMatchObject({ failedIds: ["missing_id"] });
+      },
+    );
   });
 
   it("dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
@@ -502,34 +482,5 @@ describe("Sync, watermark, and protocol regressions", () => {
       },
     });
     await expect(entrywayClient.ensureSession()).rejects.toMatchObject({ code: "auth.failed" });
-  });
-
-  it("keeps deprecated advanceWatermarkWhenTruncated on RunArchiveSyncParams as a TS-compatible no-op", async () => {
-    const dir = await makeTempDir("pubkit-compat-wm-");
-    const res = await runArchiveSync<{ id: string; createdAt: string }>({
-      platform: "threads",
-      accountId: "u-compat",
-      storageInput: { postsDir: path.join(dir, "posts") },
-      advanceWatermarkWhenTruncated: true,
-      now: () => Date.parse("2026-12-08T12:00:00.000Z"),
-      fetchItems: async () => ({
-        items: [{ id: "p1", createdAt: "2026-12-08T01:00:00.000Z" }],
-        pagesFetched: 1,
-        hasMore: true,
-        nextCursor: "next-1",
-      }),
-      getId: (item) => item.id,
-      getCreatedAt: (item) => item.createdAt,
-      prepareItem: async ({ item }) => ({
-        postObject: item,
-        mediaDownloaded: 0,
-        mediaSkipped: 0,
-        mediaUnavailable: 0,
-        itemErrors: [],
-      }),
-    });
-    expect(res.written).toBe(1);
-    expect(res.hasMore).toBe(true);
-    expect(res.state.newestId).toBeNull();
   });
 });

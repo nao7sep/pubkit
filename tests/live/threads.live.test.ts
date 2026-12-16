@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { loadThreadsCredentials } from "../../src/core/index.ts";
-import { createThreadsClient } from "../../src/platforms/threads/index.ts";
+import { ThreadsClient } from "../../src/platforms/threads/index.ts";
 
 describe("Meta Threads API live smoke test", () => {
   it("fetches /me, posts a minimal disposable text post, checks insights, and deletes it", async () => {
@@ -18,7 +18,7 @@ describe("Meta Threads API live smoke test", () => {
     }
 
     const credentials = await loadThreadsCredentials(credPath);
-    const client = createThreadsClient({ credentials });
+    const client = new ThreadsClient({ credentials });
 
     const me = await client.getMe();
     expect(me.id.length).toBeGreaterThan(0);

@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { loadInstagramCredentials } from "../../src/core/index.ts";
-import { createInstagramClient } from "../../src/platforms/instagram/index.ts";
+import { InstagramClient } from "../../src/platforms/instagram/index.ts";
 
 describe("Meta Instagram Graph API live smoke test", () => {
   it("fetches recent media activity cleanly", async () => {
@@ -18,7 +18,7 @@ describe("Meta Instagram Graph API live smoke test", () => {
     }
 
     const credentials = await loadInstagramCredentials(credPath);
-    const client = createInstagramClient({ credentials });
+    const client = new InstagramClient({ credentials });
 
     const activity = await client.getActivity({ maxPages: 1, maxItems: 5 });
     expect(Array.isArray(activity.items)).toBe(true);

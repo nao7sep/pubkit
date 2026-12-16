@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { loadBlueskyCredentials } from "../../src/core/index.ts";
-import { createBlueskyClient } from "../../src/platforms/bluesky/index.ts";
+import { BlueskyClient } from "../../src/platforms/bluesky/index.ts";
 
 describe("Bluesky AT Protocol live smoke test", () => {
   it("resolves identity, posts a minimal disposable record, fetches it, and deletes it", async () => {
@@ -18,7 +18,7 @@ describe("Bluesky AT Protocol live smoke test", () => {
     }
 
     const credentials = await loadBlueskyCredentials(credPath);
-    const client = createBlueskyClient({ credentials });
+    const client = new BlueskyClient({ credentials });
 
     const identity = await client.resolveIdentity();
     expect(identity.did).toMatch(/^did:/);

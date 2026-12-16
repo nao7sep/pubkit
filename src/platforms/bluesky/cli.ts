@@ -3,29 +3,28 @@
  */
 
 import {
-  CLI_EXIT_CODES,
-  PubKitError,
-  SessionStore,
-  collectCredentialSecrets,
-  loadBlueskyCredentials,
-} from "../../core/index.ts";
-import {
   SHARED_STORAGE_OPTIONS,
+  STORAGE_FLAG_NAMES,
   enumOpt,
   exitCodeForThreadReceipt,
   intOpt,
-  loadJsonFile,
+  loadThreadFileItems,
   parseCommandArgs,
-  parseDownloadMediaFlag,
   parseStorage,
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  resolvePlatformClientConfig,
   resolvePlatformCommandHelp,
+  runThreadDryRun,
   type CommandHelpSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
+import { loadBlueskyCredentials } from "../../core/credentials.ts";
+import { CLI_EXIT_CODES, PubKitError } from "../../core/errors.ts";
+import { HttpTransport } from "../../core/http.ts";
 import { BlueskyClient } from "./client.ts";
+import { resolveHandleToDid } from "./pds.ts";
 import type { BlueskyImageInput, BlueskyPostInput } from "./types.ts";
 import { validateBlueskyPost } from "./validate.ts";
 
@@ -35,11 +34,10 @@ Usage:
   pubkit bluesky <command> [options]
 
 Commands:
-  validate               Validate graphemes, UTF-8 bytes, facets, and embeds offline
   resolve <handle>       Resolve handle -> DID
   identity               Resolve account DID and custom #atproto_pds endpoint
   post                   Publish a single post (--dry-run validates without sending)
-  thread                 Publish a pre-validated self-reply thread from JSON file
+  thread <items.json>    Publish a pre-validated self-reply thread from JSON file
   delete <uri|rkey>      Delete a post by AT-URI or rkey
   get <at-uri...>        Fetch hydrated posts + engagement metrics (auto-batched in groups of 25)
   sync                   Idempotent Canonical JSON sync + lossless getBlob media archival
@@ -50,22 +48,21 @@ Commands:
 
 Common options:
   --credentials <path>   Path to pubkit/bluesky-credentials@1 JSON (or PUBKIT_BLUESKY_CREDENTIALS_FILE)
-  --session-file <path>  Optional lock-protected JWT session cache (recommended!)
+  --session-file <path>  Optional atomic JWT session cache (recommended!)
 
 Run "pubkit bluesky <command> --help" for command-specific options.
 `;
 
 const BSKY_FLAG_HELP: Record<string, string> = {
   credentials: "--credentials <path>         Path to pubkit/bluesky-credentials@1 JSON (or PUBKIT_BLUESKY_CREDENTIALS_FILE)",
-  "session-file": "--session-file <path>        Lock-protected JWT session cache file (0600)",
+  "session-file": "--session-file <path>        JWT session cache file (0600)",
   text: "--text <string>              Post text content (<=300 graphemes)",
   "text-file": "--text-file <path|->         Read post text from UTF-8 file (or '-' for stdin)",
-  lang: "--lang <bcp47>               Post language or search language filter (repeatable on post/validate)",
+  lang: "--lang <bcp47>               Post language or search language filter (repeatable on post)",
   tag: "--tag <name>                 Hashtag metadata or search tag filter (repeatable)",
   image: "--image <path>               Attach a local image file (repeatable, up to 4)",
   alt: "--alt <text>                 Alt text matching each --image flag in order (repeatable)",
   "raw-media": "--raw-media                  Upload local image/video bytes untouched (skip sanitization & resize)",
-  file: "--file <items.json>          Path to JSON array of BlueskyPostInput items for thread",
   sort: "--sort <top|latest>          Search sort order",
   since: "--since <iso-utc>            Return posts at or after UTC ISO-8601 timestamp",
   until: "--until <iso-utc>            Return posts before UTC ISO-8601 timestamp",
@@ -74,11 +71,10 @@ const BSKY_FLAG_HELP: Record<string, string> = {
 };
 
 const BSKY_COMMAND_HELP: Record<string, CommandHelpSpec> = {
-  validate: { usage: "validate [options]", summary: "Validate graphemes, UTF-8 bytes, facets, and embeds offline" },
   resolve: { usage: "resolve <handle> [options]", summary: "Resolve a Bluesky handle to its DID" },
   identity: { usage: "identity [options]", summary: "Resolve account DID and custom #atproto_pds endpoint" },
   post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
-  thread: { usage: "thread [--file <items.json> | <items.json>] [options]", summary: "Publish a pre-validated self-reply thread from JSON file" },
+  thread: { usage: "thread <items.json> [options]", summary: "Publish a pre-validated self-reply thread from JSON file" },
   delete: { usage: "delete <at-uri|rkey> [options]", summary: "Delete an app.bsky.feed.post record by AT-URI or rkey" },
   get: { usage: "get <at-uri...> [options]", summary: "Fetch hydrated posts and engagement metrics (auto-batched in groups of 25)" },
   sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON sync + lossless getBlob media archival" },
@@ -89,50 +85,20 @@ const BSKY_COMMAND_HELP: Record<string, CommandHelpSpec> = {
 };
 
 const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
-const STORAGE_FLAGS = ["dir", "posts-dir", "metadata-dir", "state-file", "media-dir", "images-dir", "videos-dir", "grouping"];
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  validate: new Set(["text", "text-file", "lang", "tag", "image", "alt", "raw-media", "no-file-check"]),
   resolve: new Set(["timeout-ms"]),
   identity: new Set(COMMON_FLAGS),
   post: new Set([...COMMON_FLAGS, "text", "text-file", "lang", "tag", "image", "alt", "raw-media", "dry-run", "no-file-check"]),
-  thread: new Set([...COMMON_FLAGS, "file", "delay-ms", "raw-media", "dry-run", "no-file-check"]),
+  thread: new Set([...COMMON_FLAGS, "raw-media", "dry-run", "no-file-check"]),
   delete: new Set(COMMON_FLAGS),
   get: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "cursor", "full-sync", "refresh-existing", "download-media", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
-  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAGS, "recent-days"]),
+  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "cursor", "full-sync", "refresh-existing", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
+  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "recent-days"]),
   search: new Set([...COMMON_FLAGS, "sort", "since", "until", "author", "lang", "domain", "tag", "cursor", "max-items", "max-pages"]),
   feed: new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages"]),
   "list-feed": new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages"]),
 };
-
-async function buildClient(values: Record<string, unknown>, ctx: PlatformCliContext): Promise<BlueskyClient> {
-  const credPath =
-    (typeof values["credentials"] === "string" ? values["credentials"] : undefined) ??
-    process.env["PUBKIT_BLUESKY_CREDENTIALS_FILE"];
-  if (!credPath) {
-    throw new PubKitError(
-      "auth.missing",
-      "Bluesky credentials file required: pass --credentials <path> or set PUBKIT_BLUESKY_CREDENTIALS_FILE.",
-    );
-  }
-  const credentials = await loadBlueskyCredentials(credPath, (w) => ctx.writeStderr(`Warning: ${w}`));
-  ctx.logger.addSecrets(collectCredentialSecrets(credentials));
-  const sessionFile = typeof values["session-file"] === "string" ? values["session-file"] : undefined;
-  const sessionStore = sessionFile
-    ? new SessionStore({
-        platform: "bluesky",
-        sessionFile,
-        onWarn: (w) => ctx.writeStderr(`Warning: ${w}`),
-      })
-    : undefined;
-  const timeoutMs = intOpt(
-    typeof values["timeout-ms"] === "string" ? values["timeout-ms"] : undefined,
-    "timeout-ms",
-    { min: 1 },
-  );
-  return new BlueskyClient({ credentials, sessionStore, timeoutMs, logger: ctx.logger });
-}
 
 function parseImages(images?: string[], alts?: string[]): BlueskyImageInput[] | undefined {
   if (alts && alts.length > (images?.length ?? 0)) {
@@ -143,14 +109,7 @@ function parseImages(images?: string[], alts?: string[]): BlueskyImageInput[] | 
 }
 
 export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
-  const resolved = resolvePlatformCommandHelp(
-    "bluesky",
-    ctx,
-    BSKY_HELP,
-    ALLOWED_FLAGS,
-    BSKY_COMMAND_HELP,
-    BSKY_FLAG_HELP,
-  );
+  const resolved = resolvePlatformCommandHelp("bluesky", ctx, BSKY_HELP, ALLOWED_FLAGS, BSKY_COMMAND_HELP, BSKY_FLAG_HELP);
   if ("exitCode" in resolved) return resolved.exitCode;
   const { command, rest, allowed } = resolved;
 
@@ -167,8 +126,6 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     "raw-media": { type: "boolean" },
     "dry-run": { type: "boolean" },
     "no-file-check": { type: "boolean" },
-    file: { type: "string" },
-    "delay-ms": { type: "string" },
     cursor: { type: "string" },
     "max-items": { type: "string" },
     "max-pages": { type: "string" },
@@ -180,7 +137,6 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
     ...SHARED_STORAGE_OPTIONS,
     "full-sync": { type: "boolean" },
     "refresh-existing": { type: "boolean" },
-    "download-media": { type: "boolean" },
     "no-download-media": { type: "boolean" },
     "hydrate-metrics": { type: "boolean" },
     "recent-days": { type: "string" },
@@ -192,98 +148,62 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
 
   const sort = enumOpt(v.sort, "sort", ["top", "latest"] as const);
 
-  if (command === "validate") {
-    rejectExtraPositionals(pos, 0, "bluesky validate");
-    const text = await readTextOption(v.text, v["text-file"], ctx.signal);
-    const input: BlueskyPostInput = {
-      text,
-      langs: v.lang,
-      tags: v.tag,
-      images: parseImages(v.image, v.alt),
-      ...(v["raw-media"] ? { rawMedia: true } : {}),
-    };
-    const res = validateBlueskyPost(input, { checkFiles: !v["no-file-check"] });
-    ctx.writeStdout(res);
-    return res.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
-  }
+  const buildPostInput = async (): Promise<BlueskyPostInput> => ({
+    text: await readTextOption(v.text, v["text-file"], ctx.signal),
+    langs: v.lang,
+    tags: v.tag,
+    images: parseImages(v.image, v.alt),
+    ...(v["raw-media"] ? { rawMedia: true } : {}),
+  });
 
   if (command === "post" && v["dry-run"]) {
     rejectExtraPositionals(pos, 0, "bluesky post");
-    const text = await readTextOption(v.text, v["text-file"], ctx.signal);
-    const input: BlueskyPostInput = {
-      text,
-      langs: v.lang,
-      tags: v.tag,
-      images: parseImages(v.image, v.alt),
-      ...(v["raw-media"] ? { rawMedia: true } : {}),
-    };
+    const input = await buildPostInput();
     const check = validateBlueskyPost(input, { checkFiles: !v["no-file-check"] });
     ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
     return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
   }
 
   if (command === "thread" && v["dry-run"]) {
-    rejectExtraPositionals(pos, v.file ? 0 : 1, "bluesky thread");
-    const threadFile = v.file ?? pos[0];
-    if (!threadFile) throw new PubKitError("args.invalid", "thread requires --file <items.json>.");
-    const items = await loadJsonFile(threadFile);
-    if (!Array.isArray(items) || items.length === 0) {
-      throw new PubKitError("args.invalid", "Thread file must be a non-empty JSON array.");
-    }
-    const normalizedItems = (items as BlueskyPostInput[]).map((item) =>
-      v["raw-media"] ? { ...item, rawMedia: true } : item,
-    );
-    const check = new BlueskyClient({
-      credentials: { format: "pubkit/bluesky-credentials@1", account: { did: "did:plc:dryrun" } },
-    }).validateThread(normalizedItems, { checkFiles: !v["no-file-check"] });
-    ctx.writeStdout({ dryRun: true, ...check });
-    return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+    const items = await loadThreadFileItems<BlueskyPostInput>(pos, "bluesky thread", v["raw-media"]);
+    return runThreadDryRun(items, (item) => validateBlueskyPost(item, { checkFiles: !v["no-file-check"] }), ctx);
   }
 
   if (command === "resolve") {
     rejectExtraPositionals(pos, 1, "bluesky resolve");
     if (!pos[0]) throw new PubKitError("args.invalid", "resolve requires <handle>.");
-    const publicClient = new BlueskyClient({
-      credentials: { format: "pubkit/bluesky-credentials@1", account: { did: "did:plc:public" } },
-      timeoutMs: intOpt(v["timeout-ms"], "timeout-ms", { min: 1 }),
+    const http = new HttpTransport({
+      defaultTimeoutMs: intOpt(v["timeout-ms"], "timeout-ms", { min: 1 }),
       logger: ctx.logger,
     });
-    ctx.writeStdout({ handle: pos[0], did: await publicClient.resolveHandle(pos[0], ctx.signal) });
+    const did = await resolveHandleToDid(pos[0], http, "https://public.api.bsky.app", ctx.signal);
+    ctx.writeStdout({ handle: pos[0], did });
     return CLI_EXIT_CODES.SUCCESS;
   }
 
-  const client = await buildClient(v as Record<string, unknown>, ctx);
+  const { credentials, sessionStore, timeoutMs } = await resolvePlatformClientConfig({
+    platform: "bluesky",
+    label: "Bluesky",
+    envVar: "PUBKIT_BLUESKY_CREDENTIALS_FILE",
+    loadCredentials: loadBlueskyCredentials,
+    values: v as Record<string, unknown>,
+    ctx,
+    withSession: true,
+  });
+  const client = new BlueskyClient({ credentials, sessionStore, timeoutMs, logger: ctx.logger });
+
   switch (command) {
     case "identity":
       rejectExtraPositionals(pos, 0, "bluesky identity");
       ctx.writeStdout(await client.resolveIdentity(ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
-    case "post": {
+    case "post":
       rejectExtraPositionals(pos, 0, "bluesky post");
-      const text = await readTextOption(v.text, v["text-file"], ctx.signal);
-      const input: BlueskyPostInput = {
-        text,
-        langs: v.lang,
-        tags: v.tag,
-        images: parseImages(v.image, v.alt),
-        ...(v["raw-media"] ? { rawMedia: true } : {}),
-      };
-      ctx.writeStdout(await client.post(input, ctx.signal));
+      ctx.writeStdout(await client.post(await buildPostInput(), ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
-    }
     case "thread": {
-      rejectExtraPositionals(pos, v.file ? 0 : 1, "bluesky thread");
-      const threadFile = v.file ?? pos[0];
-      if (!threadFile) throw new PubKitError("args.invalid", "thread requires --file <items.json>.");
-      const items = await loadJsonFile(threadFile);
-      if (!Array.isArray(items)) throw new PubKitError("args.invalid", "Thread file must be a JSON array.");
-      const normalizedItems = (items as BlueskyPostInput[]).map((item) =>
-        v["raw-media"] ? { ...item, rawMedia: true } : item,
-      );
-      const receipt = await client.thread(normalizedItems, {
-        delayMs: intOpt(v["delay-ms"], "delay-ms"),
-        signal: ctx.signal,
-      });
+      const items = await loadThreadFileItems<BlueskyPostInput>(pos, "bluesky thread", v["raw-media"]);
+      const receipt = await client.thread(items, { signal: ctx.signal });
       ctx.writeStdout(receipt);
       return exitCodeForThreadReceipt(receipt);
     }
@@ -304,7 +224,7 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       const result = await client.sync(storage, {
         fullSync: v["full-sync"],
         refreshExisting: v["refresh-existing"],
-        downloadMedia: parseDownloadMediaFlag(v as Record<string, unknown>),
+        downloadMedia: v["no-download-media"] ? false : undefined,
         hydrateMetrics: v["hydrate-metrics"],
         cursor: v.cursor,
         maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
@@ -355,7 +275,8 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       );
       return CLI_EXIT_CODES.SUCCESS;
     }
-    case "list-feed": {
+    default: {
+      // "list-feed"
       rejectExtraPositionals(pos, 1, "bluesky list-feed");
       if (!pos[0]) throw new PubKitError("args.invalid", "list-feed requires <list-at-uri>.");
       ctx.writeStdout(
@@ -368,7 +289,5 @@ export async function runBlueskyCli(ctx: PlatformCliContext): Promise<number> {
       );
       return CLI_EXIT_CODES.SUCCESS;
     }
-    default:
-      throw new PubKitError("args.invalid", `Unknown bluesky command "${command}". Run "pubkit bluesky --help".`);
   }
 }

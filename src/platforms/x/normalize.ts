@@ -2,14 +2,10 @@
  * Pure X API v2 normalizers, Snowflake timestamp decoder, and HTTP error classifier.
  */
 
-import {
-  PubKitError,
-  normalizeUtcTimestamp,
-  redactString,
-  sliceCodePoints,
-  unescapeBasicHtmlEntities,
-  type RateLimitInfo,
-} from "../../core/index.ts";
+import { PubKitError } from "../../core/errors.ts";
+import { redactString } from "../../core/redact.ts";
+import { normalizeUtcTimestamp, sliceCodePoints, unescapeBasicHtmlEntities } from "../../core/text.ts";
+import type { RateLimitInfo } from "../../core/types.ts";
 import { normalizeXMediaObject } from "./media.ts";
 import type {
   XMediaRecord,

@@ -1,32 +1,23 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { HttpTransport } from "../../../src/core/index.ts";
 import {
   BSKY_MAX_EXTERNAL_THUMB_BYTES,
   BSKY_MAX_IMAGE_BYTES,
-  decodeJwtExpMs,
   detectBlueskyFacets,
+  validateBlueskyPost,
+} from "../../../src/platforms/bluesky/index.ts";
+import {
+  decodeJwtExpMs,
   generateTid,
   isBlueskyHostedPds,
   parseAtUri,
   resolveDidDocument,
-  validateBlueskyPost,
-} from "../../../src/platforms/bluesky/index.ts";
+} from "../../../src/platforms/bluesky/pds.ts";
+import { useTempDirs } from "../../helpers.ts";
 
-const tempDirs: string[] = [];
-function makeTmp(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "pubkit-bsky-val-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTmp = useTempDirs("pubkit-bsky-val-");
 
 describe("Bluesky validation, facets, and PDS discovery", () => {
   it("counts graphemes (<= 300) and UTF-8 bytes (<= 3,000) and normalizes NFC/CRLF", () => {
