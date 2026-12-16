@@ -418,13 +418,34 @@ function runFfmpeg(
       windowsHide: true,
     });
 
-    const chunks: Buffer[] = [];
-    let stderrBytes = 0;
-    const MAX_STDERR_BYTES = 128 * 1024;
+    const headChunks: Buffer[] = [];
+    let headBytes = 0;
+    const tailChunks: Buffer[] = [];
+    let tailBytes = 0;
+    const MAX_HEAD_BYTES = 128 * 1024;
+    const MAX_TAIL_BYTES = 128 * 1024;
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBytes < MAX_STDERR_BYTES) {
-        chunks.push(chunk);
-        stderrBytes += chunk.byteLength;
+      if (headBytes < MAX_HEAD_BYTES) {
+        const take = Math.min(chunk.byteLength, MAX_HEAD_BYTES - headBytes);
+        headChunks.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
+        headBytes += take;
+        if (take < chunk.byteLength) {
+          const rest = chunk.subarray(take);
+          tailChunks.push(rest);
+          tailBytes += rest.byteLength;
+        }
+      } else {
+        tailChunks.push(chunk);
+        tailBytes += chunk.byteLength;
+      }
+      while (tailBytes > MAX_TAIL_BYTES && tailChunks.length > 1) {
+        const dropped = tailChunks.shift()!;
+        tailBytes -= dropped.byteLength;
+      }
+      if (tailBytes > MAX_TAIL_BYTES && tailChunks.length === 1) {
+        const only = tailChunks[0]!;
+        tailChunks[0] = only.subarray(only.byteLength - MAX_TAIL_BYTES);
+        tailBytes = MAX_TAIL_BYTES;
       }
     });
 
@@ -466,7 +487,11 @@ function runFfmpeg(
       if (aborted) {
         finish(new PubKitError("cancelled", "Video preparation cancelled."));
       } else {
-        finish(undefined, { code, stderr: Buffer.concat(chunks).toString("utf8") });
+        const combined =
+          tailChunks.length > 0
+            ? Buffer.concat([...headChunks, Buffer.from("\n"), ...tailChunks]).toString("utf8")
+            : Buffer.concat(headChunks).toString("utf8");
+        finish(undefined, { code, stderr: combined });
       }
     });
   });
