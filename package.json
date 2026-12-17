@@ -2,7 +2,7 @@
   "name": "pubkit",
   "version": "1.0.0",
   "private": true,
-  "description": "Publish, curate, and archive posts across X, Bluesky, Threads, and Instagram through official APIs. Validate posts offline before sending and sync archives locally.",
+  "description": "Official-API CLI and library for publishing, curating, and archiving posts across X, Bluesky, Threads, and Instagram. It validates posts offline before sending and syncs archives locally.",
   "license": "GPL-3.0-or-later",
   "keywords": [
     "social-media",
