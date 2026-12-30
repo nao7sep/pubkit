@@ -124,8 +124,37 @@ describe("HttpTransport", () => {
       },
     });
     await expect(http.requestJson("https://api.example.com/fail")).rejects.toSatisfy(
-      (err: unknown) => isPubKitError(err) && err.code === "api.network" && err.cause === rootCause,
+      (err: unknown) =>
+        isPubKitError(err) &&
+        err.code === "api.network" &&
+        err.cause !== rootCause &&
+        err.cause instanceof Error &&
+        err.cause.name === "TypeError" &&
+        err.cause.message === "socket hang up",
     );
+
+    const rawSecret = "tok-malformed-header-secret";
+    const nestedErr = new TypeError(`Headers.append: "Bearer ${rawSecret}\\nbad" is an invalid header value.`);
+    const fetchErr = new TypeError(`fetch failed for Bearer ${rawSecret}`, { cause: nestedErr });
+    const secretHttp = new HttpTransport({
+      secrets: [rawSecret],
+      fetch: async () => {
+        throw fetchErr;
+      },
+    });
+    await expect(secretHttp.requestJson("https://api.example.com/fail")).rejects.toSatisfy((err: unknown) => {
+      if (!isPubKitError(err) || err.code !== "api.network") return false;
+      const cause = err.cause as Error & { cause?: Error };
+      return (
+        cause !== fetchErr &&
+        cause.cause !== nestedErr &&
+        !err.message.includes(rawSecret) &&
+        !cause.message.includes(rawSecret) &&
+        !(cause.stack ?? "").includes(rawSecret) &&
+        !String(cause.cause?.message ?? "").includes(rawSecret) &&
+        !(cause.cause?.stack ?? "").includes(rawSecret)
+      );
+    });
 
     const deep = new Error("l1", {
       cause: new Error("l2", {
@@ -149,6 +178,38 @@ describe("HttpTransport", () => {
     const pending = readTextOption(undefined, "-", ac.signal);
     ac.abort(new Error("sigint"));
     await expect(pending).rejects.toSatisfy((err: unknown) => isPubKitError(err) && err.code === "cancelled");
+  });
+
+  it("routes requestJson and downloadBinaryAtomic through subclass-overridden requestRaw", async () => {
+    const dir = makeTmp();
+    const intercepted: string[] = [];
+    class InterceptingTransport extends HttpTransport {
+      override async requestRaw(url: string): Promise<Response> {
+        intercepted.push(url);
+        if (url.endsWith("/data.json")) {
+          return new Response('{"ok":true}', {
+            status: 200,
+            headers: { "content-type": "application/json", "x-rate-limit-remaining": "7" },
+          });
+        }
+        return new Response(Buffer.from("bin"), {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+    }
+    const transport = new InterceptingTransport({
+      fetch: async () => {
+        throw new Error("should not call base fetch when requestRaw is overridden");
+      },
+    });
+    const jsonRes = await transport.requestJson<{ ok: boolean }>("https://api.example.com/data.json");
+    expect(jsonRes.data).toEqual({ ok: true });
+    expect(jsonRes.rateLimit?.remaining).toBe(7);
+
+    const dlRes = await transport.downloadBinaryAtomic("https://cdn.example.com/file.bin", path.join(dir, "file.bin"));
+    expect(dlRes.bytes).toBe(3);
+    expect(intercepted).toEqual(["https://api.example.com/data.json", "https://cdn.example.com/file.bin"]);
   });
 });
 

@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { type XCredentials } from "../../../src/core/index.ts";
+import { CLI_EXIT_CODES, type XCredentials } from "../../../src/core/index.ts";
 import { XAuthProvider, buildOAuth1Header } from "../../../src/platforms/x/auth.ts";
 import {
   X_PPU_POST_NO_URL_USD,
@@ -10,7 +10,7 @@ import {
   validateXPost,
   validateXSearchQuery,
 } from "../../../src/platforms/x/index.ts";
-import { useTempDirs } from "../../helpers.ts";
+import { execCli, useTempDirs } from "../../helpers.ts";
 
 const makeTmp = useTempDirs("pubkit-x-val-");
 
@@ -44,40 +44,52 @@ describe("X weighted length and pre-flight validation", () => {
     expect(noUrl.estimatedCostUsd).toBe(X_PPU_POST_NO_URL_USD);
   });
 
-  it("rejects >280 standard weighted chars, mixed media, >4 images, and poll+media combinations", () => {
+  it("rejects >280 standard weighted chars, mixed media, >4 images, and poll+media combinations", async () => {
     const dir = makeTmp();
     const imgPath = path.join(dir, "a.png");
     const vidPath = path.join(dir, "b.mp4");
-    return (async () => {
-      await writeFile(imgPath, Buffer.from("fake-png"));
-      await writeFile(vidPath, Buffer.from("fake-mp4"));
+    await writeFile(imgPath, Buffer.from("fake-png"));
+    await writeFile(vidPath, Buffer.from("fake-mp4"));
 
-      const tooLong = validateXPost({ text: "あ".repeat(141) }, { checkFiles: false });
-      expect(tooLong.valid).toBe(false);
-      expect(tooLong.issues.some((i) => i.code === "x.text.tooLong")).toBe(true);
+    const tooLong = validateXPost({ text: "あ".repeat(141) }, { checkFiles: false });
+    expect(tooLong.valid).toBe(false);
+    expect(tooLong.issues.some((i) => i.code === "x.text.tooLong")).toBe(true);
 
-      const longFormOk = validateXPost({ text: "あ".repeat(200), longForm: true }, { checkFiles: false });
-      expect(longFormOk.valid).toBe(true);
+    const longFormOk = validateXPost({ text: "あ".repeat(200), longForm: true }, { checkFiles: false });
+    expect(longFormOk.valid).toBe(true);
 
-      const mixed = validateXPost({ text: "mix", media: [{ path: imgPath }, { path: vidPath }] });
-      expect(mixed.valid).toBe(false);
-      expect(mixed.issues.some((i) => i.code === "x.media.mixedTypesNotAllowed")).toBe(true);
+    const mixed = validateXPost({ text: "mix", media: [{ path: imgPath }, { path: vidPath }] });
+    expect(mixed.valid).toBe(false);
+    expect(mixed.issues.some((i) => i.code === "x.media.mixedTypesNotAllowed")).toBe(true);
 
-      const fiveImages = validateXPost({
-        text: "five",
-        media: [{ path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }],
-      });
-      expect(fiveImages.valid).toBe(false);
-      expect(fiveImages.issues.some((i) => i.code === "x.media.tooManyImages")).toBe(true);
+    const fiveImages = validateXPost({
+      text: "five",
+      media: [{ path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }],
+    });
+    expect(fiveImages.valid).toBe(false);
+    expect(fiveImages.issues.some((i) => i.code === "x.media.tooManyImages")).toBe(true);
 
-      const pollMedia = validateXPost({
-        text: "poll",
-        media: [{ path: imgPath }],
-        poll: { options: ["A", "B"], durationMinutes: 60 },
-      });
-      expect(pollMedia.valid).toBe(false);
-      expect(pollMedia.issues.some((i) => i.code === "x.poll.mutuallyExclusive")).toBe(true);
-    })();
+    const pollMedia = validateXPost({
+      text: "poll",
+      media: [{ path: imgPath }],
+      poll: { options: ["A", "B"], durationMinutes: 60 },
+    });
+    expect(pollMedia.valid).toBe(false);
+    expect(pollMedia.issues.some((i) => i.code === "x.poll.mutuallyExclusive")).toBe(true);
+
+    const nullPost = validateXPost(null as never, { checkFiles: false });
+    expect(nullPost.valid).toBe(false);
+    expect(nullPost.issues.some((i) => i.code === "x.input.invalid")).toBe(true);
+
+    const nullMedia = validateXPost({ text: "bad media", media: [null as never] }, { checkFiles: false });
+    expect(nullMedia.valid).toBe(false);
+    expect(nullMedia.issues.some((i) => i.code === "x.media.invalidItem")).toBe(true);
+
+    const threadFile = path.join(dir, "thread-null.json");
+    await writeFile(threadFile, JSON.stringify([null]));
+    const threadRes = await execCli(["x", "thread", "--dry-run", "--raw-media", threadFile]);
+    expect(threadRes.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    expect(JSON.parse(threadRes.stdout).results[0].issues[0].code).toBe("x.input.invalid");
   });
 
   it("rejects unsupported min_faves: operator in X API v2 search queries offline", () => {

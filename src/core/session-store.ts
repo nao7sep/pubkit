@@ -179,10 +179,10 @@ export class SessionStore {
   }
 
   async save(session: StoredSessionRecord): Promise<void> {
-    if (this.sessionFile) {
-      await writeBytesAtomic(this.sessionFile, encodeSessionForDisk(session), 0o600);
-    }
+    // Update in-memory cache before persisting so single-use rotated refresh tokens survive disk-write failures.
     this.cached = session;
+    if (!this.sessionFile) return;
+    await writeBytesAtomic(this.sessionFile, encodeSessionForDisk(session), 0o600);
   }
 
   /**

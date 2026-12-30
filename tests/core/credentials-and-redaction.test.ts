@@ -226,7 +226,7 @@ describe("credential redaction and user-content exclusion", () => {
     const wrappedErr = new Error("parse failed", { cause: syntaxErr });
     const aggErr = new AggregateError([syntaxErr], "multiple failures");
     const input = JSON.parse(
-      '{"__proto__":{"polluted":true},"Access Token":"top-secret","Authorization":"Bearer auth-tok-1234","Proxy-Authorization":"Basic dXNlcjpwYXNz"}',
+      '{"__proto__":{"polluted":true},"Access Token":"top-secret","Authorization":"Bearer auth-tok-1234","Authorization ":"Bearer trailing-tok-5678","Proxy-Authorization":"Basic dXNlcjpwYXNz","Proxy Authorization ":"Custom proxy-secret"}',
     ) as Record<string, unknown>;
     const sanitized = sanitizeDiagnosticValue(
       {
@@ -252,7 +252,11 @@ describe("credential redaction and user-content exclusion", () => {
     expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
     expect(sanitized["Access Token"]).toBe(REDACTED);
     expect(sanitized["Authorization"]).toBe(`Bearer ${REDACTED}`);
+    expect(sanitized["Authorization "]).toBe(`Bearer ${REDACTED}`);
     expect(sanitized["Proxy-Authorization"]).toBe(`Basic ${REDACTED}`);
+    expect(sanitized["Proxy Authorization "]).toBe(REDACTED);
+    const opaqueAuth = sanitizeDiagnosticValue({ "Authorization ": "raw-opaque-token" }) as Record<string, unknown>;
+    expect(opaqueAuth["Authorization "]).toBe(REDACTED);
     const bag = sanitized["bag"] as Record<string, unknown>;
     expect("caption" in bag).toBe(false);
     expect(bag["Access Token"]).toBe(REDACTED);

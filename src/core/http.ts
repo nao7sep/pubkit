@@ -12,7 +12,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { renameWithRetry, tempPathFor } from "appkit-ts/node";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
-import { maskUrlCredentials, redactString } from "./redact.ts";
+import { maskUrlCredentials, redactString, sanitizeDiagnosticValue } from "./redact.ts";
 import type { DiagnosticLogger, FetchLike, RateLimitInfo } from "./types.ts";
 
 export interface HttpTransportOptions {
@@ -165,12 +165,56 @@ export function parseRateLimitHeaders(headers: Headers, nowMs: number): RateLimi
   return info;
 }
 
+function sanitizeTransportCause(
+  cause: unknown,
+  secrets: readonly string[],
+  seen = new WeakSet<object>(),
+): unknown {
+  if (cause === null || cause === undefined) return cause;
+  if (typeof cause === "string") return redactString(cause, secrets);
+  if (typeof cause !== "object") return cause;
+  if (seen.has(cause)) return new Error("[circular]");
+  seen.add(cause);
+
+  if (cause instanceof Error) {
+    const nested =
+      "cause" in cause && cause.cause !== undefined
+        ? sanitizeTransportCause(cause.cause, secrets, seen)
+        : undefined;
+    const isSyntax = cause instanceof SyntaxError;
+    const safeMessage = isSyntax ? "Invalid JSON syntax." : redactString(cause.message, secrets);
+    const sanitized = isSyntax
+      ? new SyntaxError(safeMessage, nested !== undefined ? { cause: nested } : undefined)
+      : new Error(safeMessage, nested !== undefined ? { cause: nested } : undefined);
+    sanitized.name = isSyntax ? "SyntaxError" : redactString(cause.name || "Error", secrets);
+    if (!isSyntax && typeof cause.stack === "string") {
+      sanitized.stack = redactString(cause.stack, secrets);
+    } else if (isSyntax) {
+      delete sanitized.stack;
+    }
+    const extra = sanitized as unknown as Record<string, unknown>;
+    const raw = cause as unknown as Record<string, unknown>;
+    for (const key of ["code", "errno", "syscall"]) {
+      const val = raw[key];
+      if (typeof val === "string") extra[key] = redactString(val, secrets);
+      else if (typeof val === "number") extra[key] = val;
+    }
+    if ("errors" in raw && Array.isArray(raw["errors"])) {
+      extra["errors"] = raw["errors"].map((item) => sanitizeTransportCause(item, secrets, seen));
+    }
+    return sanitized;
+  }
+
+  return sanitizeDiagnosticValue(cause, secrets);
+}
+
 export class HttpTransport {
   private readonly fetchImpl: FetchLike;
   private readonly defaultTimeoutMs: number;
   private readonly logger?: DiagnosticLogger;
   private readonly secrets: string[];
   private readonly now: () => number;
+  private readonly parsedRateLimits = new WeakMap<Response, RateLimitInfo | undefined>();
 
   constructor(options: HttpTransportOptions = {}) {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -199,6 +243,13 @@ export class HttpTransport {
     return AbortSignal.any([callerSignal, timeoutSignal]);
   }
 
+  private rateLimitFor(response: Response): RateLimitInfo | undefined {
+    if (this.parsedRateLimits.has(response)) {
+      return this.parsedRateLimits.get(response);
+    }
+    return parseRateLimitHeaders(response.headers, this.now());
+  }
+
   private classifyTransportFailure(
     cause: unknown,
     method: string,
@@ -207,26 +258,24 @@ export class HttpTransport {
     callerSignal?: AbortSignal,
   ): PubKitError {
     if (cause instanceof PubKitError) return cause;
+    const safeCause = sanitizeTransportCause(cause, this.secrets);
     if (callerSignal?.aborted) {
-      return new PubKitError("cancelled", `Request cancelled: ${method} ${safeUrl}`, { cause });
+      return new PubKitError("cancelled", `Request cancelled: ${method} ${safeUrl}`, { cause: safeCause });
     }
     if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
       return new PubKitError("api.timeout", `Request timed out after ${timeoutMs}ms: ${method} ${safeUrl}`, {
-        cause,
+        cause: safeCause,
         details: { method, url: safeUrl, timeoutMs },
       });
     }
     const msg = redactString(cause instanceof Error ? cause.message : String(cause), this.secrets);
     return new PubKitError("api.network", `Network request failed (${method} ${safeUrl}): ${msg}`, {
-      cause,
+      cause: safeCause,
       details: { method, url: safeUrl },
     });
   }
 
-  private async requestRawWithRateLimit(
-    url: string,
-    options: HttpRequestOptions = {},
-  ): Promise<{ response: Response; rateLimit?: RateLimitInfo }> {
+  async requestRaw(url: string, options: HttpRequestOptions = {}): Promise<Response> {
     throwIfAborted(options.signal);
 
     const method = (options.method ?? "GET").toUpperCase();
@@ -245,6 +294,7 @@ export class HttpTransport {
       };
       const response = await this.fetchImpl(url, init);
       const rateLimit = parseRateLimitHeaders(response.headers, this.now());
+      this.parsedRateLimits.set(response, rateLimit);
 
       this.logger?.info("http.response", `${method} ${safeUrl} -> ${response.status}`, {
         method,
@@ -254,22 +304,18 @@ export class HttpTransport {
         ...(rateLimit?.remaining !== undefined ? { rate_remaining: rateLimit.remaining } : {}),
         ...(rateLimit?.usagePercent !== undefined ? { usage_percent: rateLimit.usagePercent } : {}),
       });
-      return { response, rateLimit };
+      return response;
     } catch (cause) {
       throw this.classifyTransportFailure(cause, method, safeUrl, timeoutMs, options.signal);
     }
-  }
-
-  async requestRaw(url: string, options: HttpRequestOptions = {}): Promise<Response> {
-    const { response } = await this.requestRawWithRateLimit(url, options);
-    return response;
   }
 
   async requestJson<T = unknown>(url: string, options: HttpRequestOptions = {}): Promise<HttpJsonResponse<T>> {
     const method = (options.method ?? "GET").toUpperCase();
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const safeUrl = maskUrlCredentials(url, this.secrets);
-    const { response, rateLimit } = await this.requestRawWithRateLimit(url, options);
+    const response = await this.requestRaw(url, options);
+    const rateLimit = this.rateLimitFor(response);
 
     let rawText: string;
     try {
@@ -306,7 +352,7 @@ export class HttpTransport {
   ): Promise<BinaryDownloadResult> {
     const timeoutMs = options.timeoutMs ?? Math.max(this.defaultTimeoutMs, 300_000);
     const safeUrl = maskUrlCredentials(url, this.secrets);
-    const { response, rateLimit } = await this.requestRawWithRateLimit(url, {
+    const response = await this.requestRaw(url, {
       method: "GET",
       headers: options.headers,
       timeoutMs,
@@ -315,6 +361,7 @@ export class HttpTransport {
 
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      const rateLimit = this.rateLimitFor(response);
       if (response.status === 429) {
         throw new PubKitError("api.rateLimited", `Media download rate-limited (429): ${safeUrl}`, {
           httpStatus: 429,
@@ -381,15 +428,18 @@ export class HttpTransport {
     } catch (cause) {
       await unlink(tmpPath).catch(() => {});
       if (cause instanceof PubKitError) throw cause;
+      const safeCause = sanitizeTransportCause(cause, this.secrets);
       if (options.signal?.aborted) {
-        throw new PubKitError("cancelled", `Media download cancelled: ${safeUrl}`, { cause });
+        throw new PubKitError("cancelled", `Media download cancelled: ${safeUrl}`, { cause: safeCause });
       }
       if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
-        throw new PubKitError("api.timeout", `Media download timed out after ${timeoutMs}ms: ${safeUrl}`, { cause });
+        throw new PubKitError("api.timeout", `Media download timed out after ${timeoutMs}ms: ${safeUrl}`, {
+          cause: safeCause,
+        });
       }
       if (stage === "stream" && firstStreamErrorSource !== "write") {
         throw new PubKitError("api.network", `Media download stream interrupted: ${safeUrl}`, {
-          cause,
+          cause: safeCause,
         });
       }
       throw fsError(destPath, "streaming binary media download", cause);

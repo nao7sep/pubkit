@@ -439,6 +439,19 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
     expect(resumed.nextCursor).toBe("2");
     expect(resumed.state.newestId).toBeNull();
 
+    const tailPage1 = await client.getActivity({ maxItems: 1 });
+    expect(tailPage1.items.map((i) => i.id)).toEqual(["ig-0", "ig-1"]);
+    expect(tailPage1.hasMore).toBe(true);
+    expect(tailPage1.nextCursor).toBe("1");
+
+    const tailPage2 = await client.getActivity({ cursor: "2", maxItems: 1 });
+    expect(tailPage2.items.map((i) => i.id)).toEqual(["ig-4", "ig-5"]);
+    expect(tailPage2.hasMore).toBe(false);
+
+    const wsSync = await client.sync({ postsDir: path.join(dir, "ws") }, { cursor: "   " });
+    expect(wsSync.discovered).toBe(6);
+    expect(wsSync.state.newestId).toBe("ig-5");
+
     for (const badUsername of ["", "@", "alice){secret}", "alice,bob", "alice bob", "a".repeat(31)]) {
       await expect(client.discoverProfile(badUsername)).rejects.toMatchObject({ code: "args.invalid" });
     }

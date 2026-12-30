@@ -322,9 +322,13 @@ export function runPostDryRun(
 }
 
 function readStdinWithSignal(signal?: AbortSignal): Promise<string> {
+  const stdin = process.stdin;
+  if (stdin.readableEnded) {
+    return Promise.resolve("");
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    const stdin = process.stdin;
+    const decoder = new TextDecoder("utf-8");
 
     const cleanup = () => {
       stdin.off("data", onData);
@@ -337,7 +341,7 @@ function readStdinWithSignal(signal?: AbortSignal): Promise<string> {
     };
     const onEnd = () => {
       cleanup();
-      resolve(Buffer.concat(chunks).toString("utf8"));
+      resolve(decoder.decode(Buffer.concat(chunks)));
     };
     const onError = (cause: unknown) => {
       cleanup();

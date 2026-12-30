@@ -128,6 +128,16 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
     } as never);
     expect(removedGate.valid).toBe(false);
     expect(removedGate.issues.filter((i) => i.code === "bluesky.input.unsupportedField")).toHaveLength(2);
+
+    const nullCaption = validateBlueskyPost(
+      {
+        text: "Video",
+        video: { path: "clip.mp4", captions: [null as never] },
+      },
+      { checkFiles: false },
+    );
+    expect(nullCaption.valid).toBe(false);
+    expect(nullCaption.issues.some((i) => i.code === "bluesky.video.caption.invalidItem")).toBe(true);
   });
 
   it("detects UTF-8 byte-offset URL, mention, and hashtag facets accurately with CJK + emoji and rejects #123", async () => {

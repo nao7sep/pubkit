@@ -105,6 +105,28 @@ export function validateXPost(
   const checkFiles = options.checkFiles ?? true;
   const issues: ValidationIssue[] = [];
 
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      valid: false,
+      normalizedText: "",
+      issues: [
+        {
+          severity: "error",
+          code: "x.input.invalid",
+          field: "input",
+          message: "X post input must be a JSON object.",
+        },
+      ],
+      metrics: {
+        weightedLength: 0,
+        maxWeighted: X_STANDARD_MAX_WEIGHTED,
+        urlCount: 0,
+        mediaCount: 0,
+        hasPoll: false,
+      },
+    };
+  }
+
   if (input.rawMedia !== undefined && typeof input.rawMedia !== "boolean") {
     issues.push({
       severity: "error",
@@ -218,8 +240,7 @@ export function validateXPost(
 
   let altCount = 0;
   if (input.media && input.media.length > 0) {
-    validateMediaList(input.media, checkFiles, input.rawMedia === true, issues);
-    altCount = input.media.filter((m) => Boolean(m.altText?.trim())).length;
+    altCount = validateMediaList(input.media, checkFiles, input.rawMedia === true, issues);
   }
 
   const basePostCost = urls.length > 0 ? X_PPU_POST_WITH_URL_USD : X_PPU_POST_NO_URL_USD;
@@ -245,8 +266,9 @@ function validateMediaList(
   checkFiles: boolean,
   rawMedia: boolean,
   issues: ValidationIssue[],
-): void {
+): number {
   const categories = new Set<XMediaCategory>();
+  let altCount = 0;
 
   for (let i = 0; i < media.length; i += 1) {
     const item = media[i];
@@ -258,6 +280,9 @@ function validateMediaList(
         message: `media[${i}] must be an object with a string path.`,
       });
       continue;
+    }
+    if (typeof item.altText === "string" && item.altText.trim().length > 0) {
+      altCount += 1;
     }
     const cat = inferXMediaCategory(item.path, item.mediaCategory);
     if (!cat) {
@@ -346,6 +371,8 @@ function validateMediaList(
       message: "At most 1 GIF or 1 video may be attached to one post.",
     });
   }
+
+  return altCount;
 }
 
 const UNSUPPORTED_V2_SEARCH_OP_RE = /\b(min_faves|min_retweets|min_replies):/i;

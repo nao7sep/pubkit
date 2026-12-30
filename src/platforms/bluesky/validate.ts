@@ -298,18 +298,18 @@ export function validateBlueskyPost(
           message: `At most ${BSKY_MAX_CAPTIONS} caption tracks are allowed.`,
         });
       }
-      if (checkFiles) {
-        for (let i = 0; i < input.video.captions.length; i += 1) {
-          const cap = input.video.captions[i];
-          if (!cap || typeof cap !== "object" || Array.isArray(cap) || typeof cap.path !== "string") {
-            issues.push({
-              severity: "error",
-              code: "bluesky.video.caption.invalidItem",
-              field: `video.captions[${i}]`,
-              message: `video.captions[${i}] must be an object with a string path.`,
-            });
-            continue;
-          }
+      for (let i = 0; i < input.video.captions.length; i += 1) {
+        const cap = input.video.captions[i];
+        if (!cap || typeof cap !== "object" || Array.isArray(cap) || typeof cap.path !== "string") {
+          issues.push({
+            severity: "error",
+            code: "bluesky.video.caption.invalidItem",
+            field: `video.captions[${i}]`,
+            message: `video.captions[${i}] must be an object with a string path.`,
+          });
+          continue;
+        }
+        if (checkFiles) {
           checkFileSize(
             cap.path,
             BSKY_MAX_CAPTION_BYTES,

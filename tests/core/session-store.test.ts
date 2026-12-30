@@ -71,18 +71,17 @@ describe("SessionStore", () => {
     expect(resB.accessToken).toBe("rotated-access-token");
   });
 
-  it("does not mutate in-memory cache when save() fails on disk and mentions loose POSIX mode on invalid session header", async () => {
+  it("keeps the in-memory cache when save() fails on disk and mentions loose POSIX mode on invalid session header", async () => {
     const dir = makeTmp();
     const store = new SessionStore({ platform: "bluesky", sessionFile: dir });
-    await expect(
-      store.save({
-        format: SESSION_FORMAT,
-        platform: "bluesky",
-        accountId: "did:plc:abc",
-        accessToken: "unsaved-token",
-      }),
-    ).rejects.toMatchObject({ code: "fs.failed" });
-    await expect(store.load()).rejects.toMatchObject({ code: "fs.failed" });
+    const unsaved: StoredSessionRecord = {
+      format: SESSION_FORMAT,
+      platform: "bluesky",
+      accountId: "did:plc:abc",
+      accessToken: "unsaved-token",
+    };
+    await expect(store.save(unsaved)).rejects.toMatchObject({ code: "fs.failed" });
+    await expect(store.load()).resolves.toEqual(unsaved);
 
     const foreignSession = path.join(dir, "foreign.json");
     await writeFile(foreignSession, JSON.stringify({ hello: "world" }));

@@ -32,7 +32,8 @@ const SENSITIVE_QUERY_KEYS = [
 const PUBKIT_SENSITIVE_QUERY_KEYS = new Set<string>(SENSITIVE_QUERY_KEYS);
 
 // Covers PubKit-specific keys, OAuth 1.0a keys, and spaced variants (appkit-ts strips only `-`/`_`).
-// Intentionally omits `authorization`/`proxyauthorization` so appkit-ts `sanitizeSecrets` preserves auth schemes.
+// Authorization/Proxy-Authorization are handled separately in PUBKIT_AUTH_HEADER_KEYS to preserve auth schemes.
+const PUBKIT_AUTH_HEADER_KEYS = new Set(["authorization", "proxyauthorization"]);
 const PUBKIT_SENSITIVE_OBJECT_KEYS = new Set([
   "accesstoken",
   "accesstokensecret",
@@ -146,6 +147,13 @@ function writeSanitizedEntry(
   const norm = normalizeKeyForCheck(key);
   const compact = norm.replace(/[-_]/g, "");
   if (EXCLUDED_USER_CONTENT_KEYS.has(norm) || EXCLUDED_USER_CONTENT_KEYS.has(compact)) {
+    return;
+  }
+  if (PUBKIT_AUTH_HEADER_KEYS.has(compact)) {
+    out[key] =
+      typeof val === "string"
+        ? (sanitizeSecrets({ authorization: val }, secrets) as Record<string, unknown>)["authorization"]
+        : REDACTED;
     return;
   }
   if (PUBKIT_SENSITIVE_OBJECT_KEYS.has(compact)) {
