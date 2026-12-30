@@ -281,7 +281,14 @@ function validateMediaList(
       });
       continue;
     }
-    if (typeof item.altText === "string" && item.altText.trim().length > 0) {
+    if (item.altText !== undefined && typeof item.altText !== "string") {
+      issues.push({
+        severity: "error",
+        code: "x.media.altInvalid",
+        field: `media[${i}].altText`,
+        message: `media[${i}].altText must be a string.`,
+      });
+    } else if (typeof item.altText === "string" && item.altText.trim().length > 0) {
       altCount += 1;
     }
     const cat = inferXMediaCategory(item.path, item.mediaCategory);
@@ -296,7 +303,7 @@ function validateMediaList(
     }
     categories.add(cat);
 
-    if (item.altText && Array.from(item.altText).length > X_MAX_ALT_TEXT) {
+    if (typeof item.altText === "string" && Array.from(item.altText).length > X_MAX_ALT_TEXT) {
       issues.push({
         severity: "error",
         code: "x.media.altTooLong",

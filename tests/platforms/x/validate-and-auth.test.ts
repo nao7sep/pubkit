@@ -99,6 +99,12 @@ describe("X weighted length and pre-flight validation", () => {
 
     const good = validateXSearchQuery("from:nao7sep -is:retweet");
     expect(good.valid).toBe(true);
+    const badAlt = validateXPost(
+      { text: "hi", media: [{ path: "a.png", altText: 123 as unknown as string }] },
+      { checkFiles: false },
+    );
+    expect(badAlt.valid).toBe(false);
+    expect(badAlt.issues.some((i) => i.code === "x.media.altInvalid")).toBe(true);
   });
 });
 

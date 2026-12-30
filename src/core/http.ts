@@ -165,6 +165,14 @@ export function parseRateLimitHeaders(headers: Headers, nowMs: number): RateLimi
   return info;
 }
 
+function safeRead(obj: unknown, key: string): unknown {
+  try {
+    return (obj as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function sanitizeTransportCause(
   cause: unknown,
   secrets: readonly string[],
@@ -177,30 +185,38 @@ function sanitizeTransportCause(
   seen.add(cause);
 
   if (cause instanceof Error) {
+    const rawCause = safeRead(cause, "cause");
     const nested =
-      "cause" in cause && cause.cause !== undefined
-        ? sanitizeTransportCause(cause.cause, secrets, seen)
+      rawCause !== undefined
+        ? sanitizeTransportCause(rawCause, secrets, seen)
         : undefined;
     const isSyntax = cause instanceof SyntaxError;
-    const safeMessage = isSyntax ? "Invalid JSON syntax." : redactString(cause.message, secrets);
+    const rawMessage = safeRead(cause, "message");
+    const safeMessage = isSyntax
+      ? "Invalid JSON syntax."
+      : redactString(typeof rawMessage === "string" ? rawMessage : "", secrets);
     const sanitized = isSyntax
       ? new SyntaxError(safeMessage, nested !== undefined ? { cause: nested } : undefined)
       : new Error(safeMessage, nested !== undefined ? { cause: nested } : undefined);
-    sanitized.name = isSyntax ? "SyntaxError" : redactString(cause.name || "Error", secrets);
-    if (!isSyntax && typeof cause.stack === "string") {
-      sanitized.stack = redactString(cause.stack, secrets);
+    const rawName = safeRead(cause, "name");
+    sanitized.name = isSyntax
+      ? "SyntaxError"
+      : redactString(typeof rawName === "string" && rawName ? rawName : "Error", secrets);
+    const rawStack = isSyntax ? undefined : safeRead(cause, "stack");
+    if (!isSyntax && typeof rawStack === "string") {
+      sanitized.stack = redactString(rawStack, secrets);
     } else if (isSyntax) {
       delete sanitized.stack;
     }
     const extra = sanitized as unknown as Record<string, unknown>;
-    const raw = cause as unknown as Record<string, unknown>;
     for (const key of ["code", "errno", "syscall"]) {
-      const val = raw[key];
+      const val = safeRead(cause, key);
       if (typeof val === "string") extra[key] = redactString(val, secrets);
       else if (typeof val === "number") extra[key] = val;
     }
-    if ("errors" in raw && Array.isArray(raw["errors"])) {
-      extra["errors"] = raw["errors"].map((item) => sanitizeTransportCause(item, secrets, seen));
+    const rawErrors = safeRead(cause, "errors");
+    if (Array.isArray(rawErrors)) {
+      extra["errors"] = rawErrors.map((item) => sanitizeTransportCause(item, secrets, seen));
     }
     return sanitized;
   }
