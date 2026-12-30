@@ -33,6 +33,19 @@ export function decodeStoredSecret(raw: unknown): string | null {
   return clean;
 }
 
+export async function loosePermissionNote(fh: FileHandle): Promise<string> {
+  if (process.platform === "win32") return "";
+  try {
+    const info = await fh.stat();
+    if (info.isFile() && (info.mode & 0o077) !== 0) {
+      return " (Note: file also has group- or world-readable permissions; run chmod 600 if it contains secrets.)";
+    }
+  } catch {
+    // Ignore stat errors; header validation error remains primary.
+  }
+  return "";
+}
+
 export async function tightenOpenFilePermissions(
   fh: FileHandle,
   filePath: string,
@@ -126,8 +139,19 @@ async function readCredentialJson(
         details: { path: filePath },
       });
     }
-    const obj = asObject(parsed, filePath, "Credentials file");
-    assertCredentialFormat(obj, platform, filePath);
+    let obj: Record<string, unknown>;
+    try {
+      obj = asObject(parsed, filePath, "Credentials file");
+      assertCredentialFormat(obj, platform, filePath);
+    } catch (err) {
+      if (err instanceof PubKitError) {
+        const note = await loosePermissionNote(fh);
+        if (note) {
+          throw new PubKitError(err.code, `${err.message}${note}`, { details: err.details });
+        }
+      }
+      throw err;
+    }
     // Tighten loose POSIX permissions on the exact same open FD only after format-header validation.
     await tightenOpenFilePermissions(fh, filePath, onWarn);
     return obj;

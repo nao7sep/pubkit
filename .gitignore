@@ -3,7 +3,6 @@ node_modules/
 
 # Build and packaging output
 dist/
-dist-pack/
 dist-release/
 *.tsbuildinfo
 

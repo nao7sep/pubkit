@@ -5,10 +5,9 @@
 import { collectCredentialSecrets } from "../../core/credentials.ts";
 import { PubKitError, isPubKitError, throwIfAborted } from "../../core/errors.ts";
 import { HttpTransport } from "../../core/http.ts";
-import { paginateCursor, pollUntilDone, runThreadLoop } from "../../core/loops.ts";
+import { paginateCursor, pollUntilDone, runThreadLoop, sleep as defaultSleep } from "../../core/loops.ts";
 import { redactString } from "../../core/redact.ts";
 import { SESSION_FORMAT, SessionStore, type StoredSessionRecord } from "../../core/session-store.ts";
-import { sleep as defaultSleep } from "../../core/sleep.ts";
 import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
   archiveMediaList,
@@ -524,6 +523,7 @@ export class ThreadsClient {
     } catch (err) {
       if (isPubKitError(err)) {
         throw new PubKitError(err.code, `${err.message} (creationId=${container.id})`, {
+          cause: err,
           httpStatus: err.httpStatus,
           rateLimit: err.rateLimit,
           details: { ...(err.details ?? {}), creationId: container.id },
@@ -738,7 +738,6 @@ export class ThreadsClient {
       platform: "threads",
       accountId: userId,
       storageInput,
-      fullSync,
       refreshExisting,
       downloadMedia: options.downloadMedia,
       now: this.now,
@@ -775,9 +774,8 @@ export class ThreadsClient {
           try {
             metrics = await this.getInsights(item.id, options.signal);
           } catch (err) {
-            if (isFatalSyncError(err)) throw err;
-            const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
-            itemErrors.push({ id: item.id, stage: "metrics", code: pk.code, message: pk.message });
+            if (isFatalSyncError(err) || !isPubKitError(err)) throw err;
+            itemErrors.push({ id: item.id, stage: "metrics", code: err.code, message: err.message });
           }
         }
 

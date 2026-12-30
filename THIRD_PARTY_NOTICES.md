@@ -18,6 +18,9 @@ PubKit bundles static builds of `ffmpeg` version `9.1` under `GPL-3.0-or-later` 
 ## sharp and libvips
 
 - **sharp** (`^0.35.6`) — Apache-2.0 License (<https://github.com/lovell/sharp>)
+- **@img/colour** (`^1.1.0`, bundled transitive dependency of `sharp`) — MIT License (<https://github.com/lovell/colour>; copyright Heather Arthur, Josh Junon, and Dmitry Ivanov; full notice in `node_modules/@img/colour/LICENSE.md`)
+- **detect-libc** (`^2.1.2`, bundled transitive dependency of `sharp`) — Apache-2.0 License (<https://github.com/lovell/detect-libc>; full notice in `node_modules/detect-libc/LICENSE`)
+- **semver** (`^7.8.6`, bundled transitive dependency of `sharp`) — ISC License (<https://github.com/npm/node-semver>; copyright Isaac Z. Schlueter and Contributors; full notice in `node_modules/semver/LICENSE`)
 - **libvips** (dynamically loaded via `@img/sharp-libvips-*`) — GNU Lesser General Public License v3.0 or later (`LGPL-3.0-or-later`; corresponding source at <https://github.com/libvips/libvips> and <https://github.com/lovell/sharp-libvips>, together with companion LGPLv3/BSD/MIT/MPL image libraries listed in `node_modules/@img/sharp-libvips-*/README.md` and `versions.json`, including `glib`, `pango`, `librsvg`, `libheif`, `libexif`, `fribidi`, `libpng`, `libwebp`, `mozjpeg`, `libaom`, and `cairo`). The Apache-2.0 licence for `sharp` is included in `node_modules/sharp/`, the full GPLv3 text is in [LICENSE](LICENSE), and the full verbatim LGPLv3 text is included below.
 
 ### GNU Lesser General Public License v3.0 (LGPL-3.0)

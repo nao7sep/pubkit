@@ -510,16 +510,29 @@ export function parseFfmpegProbeStderr(stderr: string): VideoProbeInfo {
   };
 }
 
+async function inspectVideoWithBinary(
+  ffmpegBin: string,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<VideoProbeInfo> {
+  const { stderr } = await runFfmpeg(ffmpegBin, ["-hide_banner", "-i", filePath], signal);
+  if (/No such file or directory/i.test(stderr)) {
+    throw fsError(filePath, "inspecting video file", Object.assign(new Error(stderr.trim()), { code: "ENOENT" }));
+  }
+  return parseFfmpegProbeStderr(stderr);
+}
+
 export async function inspectOutboundVideo(
   filePath: string,
   options?: { ffmpegPath?: string; signal?: AbortSignal },
 ): Promise<VideoProbeInfo> {
-  const ffmpegBin = resolveFfmpegBinary(options?.ffmpegPath);
-  const { stderr } = await runFfmpeg(ffmpegBin, ["-hide_banner", "-i", filePath], options?.signal);
-  if (/No such file or directory/i.test(stderr)) {
-    throw fsError(filePath, "inspecting video file", new Error(stderr.trim()));
+  try {
+    await stat(filePath);
+  } catch (cause) {
+    throw fsError(filePath, "inspecting video file", cause);
   }
-  return parseFfmpegProbeStderr(stderr);
+  const ffmpegBin = resolveFfmpegBinary(options?.ffmpegPath);
+  return inspectVideoWithBinary(ffmpegBin, filePath, options?.signal);
 }
 
 export async function prepareOutboundVideo(
@@ -556,10 +569,8 @@ export async function prepareOutboundVideo(
     };
   }
 
-  const probe = await inspectOutboundVideo(filePath, {
-    ffmpegPath: options.ffmpegPath,
-    signal: options.signal,
-  });
+  const ffmpegBin = resolveFfmpegBinary(options.ffmpegPath);
+  const probe = await inspectVideoWithBinary(ffmpegBin, filePath, options.signal);
 
   if (probe.width === undefined || probe.height === undefined) {
     throw new PubKitError(
@@ -568,7 +579,6 @@ export async function prepareOutboundVideo(
     );
   }
 
-  const ffmpegBin = resolveFfmpegBinary(options.ffmpegPath);
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pubkit-video-"));
   if (process.platform !== "win32") {
     await chmod(tmpDir, 0o700).catch(() => {});

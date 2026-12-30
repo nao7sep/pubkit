@@ -7,7 +7,6 @@ import { XClient } from "../../../src/platforms/x/index.ts";
 import { execCli, useTempDirs, withMockGlobalFetch } from "../../helpers.ts";
 
 const makeTmp = useTempDirs("pubkit-x-client-");
-const makeTempDir = async (): Promise<string> => makeTmp();
 
 const SAMPLE_CREDS: XCredentials = {
   format: "pubkit/x-credentials@1",
@@ -22,7 +21,7 @@ const SAMPLE_CREDS: XCredentials = {
 
 describe("XClient publishing, threads, and entity decoding", () => {
   it("uploads image + alt text via v2 endpoints and decodes code-point entities before HTML unescaping", async () => {
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const imgFile = path.join(dir, "chart.png");
     await sharp({ create: { width: 32, height: 24, channels: 3, background: { r: 30, g: 120, b: 210 } } })
       .png()
@@ -143,7 +142,7 @@ describe("XClient publishing, threads, and entity decoding", () => {
 
 describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
   it("syncs oldest-to-newest with selective media download, skips existing media, and refreshes metrics idempotently", async () => {
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
     const metadataDir = path.join(dir, "meta");
     const imagesDir = path.join(dir, "images");
@@ -271,7 +270,7 @@ describe("XClient sync, StorageLayout, media dedup, and CLI", () => {
   });
 
   it("returns CLI_EXIT_CODES.PARTIAL_FAILURE when `x refresh-metrics` encounters missing tweets or partial API errors", async () => {
-    const dir = await makeTempDir();
+    const dir = makeTmp();
     const credsPath = path.join(dir, "x-creds.json");
     const postsDir = path.join(dir, "posts");
     await writeFile(credsPath, JSON.stringify(SAMPLE_CREDS));

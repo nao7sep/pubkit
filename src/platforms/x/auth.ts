@@ -68,11 +68,11 @@ export class XAuthProvider {
     this.now = options.now ?? (() => Date.now());
   }
 
-  async resolveAuthHeader(
+  resolveAuthHeader(
     method: string,
     urlStr: string,
     capability: XAuthCapability,
-  ): Promise<string> {
+  ): string {
     if (capability === "app-or-read-any") {
       if (this.credentials.app?.bearerToken) {
         return `Bearer ${this.credentials.app.bearerToken}`;

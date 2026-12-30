@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { SESSION_FORMAT, SessionStore, type StoredSessionRecord } from "../../src/core/index.ts";
@@ -43,11 +43,15 @@ describe("SessionStore", () => {
     const store = new SessionStore({ platform: "bluesky", sessionFile });
 
     let refreshCount = 0;
+    let releaseRefresh!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
     const isFresh = (s: StoredSessionRecord | null) => s?.accessToken === "rotated-access-token";
 
     const refreshFn = async (): Promise<StoredSessionRecord> => {
       refreshCount += 1;
-      await new Promise((r) => setTimeout(r, 20));
+      await gate;
       return {
         format: SESSION_FORMAT,
         platform: "bluesky",
@@ -57,14 +61,43 @@ describe("SessionStore", () => {
       };
     };
 
-    const [resA, resB] = await Promise.all([
-      store.ensureSession(isFresh, refreshFn),
-      store.ensureSession(isFresh, refreshFn),
-    ]);
+    const p1 = store.ensureSession(isFresh, refreshFn);
+    const p2 = store.ensureSession(isFresh, refreshFn);
+    releaseRefresh();
+    const [resA, resB] = await Promise.all([p1, p2]);
 
     expect(refreshCount).toBe(1);
     expect(resA.accessToken).toBe("rotated-access-token");
     expect(resB.accessToken).toBe("rotated-access-token");
+  });
+
+  it("does not mutate in-memory cache when save() fails on disk and mentions loose POSIX mode on invalid session header", async () => {
+    const dir = makeTmp();
+    const store = new SessionStore({ platform: "bluesky", sessionFile: dir });
+    await expect(
+      store.save({
+        format: SESSION_FORMAT,
+        platform: "bluesky",
+        accountId: "did:plc:abc",
+        accessToken: "unsaved-token",
+      }),
+    ).rejects.toMatchObject({ code: "fs.failed" });
+    await expect(store.load()).rejects.toMatchObject({ code: "fs.failed" });
+
+    const foreignSession = path.join(dir, "foreign.json");
+    await writeFile(foreignSession, JSON.stringify({ hello: "world" }));
+    if (process.platform !== "win32") {
+      await chmod(foreignSession, 0o644);
+    }
+    const foreignStore = new SessionStore({ platform: "bluesky", sessionFile: foreignSession });
+    await expect(foreignStore.load()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Error &&
+        (process.platform === "win32" || err.message.includes("chmod 600")),
+    );
+    if (process.platform !== "win32") {
+      expect((await stat(foreignSession)).mode & 0o777).toBe(0o644);
+    }
   });
 
   it("rejects malformed obf: refreshToken with store.invalid instead of silently dropping it", async () => {

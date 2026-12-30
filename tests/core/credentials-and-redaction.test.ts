@@ -1,7 +1,6 @@
-import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { chmod, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   REDACTED,
   collectCredentialSecrets,
@@ -16,21 +15,9 @@ import {
   redactString,
   sanitizeDiagnosticValue,
 } from "../../src/core/index.ts";
+import { useTempDirs } from "../helpers.ts";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-creds-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+const makeTempDir = useTempDirs("pubkit-creds-");
 
 describe("obf: encoding and decoding", () => {
   it("round-trips UTF-8 secrets and accepts unmarked plaintext", () => {
@@ -100,7 +87,8 @@ describe("1-file-per-account credential loaders", () => {
       expect((await stat(looseFile)).mode & 0o777).toBe(0o600);
     }
 
-    // Non-PubKit loose files must fail format validation WITHOUT having their permissions mutated.
+    // Non-PubKit loose files must fail format validation WITHOUT having their permissions mutated,
+    // while mentioning loose POSIX permissions in the error message.
     const foreignFile = path.join(dir, "foreign.json");
     await writeFile(foreignFile, JSON.stringify({ hello: "world" }));
     if (process.platform !== "win32") {
@@ -108,7 +96,10 @@ describe("1-file-per-account credential loaders", () => {
     }
     const foreignWarnings: string[] = [];
     await expect(loadBlueskyCredentials(foreignFile, (w) => foreignWarnings.push(w))).rejects.toSatisfy(
-      (err: unknown) => isPubKitError(err) && err.code === "store.invalid",
+      (err: unknown) =>
+        isPubKitError(err) &&
+        err.code === "store.invalid" &&
+        (process.platform === "win32" || err.message.includes("chmod 600")),
     );
     if (process.platform !== "win32") {
       expect(foreignWarnings).toEqual([]);
@@ -230,28 +221,45 @@ describe("credential redaction and user-content exclusion", () => {
     expect("caption" in sanitized).toBe(false);
   });
 
-  it("redacts spaced sensitive keys, nested objects, and strips raw SyntaxError messages", () => {
+  it("redacts spaced sensitive keys, nested SyntaxError causes, Map/Set, and preserves auth schemes with null-prototype output", () => {
     const syntaxErr = new SyntaxError('Unexpected token "sk-secret-raw-json" at position 0');
+    const wrappedErr = new Error("parse failed", { cause: syntaxErr });
+    const aggErr = new AggregateError([syntaxErr], "multiple failures");
+    const input = JSON.parse(
+      '{"__proto__":{"polluted":true},"Access Token":"top-secret","Authorization":"Bearer auth-tok-1234","Proxy-Authorization":"Basic dXNlcjpwYXNz"}',
+    ) as Record<string, unknown>;
     const sanitized = sanitizeDiagnosticValue(
       {
-        "Access Token": "top-secret",
+        ...input,
         bag: {
           caption: "Secret draft caption",
           "Access Token": "tok-val",
           note: "contains my7char inside",
         },
-        parseErr: syntaxErr,
+        mapData: new Map<string, unknown>([
+          ["caption", "hidden"],
+          ["accessToken", "map-secret"],
+          ["ok", "keep"],
+        ]),
+        setData: new Set<unknown>(["Bearer set-tok-9999", { text: "drop-me", id: "1" }]),
+        wrappedErr,
+        aggErr,
       },
       ["my7char"],
     ) as Record<string, unknown>;
 
+    expect(Object.getPrototypeOf(sanitized)).toBeNull();
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
     expect(sanitized["Access Token"]).toBe(REDACTED);
+    expect(sanitized["Authorization"]).toBe(`Bearer ${REDACTED}`);
+    expect(sanitized["Proxy-Authorization"]).toBe(`Basic ${REDACTED}`);
     const bag = sanitized["bag"] as Record<string, unknown>;
     expect("caption" in bag).toBe(false);
     expect(bag["Access Token"]).toBe(REDACTED);
     expect(bag["note"]).toBe(`contains ${REDACTED} inside`);
-    const parseErr = sanitized["parseErr"] as Record<string, unknown>;
-    expect(parseErr["message"]).toBe("Invalid JSON syntax.");
-    expect(JSON.stringify(parseErr)).not.toContain("sk-secret-raw-json");
+    expect(sanitized["mapData"]).toEqual({ accessToken: REDACTED, ok: "keep" });
+    expect(sanitized["setData"]).toEqual([`Bearer ${REDACTED}`, { id: "1" }]);
+    expect(JSON.stringify(sanitized["wrappedErr"])).not.toContain("sk-secret-raw-json");
+    expect(JSON.stringify(sanitized["aggErr"])).not.toContain("sk-secret-raw-json");
   });
 });

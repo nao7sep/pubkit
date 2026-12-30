@@ -5,6 +5,7 @@ export default defineConfig({
     include: ["tests/live/**/*.test.ts"],
     environment: "node",
     testTimeout: 0,
+    globalSetup: ["./tests/tmp-setup.ts"],
     fileParallelism: false,
     sequence: { concurrent: false },
   },

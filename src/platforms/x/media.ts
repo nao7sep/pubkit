@@ -49,7 +49,7 @@ async function xMediaRequest(
   deps: XMediaUploadDeps,
   options: { contentType?: string; body?: RequestInit["body"]; timeoutMs?: number } = {},
 ): Promise<Record<string, unknown>> {
-  const authHeader = await deps.auth.resolveAuthHeader(method, url, "user-any");
+  const authHeader = deps.auth.resolveAuthHeader(method, url, "user-any");
   const headers: Record<string, string> = { Authorization: authHeader };
   if (options.contentType) headers["Content-Type"] = options.contentType;
   const res = await deps.http.requestJson<Record<string, unknown>>(url, {

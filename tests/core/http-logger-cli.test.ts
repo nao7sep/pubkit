@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseStorage } from "../../src/cli-shared.ts";
+import { parseStorage, readTextOption } from "../../src/cli-shared.ts";
 import { parseRateLimitHeaders } from "../../src/core/http.ts";
 import {
   CLI_EXIT_CODES,
@@ -82,6 +82,73 @@ describe("HttpTransport", () => {
     await expect(http.downloadBinaryAtomic("https://cdn.example.com/empty", path.join(dir, "empty.png"))).rejects.toSatisfy(
       (err: unknown) => isPubKitError(err) && err.code === "media.processingFailed",
     );
+    let htmlCancelled = false;
+    let errCancelled = false;
+    const cancelHttp = new HttpTransport({
+      fetch: async (input) => {
+        const u = String(input);
+        const makeStream = (onCancel: () => void) =>
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              onCancel();
+            },
+          });
+        if (u.endsWith("/404")) {
+          return new Response(makeStream(() => { errCancelled = true; }), { status: 404 });
+        }
+        return new Response(makeStream(() => { htmlCancelled = true; }), {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      },
+    });
+    await expect(cancelHttp.downloadBinaryAtomic("https://cdn.example.com/404", path.join(dir, "404.png"))).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "api.notFound",
+    );
+    await expect(cancelHttp.downloadBinaryAtomic("https://cdn.example.com/bad", path.join(dir, "bad2.png"))).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "media.processingFailed",
+    );
+    expect(errCancelled).toBe(true);
+    expect(htmlCancelled).toBe(true);
+  });
+
+  it("preserves cause chains without duplicate network logs or depth truncation, and aborts stdin reads on signal", async () => {
+    const dir = makeTmp();
+    const logFile = path.join(dir, "deep.jsonl");
+    const logger = new JsonlLogger({ logFile });
+    const rootCause = new TypeError("socket hang up");
+    const http = new HttpTransport({
+      logger,
+      fetch: async () => {
+        throw rootCause;
+      },
+    });
+    await expect(http.requestJson("https://api.example.com/fail")).rejects.toSatisfy(
+      (err: unknown) => isPubKitError(err) && err.code === "api.network" && err.cause === rootCause,
+    );
+
+    const deep = new Error("l1", {
+      cause: new Error("l2", {
+        cause: new Error("l3", {
+          cause: new Error("l4", {
+            cause: new Error("l5", {
+              cause: new Error("l6-deepest"),
+            }),
+          }),
+        }),
+      }),
+    });
+    logger.error("test.deep", "Deep cause chain", undefined, deep);
+    await logger.flush();
+
+    const lines = (await readFile(logFile, "utf8")).trim().split("\n");
+    expect(lines.some((line) => line.includes("http.network_error"))).toBe(false);
+    expect(lines.some((line) => line.includes("l6-deepest"))).toBe(true);
+
+    const ac = new AbortController();
+    const pending = readTextOption(undefined, "-", ac.signal);
+    ac.abort(new Error("sigint"));
+    await expect(pending).rejects.toSatisfy((err: unknown) => isPubKitError(err) && err.code === "cancelled");
   });
 });
 

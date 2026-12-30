@@ -182,21 +182,6 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (url.includes("/th-user-1/ghost_posts?")) {
-          return new Response(
-            JSON.stringify({
-              data: [
-                {
-                  id: "ghost-3",
-                  media_type: "TEXT_POST",
-                  text: "Ephemeral ghost",
-                  timestamp: "2026-12-27T08:00:00+0000",
-                },
-              ],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
         if (url.includes("/insights?")) {
           return new Response(
             JSON.stringify({
@@ -260,12 +245,14 @@ describe("ThreadsClient publishing, error taxonomy, threads, and disjoint sync",
     const badCarousel = validateThreadsPost({
       mediaType: "CAROUSEL",
       carouselItems: [
+        null as never,
         { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/1.jpg", isSpoilerMedia: true } as never,
         { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/2.jpg" },
       ],
     });
     expect(badCarousel.valid).toBe(false);
-    expect(badCarousel.issues.some((i) => i.code === "threads.input.unsupportedField" && i.field === "carouselItems[0].isSpoilerMedia")).toBe(true);
+    expect(badCarousel.issues.some((i) => i.code === "threads.carousel.invalidItem")).toBe(true);
+    expect(badCarousel.issues.some((i) => i.code === "threads.input.unsupportedField" && i.field === "carouselItems[1].isSpoilerMedia")).toBe(true);
 
     const calls: Array<{ url: string; body: string }> = [];
     let counter = 0;

@@ -6,8 +6,7 @@
 import { collectCredentialSecrets } from "../../core/credentials.ts";
 import { PubKitError } from "../../core/errors.ts";
 import { HttpTransport } from "../../core/http.ts";
-import { paginateCursor, runThreadLoop } from "../../core/loops.ts";
-import { sleep as defaultSleep } from "../../core/sleep.ts";
+import { paginateCursor, runThreadLoop, sleep as defaultSleep } from "../../core/loops.ts";
 import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
   archiveMediaList,
@@ -112,7 +111,7 @@ export class XClient {
     capability: XAuthCapability,
     options: { body?: Record<string, unknown>; signal?: AbortSignal } = {},
   ): Promise<{ data: T; rateLimit?: XBatchTweetsResult["rateLimit"] }> {
-    const authHeader = await this.auth.resolveAuthHeader(method, url, capability);
+    const authHeader = this.auth.resolveAuthHeader(method, url, capability);
     const headers: Record<string, string> = { Authorization: authHeader };
     let serializedBody: string | undefined;
     if (options.body !== undefined) {
@@ -547,7 +546,6 @@ export class XClient {
       platform: "x",
       accountId: userId,
       storageInput,
-      fullSync,
       refreshExisting,
       downloadMedia: options.downloadMedia,
       now: this.now,

@@ -27,7 +27,7 @@ function makeCreds(overrides?: Partial<BlueskyCredentials>): BlueskyCredentials 
   return {
     format: "pubkit/bluesky-credentials@1",
     account: {
-      did: "did:plc:dh7barnexai7qlaan775gflu",
+      did: "did:plc:testaccount0000000000001",
       handle: "stale-old-handle.bsky.social",
       ...overrides?.account,
     },
@@ -50,12 +50,12 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       JSON.stringify({
         format: SESSION_FORMAT,
         platform: "bluesky",
-        accountId: "did:plc:dh7barnexai7qlaan775gflu",
+        accountId: "did:plc:testaccount0000000000001",
         accessToken: makeJwt(Math.floor(nowMs / 1000) - 60),
         refreshToken: "old-refresh-token",
         issuedAt: "2026-12-08T09:00:00.000Z",
         expiresAt: "2026-12-08T11:59:00.000Z",
-        endpoint: "https://scalycap.us-west.host.bsky.network",
+        endpoint: "https://shard01.us-west.host.bsky.network",
       }),
     );
 
@@ -67,16 +67,16 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       fetch: async (input, init) => {
         const url = String(input);
         calls.push(url);
-        if (url.includes("plc.directory/did%3Aplc%3Adh7barnexai7qlaan775gflu")) {
+        if (url.includes("plc.directory/did%3Aplc%3Atestaccount0000000000001")) {
           return new Response(
             JSON.stringify({
-              id: "did:plc:dh7barnexai7qlaan775gflu",
-              alsoKnownAs: ["at://mindozer.bsky.social"],
+              id: "did:plc:testaccount0000000000001",
+              alsoKnownAs: ["at://alice.bsky.social"],
               service: [
                 {
                   id: "#atproto_pds",
                   type: "AtprotoPersonalDataServer",
-                  serviceEndpoint: "https://scalycap.us-west.host.bsky.network",
+                  serviceEndpoint: "https://shard01.us-west.host.bsky.network",
                 },
               ],
             }),
@@ -88,8 +88,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           expect(auth).toBe("Bearer old-refresh-token");
           return new Response(
             JSON.stringify({
-              did: "did:plc:dh7barnexai7qlaan775gflu",
-              handle: "mindozer.bsky.social",
+              did: "did:plc:testaccount0000000000001",
+              handle: "alice.bsky.social",
               accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
               refreshJwt: "new-rotated-refresh-token",
             }),
@@ -101,8 +101,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     });
 
     const identity = await client.resolveIdentity();
-    expect(identity.handle).toBe("mindozer.bsky.social");
-    expect(identity.pdsEndpoint).toBe("https://scalycap.us-west.host.bsky.network");
+    expect(identity.handle).toBe("alice.bsky.social");
+    expect(identity.pdsEndpoint).toBe("https://shard01.us-west.host.bsky.network");
 
     const session = await client.ensureSession();
     expect(session.refreshToken).toBe("new-rotated-refresh-token");
@@ -120,9 +120,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const client = new BlueskyClient({
       credentials: makeCreds({
         account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          did: "did:plc:testaccount0000000000001",
+          handle: "alice.bsky.social",
+          pdsEndpoint: "https://shard01.us-west.host.bsky.network",
         },
       }),
       now: () => nowMs,
@@ -135,8 +135,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         if (url.endsWith("/com.atproto.server.createSession")) {
           return new Response(
             JSON.stringify({
-              did: "did:plc:dh7barnexai7qlaan775gflu",
-              handle: "mindozer.bsky.social",
+              did: "did:plc:testaccount0000000000001",
+              handle: "alice.bsky.social",
               accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
               refreshJwt: "ref1",
             }),
@@ -147,7 +147,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           createCount += 1;
           return new Response(
             JSON.stringify({
-              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rkey${createCount}`,
+              uri: `at://did:plc:testaccount0000000000001/app.bsky.feed.post/rkey${createCount}`,
               cid: `bafy${createCount}`,
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -183,9 +183,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const partialClient = new BlueskyClient({
       credentials: makeCreds({
         account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          did: "did:plc:testaccount0000000000001",
+          handle: "alice.bsky.social",
+          pdsEndpoint: "https://shard01.us-west.host.bsky.network",
         },
       }),
       now: () => nowMs,
@@ -195,8 +195,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         if (url.endsWith("/com.atproto.server.createSession")) {
           return new Response(
             JSON.stringify({
-              did: "did:plc:dh7barnexai7qlaan775gflu",
-              handle: "mindozer.bsky.social",
+              did: "did:plc:testaccount0000000000001",
+              handle: "alice.bsky.social",
               accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
               refreshJwt: "ref1",
             }),
@@ -213,7 +213,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           }
           return new Response(
             JSON.stringify({
-              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/p${partialCount}`,
+              uri: `at://did:plc:testaccount0000000000001/app.bsky.feed.post/p${partialCount}`,
               cid: `bafyp${partialCount}`,
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -251,16 +251,25 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const nowMs = Date.parse("2026-12-08T12:00:00Z");
 
     let seenServiceAuthUrl = "";
+    const registeredSecrets: string[] = [];
     let polls = 0;
 
     const client = new BlueskyClient({
       credentials: makeCreds({
         account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          did: "did:plc:testaccount0000000000001",
+          handle: "alice.bsky.social",
+          pdsEndpoint: "https://shard01.us-west.host.bsky.network",
         },
       }),
+      logger: {
+        addSecrets: (s) => registeredSecrets.push(...s),
+        log: () => {},
+        info: () => {},
+        warn: () => {},
+        error: () => {},
+        flush: async () => {},
+      },
       now: () => nowMs,
       sleep: async () => {},
       fetch: async (input) => {
@@ -268,8 +277,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         if (url.endsWith("/com.atproto.server.createSession")) {
           return new Response(
             JSON.stringify({
-              did: "did:plc:dh7barnexai7qlaan775gflu",
-              handle: "mindozer.bsky.social",
+              did: "did:plc:testaccount0000000000001",
+              handle: "alice.bsky.social",
               accessJwt: makeJwt(Math.floor(nowMs / 1000) + 7200),
               refreshJwt: "ref1",
             }),
@@ -313,7 +322,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         if (url.endsWith("/com.atproto.repo.createRecord")) {
           return new Response(
             JSON.stringify({
-              uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/vid1",
+              uri: "at://did:plc:testaccount0000000000001/app.bsky.feed.post/vid1",
               cid: "bafypostvid",
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -326,8 +335,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const created = await client.post({ text: "Video test", video: { path: mp4, alt: "clip" } });
     expect(created.rkey).toBe("vid1");
     expect(seenServiceAuthUrl).toContain(
-      "aud=did%3Aweb%3Ascalycap.us-west.host.bsky.network&lxm=com.atproto.repo.uploadBlob",
+      "aud=did%3Aweb%3Ashard01.us-west.host.bsky.network&lxm=com.atproto.repo.uploadBlob",
     );
+    expect(registeredSecrets).toContain("service-jwt-xyz");
     expect(polls).toBe(2);
   });
 
@@ -345,9 +355,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       credentials: {
         format: "pubkit/bluesky-credentials@1",
         account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          did: "did:plc:testaccount0000000000001",
+          handle: "alice.bsky.social",
+          pdsEndpoint: "https://shard01.us-west.host.bsky.network",
         },
       },
       now: () => nowMs,
@@ -358,7 +368,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
             JSON.stringify({
               records: [
                 {
-                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/3kpost1",
+                  uri: "at://did:plc:testaccount0000000000001/app.bsky.feed.post/3kpost1",
                   cid: "bafypost1",
                   value: {
                     $type: "app.bsky.feed.post",
@@ -397,9 +407,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
             JSON.stringify({
               posts: [
                 {
-                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/3kpost1",
+                  uri: "at://did:plc:testaccount0000000000001/app.bsky.feed.post/3kpost1",
                   cid: "bafypost1",
-                  author: { handle: "mindozer.bsky.social" },
+                  author: { handle: "alice.bsky.social" },
                   record: { text: "Hello image", createdAt: "2026-12-07T08:00:00.000Z" },
                   likeCount,
                   repostCount: 1,
@@ -456,23 +466,27 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
 
     // delete rejects non-post collections and invalid ATProto rkeys before hitting the network.
     await expect(
-      client.delete("at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.repost/3krep1"),
+      client.delete("at://did:plc:testaccount0000000000001/app.bsky.feed.repost/3krep1"),
     ).rejects.toSatisfy((err: unknown) => err instanceof Error && err.message.includes("app.bsky.feed.post"));
     await expect(client.delete("")).rejects.toMatchObject({ code: "args.invalid" });
     await expect(client.delete(".")).rejects.toMatchObject({ code: "args.invalid" });
     await expect(client.delete("..")).rejects.toMatchObject({ code: "args.invalid" });
     await expect(
-      client.delete("at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/."),
+      client.delete("at://did:plc:testaccount0000000000001/app.bsky.feed.post/."),
     ).rejects.toMatchObject({ code: "args.invalid" });
   });
 
-  it("wires `pubkit bluesky post --dry-run` through CLI cleanly", async () => {
+  it("wires `pubkit bluesky post --dry-run` and rejects duplicate --lang on `bluesky search`", async () => {
     const res = await execCli(["bluesky", "post", "--dry-run", "--text", "Hello Bluesky!"]);
     expect(res.code).toBe(0);
     const parsed = JSON.parse(res.stdout);
     expect(parsed.dryRun).toBe(true);
     expect(parsed.validation.valid).toBe(true);
     expect(parsed.validation.metrics.graphemes).toBe(14);
+
+    const dupLang = await execCli(["bluesky", "search", "hello", "--lang", "en", "--lang", "ja"]);
+    expect(dupLang.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    expect(dupLang.stderr).toContain("--lang");
   });
 
   it("supports multi-page fullSync pagination, bounded cursor resume, and PARTIAL_FAILURE exit on refresh-metrics", async () => {
@@ -482,7 +496,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     await writeSyncState(path.join(postsDir, "sync-state.json"), {
       format: SYNC_STATE_FORMAT,
       platform: "bluesky",
-      accountId: "did:plc:dh7barnexai7qlaan775gflu",
+      accountId: "did:plc:testaccount0000000000001",
       newestId: null,
       newestCreatedAt: null,
       lastSyncAt: null,
@@ -494,9 +508,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
     const client = new BlueskyClient({
       credentials: makeCreds({
         account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          did: "did:plc:testaccount0000000000001",
+          handle: "alice.bsky.social",
+          pdsEndpoint: "https://shard01.us-west.host.bsky.network",
         },
       }),
       now: () => Date.parse("2026-12-08T12:00:00Z"),
@@ -505,8 +519,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         if (url.pathname.endsWith("/com.atproto.server.createSession")) {
           return new Response(
             JSON.stringify({
-              did: "did:plc:dh7barnexai7qlaan775gflu",
-              handle: "mindozer.bsky.social",
+              did: "did:plc:testaccount0000000000001",
+              handle: "alice.bsky.social",
               accessJwt: makeJwt(Math.floor(Date.parse("2026-12-08T12:00:00Z") / 1000) + 7200),
               refreshJwt: "ref-full",
             }),
@@ -518,7 +532,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           const records = Array.from({ length: perPage }, (_, j) => {
             const globalIdx = pageIdx * perPage + j;
             return {
-              uri: `at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk-${globalIdx}`,
+              uri: `at://did:plc:testaccount0000000000001/app.bsky.feed.post/rk-${globalIdx}`,
               cid: `bafy-${globalIdx}`,
               value: {
                 $type: "app.bsky.feed.post",
@@ -568,9 +582,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       JSON.stringify(
         makeCreds({
           account: {
-            did: "did:plc:dh7barnexai7qlaan775gflu",
-            handle: "mindozer.bsky.social",
-            pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+            did: "did:plc:testaccount0000000000001",
+            handle: "alice.bsky.social",
+            pdsEndpoint: "https://shard01.us-west.host.bsky.network",
           },
         }),
       ),
@@ -581,8 +595,8 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         if (url.includes("/com.atproto.server.createSession")) {
           return new Response(
             JSON.stringify({
-              did: "did:plc:dh7barnexai7qlaan775gflu",
-              handle: "mindozer.bsky.social",
+              did: "did:plc:testaccount0000000000001",
+              handle: "alice.bsky.social",
               accessJwt: makeJwt(Math.floor(Date.now() / 1000) + 7200),
               refreshJwt: "ref-cli",
             }),
@@ -598,7 +612,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         const cli = await execCli([
           "bluesky",
           "refresh-metrics",
-          "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
+          "at://did:plc:testaccount0000000000001/app.bsky.feed.post/missing1",
           "--credentials",
           credsPath,
           "--posts-dir",
@@ -606,7 +620,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
         ]);
         expect(cli.code).toBe(CLI_EXIT_CODES.PARTIAL_FAILURE);
         expect(JSON.parse(cli.stdout).notFoundUris).toEqual([
-          "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/missing1",
+          "at://did:plc:testaccount0000000000001/app.bsky.feed.post/missing1",
         ]);
       },
     );
@@ -618,9 +632,9 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
       credentials: {
         format: "pubkit/bluesky-credentials@1",
         account: {
-          did: "did:plc:dh7barnexai7qlaan775gflu",
-          handle: "mindozer.bsky.social",
-          pdsEndpoint: "https://scalycap.us-west.host.bsky.network",
+          did: "did:plc:testaccount0000000000001",
+          handle: "alice.bsky.social",
+          pdsEndpoint: "https://shard01.us-west.host.bsky.network",
         },
       },
       now: () => Date.parse("2026-12-08T12:00:00Z"),
@@ -631,12 +645,12 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
             JSON.stringify({
               records: [
                 {
-                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk1",
+                  uri: "at://did:plc:testaccount0000000000001/app.bsky.feed.post/rk1",
                   cid: "cid1",
                   value: { $type: "app.bsky.feed.post", text: "one", createdAt: "2026-12-07T03:00:00.000Z" },
                 },
                 {
-                  uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk2",
+                  uri: "at://did:plc:testaccount0000000000001/app.bsky.feed.post/rk2",
                   cid: "cid2",
                   value: { $type: "app.bsky.feed.post", text: "two", createdAt: "2026-12-07T02:00:00.000Z" },
                 },
@@ -650,7 +664,7 @@ describe("BlueskyClient session, publishing, video, threads, and sync", () => {
           JSON.stringify({
             records: [
               {
-                uri: "at://did:plc:dh7barnexai7qlaan775gflu/app.bsky.feed.post/rk3",
+                uri: "at://did:plc:testaccount0000000000001/app.bsky.feed.post/rk3",
                 cid: "cid3",
                 value: { $type: "app.bsky.feed.post", text: "three", createdAt: "2026-12-07T01:00:00.000Z" },
               },

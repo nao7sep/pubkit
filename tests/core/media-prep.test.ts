@@ -1,11 +1,10 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   buildImageStepEdges,
   inspectOutboundVideo,
@@ -14,20 +13,9 @@ import {
   prepareOutboundVideo,
   resolveFfmpegBinary,
 } from "../../src/core/media-prep.ts";
+import { useTempDirs } from "../helpers.ts";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "pubkit-media-prep-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (tempDirs.length > 0) {
-    await rm(tempDirs.pop()!, { recursive: true, force: true });
-  }
-});
+const makeTempDir = useTempDirs("pubkit-media-prep-");
 
 describe("outbound media preparation (images and video)", () => {
   it("computes 1/8 resolution step-down ladder without duplicating steps above source size", () => {
@@ -489,5 +477,8 @@ describe("outbound media preparation (images and video)", () => {
     await expect(
       prepareOutboundVideo(junk, { maxBytes: 1000, rawMedia: "false" as unknown as boolean }),
     ).rejects.toThrow(/rawMedia must be a boolean/);
+    await expect(inspectOutboundVideo(path.join(dir, "missing.mp4"))).rejects.toMatchObject({
+      code: "fs.notFound",
+    });
   });
 });

@@ -22,8 +22,8 @@ Platform SDKs (where they even exist—Threads and Instagram lack official Node 
 
 Download the portable archive for your platform from [GitHub Releases](https://github.com/nao7sep/pubkit/releases/latest):
 
-- **macOS (Apple Silicon, `arm64`):** `pubkit-<version>-mac.zip`
-- **Windows (`x64`):** `pubkit-<version>-win.zip`
+- **macOS (Apple Silicon, `arm64`, macOS 13.5+):** `pubkit-<version>-mac.zip`
+- **Windows (`x64`, Windows 11 / Windows Server 2022+):** `pubkit-<version>-win.zip`
 
 Each archive is self-contained (`pubkit` / `pubkit.exe`, bundled pure-GPLv3 `ffmpeg` `9.1`, and `sharp`).
 

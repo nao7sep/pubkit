@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { isPubKitError, type XCredentials } from "../../../src/core/index.ts";
+import { type XCredentials } from "../../../src/core/index.ts";
 import { XAuthProvider, buildOAuth1Header } from "../../../src/platforms/x/auth.ts";
 import {
   X_PPU_POST_NO_URL_USD,
@@ -13,7 +13,6 @@ import {
 import { useTempDirs } from "../../helpers.ts";
 
 const makeTmp = useTempDirs("pubkit-x-val-");
-const makeTempDir = async (): Promise<string> => makeTmp();
 
 describe("X weighted length and pre-flight validation", () => {
   it("computes twitter-text v3 weights for ASCII, CJK, ZWJ emoji, and t.co URLs", () => {
@@ -45,38 +44,40 @@ describe("X weighted length and pre-flight validation", () => {
     expect(noUrl.estimatedCostUsd).toBe(X_PPU_POST_NO_URL_USD);
   });
 
-  it("rejects >280 standard weighted chars, mixed media, >4 images, and poll+media combinations", async () => {
-    const dir = await makeTempDir();
+  it("rejects >280 standard weighted chars, mixed media, >4 images, and poll+media combinations", () => {
+    const dir = makeTmp();
     const imgPath = path.join(dir, "a.png");
     const vidPath = path.join(dir, "b.mp4");
-    await writeFile(imgPath, Buffer.from("fake-png"));
-    await writeFile(vidPath, Buffer.from("fake-mp4"));
+    return (async () => {
+      await writeFile(imgPath, Buffer.from("fake-png"));
+      await writeFile(vidPath, Buffer.from("fake-mp4"));
 
-    const tooLong = validateXPost({ text: "あ".repeat(141) }, { checkFiles: false });
-    expect(tooLong.valid).toBe(false);
-    expect(tooLong.issues.some((i) => i.code === "x.text.tooLong")).toBe(true);
+      const tooLong = validateXPost({ text: "あ".repeat(141) }, { checkFiles: false });
+      expect(tooLong.valid).toBe(false);
+      expect(tooLong.issues.some((i) => i.code === "x.text.tooLong")).toBe(true);
 
-    const longFormOk = validateXPost({ text: "あ".repeat(200), longForm: true }, { checkFiles: false });
-    expect(longFormOk.valid).toBe(true);
+      const longFormOk = validateXPost({ text: "あ".repeat(200), longForm: true }, { checkFiles: false });
+      expect(longFormOk.valid).toBe(true);
 
-    const mixed = validateXPost({ text: "mix", media: [{ path: imgPath }, { path: vidPath }] });
-    expect(mixed.valid).toBe(false);
-    expect(mixed.issues.some((i) => i.code === "x.media.mixedTypesNotAllowed")).toBe(true);
+      const mixed = validateXPost({ text: "mix", media: [{ path: imgPath }, { path: vidPath }] });
+      expect(mixed.valid).toBe(false);
+      expect(mixed.issues.some((i) => i.code === "x.media.mixedTypesNotAllowed")).toBe(true);
 
-    const fiveImages = validateXPost({
-      text: "five",
-      media: [{ path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }],
-    });
-    expect(fiveImages.valid).toBe(false);
-    expect(fiveImages.issues.some((i) => i.code === "x.media.tooManyImages")).toBe(true);
+      const fiveImages = validateXPost({
+        text: "five",
+        media: [{ path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }, { path: imgPath }],
+      });
+      expect(fiveImages.valid).toBe(false);
+      expect(fiveImages.issues.some((i) => i.code === "x.media.tooManyImages")).toBe(true);
 
-    const pollMedia = validateXPost({
-      text: "poll",
-      media: [{ path: imgPath }],
-      poll: { options: ["A", "B"], durationMinutes: 60 },
-    });
-    expect(pollMedia.valid).toBe(false);
-    expect(pollMedia.issues.some((i) => i.code === "x.poll.mutuallyExclusive")).toBe(true);
+      const pollMedia = validateXPost({
+        text: "poll",
+        media: [{ path: imgPath }],
+        poll: { options: ["A", "B"], durationMinutes: 60 },
+      });
+      expect(pollMedia.valid).toBe(false);
+      expect(pollMedia.issues.some((i) => i.code === "x.poll.mutuallyExclusive")).toBe(true);
+    })();
   });
 
   it("rejects unsupported min_faves: operator in X API v2 search queries offline", () => {
@@ -112,11 +113,11 @@ describe("XAuthProvider", () => {
     };
     const bearerAuth = new XAuthProvider({ credentials: bearerOnly });
     expect(
-      await bearerAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "app-or-read-any"),
+      bearerAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "app-or-read-any"),
     ).toBe("Bearer app-bearer-tok");
-    await expect(
+    expect(() =>
       bearerAuth.resolveAuthHeader("POST", "https://api.x.com/2/tweets", "user-any"),
-    ).rejects.toSatisfy((err: unknown) => isPubKitError(err) && err.code === "auth.missing");
+    ).toThrowError(expect.objectContaining({ code: "auth.missing" }));
 
     const dualBlock: XCredentials = {
       format: "pubkit/x-credentials@1",
@@ -130,12 +131,12 @@ describe("XAuthProvider", () => {
     };
     const dualAuth = new XAuthProvider({ credentials: dualBlock });
     expect(
-      (await dualAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "read-any")).startsWith(
+      dualAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/recent", "read-any").startsWith(
         "OAuth ",
       ),
     ).toBe(true);
     expect(
-      await dualAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/all", "app-or-read-any"),
+      dualAuth.resolveAuthHeader("GET", "https://api.x.com/2/tweets/search/all", "app-or-read-any"),
     ).toBe("Bearer app-bearer-tok");
   });
 });

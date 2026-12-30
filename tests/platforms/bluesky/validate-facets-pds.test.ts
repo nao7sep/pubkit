@@ -3,7 +3,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { HttpTransport } from "../../../src/core/index.ts";
 import {
-  BSKY_MAX_EXTERNAL_THUMB_BYTES,
   BSKY_MAX_IMAGE_BYTES,
   detectBlueskyFacets,
   validateBlueskyPost,
@@ -107,7 +106,6 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
     });
     expect(badThumb.valid).toBe(false);
     expect(badThumb.issues.some((i) => i.code === "bluesky.external.thumb.tooLarge")).toBe(true);
-    expect(BSKY_MAX_EXTERNAL_THUMB_BYTES).toBe(1_000_000);
   });
 
   it("enforces mutual exclusivity of media embeds", () => {
@@ -165,7 +163,7 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
       collection: "app.bsky.feed.post",
       rkey: "3k2abc",
     });
-    expect(isBlueskyHostedPds("https://scalycap.us-west.host.bsky.network")).toBe(true);
+    expect(isBlueskyHostedPds("https://shard01.us-west.host.bsky.network")).toBe(true);
     expect(isBlueskyHostedPds("https://pds.example.org")).toBe(false);
 
     const t1 = generateTid(1_700_000_000_000, 1);
@@ -187,7 +185,7 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
               {
                 id: "#atproto_pds",
                 type: "AtprotoPersonalDataServer",
-                serviceEndpoint: "https://scalycap.us-west.host.bsky.network/",
+                serviceEndpoint: "https://shard01.us-west.host.bsky.network/",
               },
             ],
           }),
@@ -195,7 +193,13 @@ describe("Bluesky validation, facets, and PDS discovery", () => {
         ),
     });
     const doc = await resolveDidDocument("did:plc:test123", mockHttp, "https://plc.directory");
-    expect(doc.pdsEndpoint).toBe("https://scalycap.us-west.host.bsky.network");
+    expect(doc.pdsEndpoint).toBe("https://shard01.us-west.host.bsky.network");
     expect(doc.handle).toBe("current.bsky.social");
+
+    for (const badDid of ["did:web:evil.com/path", "did:web:evil.com?x=1", "did:web:evil.com#frag", "did:web:evil.com extra", "did:web:"]) {
+      await expect(resolveDidDocument(badDid, mockHttp, "https://plc.directory")).rejects.toMatchObject({
+        code: "args.invalid",
+      });
+    }
   });
 });

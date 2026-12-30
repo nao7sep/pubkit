@@ -3,25 +3,30 @@
  */
 
 import {
-  SHARED_STORAGE_OPTIONS,
+  SESSION_CLI_OPTIONS,
   STORAGE_FLAG_NAMES,
+  SYNC_CLI_OPTIONS,
+  SYNC_FLAG_NAMES,
   enumOpt,
   exitCodeForThreadReceipt,
   intOpt,
   loadThreadFileItems,
   parseCommandArgs,
   parseStorage,
+  parseSyncFlags,
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  requirePositional,
   resolvePlatformClientConfig,
   resolvePlatformCommandHelp,
+  runPostDryRun,
   runThreadDryRun,
-  type CommandHelpSpec,
+  type CommandSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
 import { loadThreadsCredentials } from "../../core/credentials.ts";
-import { CLI_EXIT_CODES, PubKitError } from "../../core/errors.ts";
+import { CLI_EXIT_CODES } from "../../core/errors.ts";
 import { ThreadsClient } from "./client.ts";
 import type { ThreadsPostInput, ThreadsReplyControl } from "./types.ts";
 import { validateThreadsPost } from "./validate.ts";
@@ -53,7 +58,6 @@ const THREADS_FLAG_HELP: Record<string, string> = {
   credentials: "--credentials <path>         Path to pubkit/threads-credentials@1 JSON (or PUBKIT_THREADS_CREDENTIALS_FILE)",
   "session-file": "--session-file <path>        Token cache file for proactive 60d refresh (0600)",
   text: "--text <string>              Post text content (<=500 weighted chars)",
-  "text-file": "--text-file <path|->         Read post text from UTF-8 file (or '-' for stdin)",
   "image-url": "--image-url <https-url>      Public HTTPS image URL to attach",
   "video-url": "--video-url <https-url>      Public HTTPS video URL to attach",
   "alt-text": "--alt-text <text>            Alt text for attached image or video",
@@ -70,42 +74,39 @@ const THREADS_FLAG_HELP: Record<string, string> = {
   "media-type": "--media-type <TEXT|IMAGE|VIDEO> Filter search results by media type",
 };
 
-const THREADS_COMMAND_HELP: Record<string, CommandHelpSpec> = {
-  me: { usage: "me [options]", summary: "Fetch authenticated Threads profile" },
-  post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
-  thread: { usage: "thread <items.json> [options]", summary: "Publish a pre-validated reply chain from JSON file" },
-  delete: { usage: "delete <media-id> [options]", summary: "Delete a Threads post (100/24h quota)" },
-  sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON sync (posts + replies) + media archival" },
-  "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [media-id...] [options]", summary: "Refresh post insights (saves is always null/unsupported)" },
-  "account-insights": { usage: "account-insights [options]", summary: "Fetch account-level Threads insights" },
-  search: { usage: "search <query> [options]", summary: "Keyword/tag search with media-type and date filters" },
-  profile: { usage: "profile <username> [options]", summary: "Lookup a public profile (>=100 followers)" },
-};
-
-const COMMON_FLAGS = ["credentials", "session-file", "timeout-ms"];
-const POST_FLAGS = ["text", "text-file", "image-url", "video-url", "alt-text", "link-attachment", "topic-tag", "reply-to", "quote-post", "reply-control"];
-
-const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  me: new Set(COMMON_FLAGS),
-  post: new Set([...COMMON_FLAGS, ...POST_FLAGS, "dry-run"]),
-  thread: new Set([...COMMON_FLAGS, "dry-run"]),
-  delete: new Set(COMMON_FLAGS),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "no-replies", "since", "until", "cursor", "full-sync", "refresh-existing", "no-download-media", "hydrate-metrics", "max-items", "max-pages"]),
-  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "recent-days"]),
-  "account-insights": new Set([...COMMON_FLAGS, "since", "until"]),
-  search: new Set([...COMMON_FLAGS, "search-type", "search-mode", "media-type", "since", "until", "max-items", "max-pages"]),
-  profile: new Set(COMMON_FLAGS),
+const COMMON = ["credentials", "session-file", "timeout-ms"];
+const THREADS_COMMANDS: Record<string, CommandSpec> = {
+  me: { usage: "me [options]", summary: "Fetch authenticated Threads profile", flags: COMMON },
+  post: {
+    usage: "post [options]",
+    summary: "Publish a single post (--dry-run validates without sending)",
+    flags: [...COMMON, "text", "text-file", "image-url", "video-url", "alt-text", "link-attachment", "topic-tag", "reply-to", "quote-post", "reply-control", "dry-run"],
+  },
+  thread: { usage: "thread <items.json> [options]", summary: "Publish a pre-validated reply chain from JSON file", flags: [...COMMON, "dry-run"] },
+  delete: { usage: "delete <media-id> [options]", summary: "Delete a Threads post (100/24h quota)", flags: COMMON },
+  sync: {
+    usage: "sync <--dir <root> | --posts-dir <path>> [options]",
+    summary: "Idempotent Canonical JSON sync (posts + replies) + media archival",
+    flags: [...COMMON, ...SYNC_FLAG_NAMES, "no-replies", "since", "until", "hydrate-metrics"],
+  },
+  "refresh-metrics": {
+    usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [media-id...] [options]",
+    summary: "Refresh post insights (saves is always null/unsupported)",
+    flags: [...COMMON, ...STORAGE_FLAG_NAMES, "recent-days"],
+  },
+  "account-insights": { usage: "account-insights [options]", summary: "Fetch account-level Threads insights", flags: [...COMMON, "since", "until"] },
+  search: { usage: "search <query> [options]", summary: "Keyword/tag search with media-type and date filters", flags: [...COMMON, "search-type", "search-mode", "media-type", "since", "until", "max-items", "max-pages"] },
+  profile: { usage: "profile <username> [options]", summary: "Lookup a public profile (>=100 followers)", flags: COMMON },
 };
 
 export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
-  const resolved = resolvePlatformCommandHelp("threads", ctx, THREADS_HELP, ALLOWED_FLAGS, THREADS_COMMAND_HELP, THREADS_FLAG_HELP);
+  const resolved = resolvePlatformCommandHelp("threads", ctx, THREADS_HELP, THREADS_COMMANDS, THREADS_FLAG_HELP);
   if ("exitCode" in resolved) return resolved.exitCode;
   const { command, rest, allowed } = resolved;
 
-  const parsed = parseCommandArgs(rest, {
-    credentials: { type: "string" },
-    "session-file": { type: "string" },
-    "timeout-ms": { type: "string" },
+  const { values: v, positionals: pos } = parseCommandArgs(rest, {
+    ...SESSION_CLI_OPTIONS,
+    ...SYNC_CLI_OPTIONS,
     text: { type: "string" },
     "text-file": { type: "string" },
     "image-url": { type: "string" },
@@ -120,22 +121,10 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
     "no-replies": { type: "boolean" },
     since: { type: "string" },
     until: { type: "string" },
-    cursor: { type: "string" },
-    "max-items": { type: "string" },
-    "max-pages": { type: "string" },
     "search-type": { type: "string" },
     "search-mode": { type: "string" },
     "media-type": { type: "string" },
-    ...SHARED_STORAGE_OPTIONS,
-    "full-sync": { type: "boolean" },
-    "refresh-existing": { type: "boolean" },
-    "no-download-media": { type: "boolean" },
-    "hydrate-metrics": { type: "boolean" },
-    "recent-days": { type: "string" },
   });
-
-  const v = parsed.values;
-  const pos = parsed.positionals;
   rejectUnsupportedFlags(v as Record<string, unknown>, allowed, `threads ${command}`);
 
   const replyControl = enumOpt(v["reply-control"], "reply-control", [
@@ -164,11 +153,8 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
   if (command === "post" && v["dry-run"]) {
     rejectExtraPositionals(pos, 0, "threads post");
     const input = await buildPostInput();
-    const check = validateThreadsPost(input);
-    ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
-    return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+    return runPostDryRun(input as unknown as Record<string, unknown>, validateThreadsPost(input), ctx);
   }
-
   if (command === "thread" && v["dry-run"]) {
     const items = await loadThreadFileItems<ThreadsPostInput>(pos, "threads thread");
     return runThreadDryRun(items, (item) => validateThreadsPost(item), ctx);
@@ -201,40 +187,29 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
       ctx.writeStdout(await client.post(await buildPostInput(), ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
     case "thread": {
-      const items = await loadThreadFileItems<ThreadsPostInput>(pos, "threads thread");
-      const receipt = await client.thread(items, { signal: ctx.signal });
+      const receipt = await client.thread(await loadThreadFileItems<ThreadsPostInput>(pos, "threads thread"), { signal: ctx.signal });
       ctx.writeStdout(receipt);
       return exitCodeForThreadReceipt(receipt);
     }
     case "delete": {
-      rejectExtraPositionals(pos, 1, "threads delete");
-      if (!pos[0]) throw new PubKitError("args.invalid", "delete requires <media-id>.");
-      const res = await client.delete(pos[0], ctx.signal);
+      const res = await client.delete(requirePositional(pos, "threads delete", "<media-id>"), ctx.signal);
       ctx.writeStdout(res);
       return res.deleted ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.RUNTIME_ERROR;
     }
     case "sync": {
       rejectExtraPositionals(pos, 0, "threads sync");
-      const storage = parseStorage(v as Record<string, unknown>);
-      const result = await client.sync(storage, {
+      const result = await client.sync(parseStorage(v as Record<string, unknown>), {
         includeReplies: !v["no-replies"],
         since: v.since,
         until: v.until,
-        cursor: v.cursor,
-        fullSync: v["full-sync"],
-        refreshExisting: v["refresh-existing"],
-        downloadMedia: v["no-download-media"] ? false : undefined,
         hydrateMetrics: v["hydrate-metrics"],
-        maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-        maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-        signal: ctx.signal,
+        ...parseSyncFlags(v as Record<string, unknown>, ctx.signal),
       });
       ctx.writeStdout(result);
       return result.itemErrors.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "refresh-metrics": {
-      const storage = parseStorage(v as Record<string, unknown>);
-      const result = await client.refreshMetrics(storage, {
+      const result = await client.refreshMetrics(parseStorage(v as Record<string, unknown>), {
         ids: pos.length > 0 ? pos : undefined,
         recentDays: intOpt(v["recent-days"], "recent-days"),
         signal: ctx.signal,
@@ -247,25 +222,19 @@ export async function runThreadsCli(ctx: PlatformCliContext): Promise<number> {
       ctx.writeStdout(await client.getAccountInsights({ since: v.since, until: v.until, signal: ctx.signal }));
       return CLI_EXIT_CODES.SUCCESS;
     case "search":
-      ctx.writeStdout(
-        await client.search(pos.join(" "), {
-          searchType,
-          searchMode,
-          mediaType,
-          since: v.since,
-          until: v.until,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          signal: ctx.signal,
-        }),
-      );
+      ctx.writeStdout(await client.search(pos.join(" "), {
+        searchType,
+        searchMode,
+        mediaType,
+        since: v.since,
+        until: v.until,
+        maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
+        maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
+        signal: ctx.signal,
+      }));
       return CLI_EXIT_CODES.SUCCESS;
-    default: {
-      // "profile"
-      rejectExtraPositionals(pos, 1, "threads profile");
-      if (!pos[0]) throw new PubKitError("args.invalid", "profile requires <username>.");
-      ctx.writeStdout(await client.lookupProfile(pos[0], ctx.signal));
+    default:
+      ctx.writeStdout(await client.lookupProfile(requirePositional(pos, "threads profile", "<username>"), ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
-    }
   }
 }

@@ -268,18 +268,34 @@ export function validateThreadsPost(input: ThreadsPostInput): ValidationResult {
       });
     }
     for (let i = 0; i < items.length; i += 1) {
-      const c = items[i]!;
-      if (c && typeof c === "object") {
-        for (const [key, val] of Object.entries(c as unknown as Record<string, unknown>)) {
-          if (val !== undefined && !ALLOWED_THREADS_CAROUSEL_ITEM_KEYS.has(key)) {
-            issues.push({
-              severity: "error",
-              code: "threads.input.unsupportedField",
-              field: `carouselItems[${i}].${key}`,
-              message: `Unsupported Threads carousel item field "${key}".`,
-            });
-          }
+      const c = items[i];
+      if (!c || typeof c !== "object" || Array.isArray(c)) {
+        issues.push({
+          severity: "error",
+          code: "threads.carousel.invalidItem",
+          field: `carouselItems[${i}]`,
+          message: `Carousel item ${i} must be a JSON object.`,
+        });
+        continue;
+      }
+      for (const [key, val] of Object.entries(c as unknown as Record<string, unknown>)) {
+        if (val !== undefined && !ALLOWED_THREADS_CAROUSEL_ITEM_KEYS.has(key)) {
+          issues.push({
+            severity: "error",
+            code: "threads.input.unsupportedField",
+            field: `carouselItems[${i}].${key}`,
+            message: `Unsupported Threads carousel item field "${key}".`,
+          });
         }
+      }
+      if (c.mediaType !== "IMAGE" && c.mediaType !== "VIDEO") {
+        issues.push({
+          severity: "error",
+          code: "threads.carousel.invalidMediaType",
+          field: `carouselItems[${i}].mediaType`,
+          message: `Carousel item ${i} mediaType must be "IMAGE" or "VIDEO".`,
+        });
+        continue;
       }
       const url = c.mediaType === "IMAGE" ? c.imageUrl : c.videoUrl;
       if (!url || !isValidHttpsUrl(url)) {

@@ -3,7 +3,8 @@
  * used by platform adapters.
  */
 
-import { PubKitError } from "./errors.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { PubKitError, isPubKitError, throwIfAborted } from "./errors.ts";
 import type {
   DiagnosticLogger,
   RateLimitInfo,
@@ -11,6 +12,21 @@ import type {
   ThreadReceipt,
   ValidationResult,
 } from "./types.ts";
+
+export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  throwIfAborted(signal);
+  try {
+    await delay(ms, undefined, signal ? { signal } : undefined);
+  } catch (cause) {
+    if (signal?.aborted || (cause instanceof Error && cause.name === "AbortError")) {
+      throw new PubKitError("cancelled", "Operation cancelled during wait.", {
+        cause: signal?.reason ?? cause,
+      });
+    }
+    throw cause;
+  }
+}
 
 export interface PaginateCursorParams<TRaw, TItem> {
   maxPages: number;
@@ -165,12 +181,13 @@ export async function runThreadLoop<TInput, TResult>(
       const created = await params.publishItem(effective, params.signal);
       completed.push({ index: i, result: created });
     } catch (err) {
-      const pkErr = err instanceof PubKitError ? err : new PubKitError("api.http", String(err));
+      const code = isPubKitError(err) ? err.code : "runtime.error";
+      const message = err instanceof Error ? err.message : String(err);
       params.logger?.error(
         `${params.platform}.thread.failed`,
         `${params.platformLabel} thread failed at item ${i} (${completed.length} already published)`,
-        { failed_index: i, completed_count: completed.length, code: pkErr.code },
-        pkErr,
+        { failed_index: i, completed_count: completed.length, code },
+        err,
       );
       return {
         ok: false,
@@ -178,10 +195,10 @@ export async function runThreadLoop<TInput, TResult>(
         completed,
         failedIndex: i,
         error: {
-          code: pkErr.code,
-          message: pkErr.message,
-          ...(pkErr.httpStatus !== undefined ? { httpStatus: pkErr.httpStatus } : {}),
-          ...(pkErr.rateLimit ? { rateLimit: pkErr.rateLimit } : {}),
+          code,
+          message,
+          ...(isPubKitError(err) && err.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {}),
+          ...(isPubKitError(err) && err.rateLimit ? { rateLimit: err.rateLimit } : {}),
         },
       };
     }

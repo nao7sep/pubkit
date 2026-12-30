@@ -11,11 +11,10 @@ import { Readable } from "node:stream";
 import { collectCredentialSecrets } from "../../core/credentials.ts";
 import { PubKitError, isPubKitError } from "../../core/errors.ts";
 import { HttpTransport } from "../../core/http.ts";
-import { paginateCursor, pollUntilDone, runThreadLoop } from "../../core/loops.ts";
+import { paginateCursor, pollUntilDone, runThreadLoop, sleep as defaultSleep } from "../../core/loops.ts";
 import { prepareOutboundImage, prepareOutboundVideo } from "../../core/media-prep.ts";
 import { redactString } from "../../core/redact.ts";
 import { SESSION_FORMAT, SessionStore, type StoredSessionRecord } from "../../core/session-store.ts";
-import { sleep as defaultSleep } from "../../core/sleep.ts";
 import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
   archiveMediaList,
@@ -478,6 +477,7 @@ export class BlueskyClient {
       if (!authData?.token) {
         throw new PubKitError("auth.failed", "Bluesky getServiceAuth response missing token.");
       }
+      this.http.addSecrets([authData.token]);
 
       const streamBody = Readable.toWeb(createReadStream(prepared.path)) as ReadableStream;
       const uploadUrl = `${VIDEO_SERVICE_URL}/xrpc/app.bsky.video.uploadVideo?did=${encodeURIComponent(identity.did)}&name=${encodeURIComponent(prepared.filename)}`;
@@ -942,7 +942,6 @@ export class BlueskyClient {
       platform: "bluesky",
       accountId: identity.did,
       storageInput,
-      fullSync,
       refreshExisting,
       downloadMedia: options.downloadMedia,
       now: this.now,

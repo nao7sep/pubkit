@@ -6,10 +6,11 @@ export default defineConfig({
     exclude: ["tests/live/**"],
     environment: "node",
     testTimeout: 0,
+    globalSetup: ["./tests/tmp-setup.ts"],
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts"],
-      exclude: ["src/cli.ts"],
+      exclude: ["src/cli.ts", "src/index.ts", "src/**/index.ts", "src/**/types.ts"],
       reporter: ["text", "html"],
     },
   },

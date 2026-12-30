@@ -2,7 +2,7 @@
  * Credential redaction and user-content exclusion for diagnostics, errors, and stderr.
  */
 
-import { REDACTED, maskCredentials, sanitizeSecrets, serializeError } from "appkit-ts/core";
+import { REDACTED, maskCredentials, sanitizeSecrets } from "appkit-ts/core";
 
 export { REDACTED };
 
@@ -31,17 +31,22 @@ const SENSITIVE_QUERY_KEYS = [
 
 const PUBKIT_SENSITIVE_QUERY_KEYS = new Set<string>(SENSITIVE_QUERY_KEYS);
 
+// Covers PubKit-specific keys, OAuth 1.0a keys, and spaced variants (appkit-ts strips only `-`/`_`).
+// Intentionally omits `authorization`/`proxyauthorization` so appkit-ts `sanitizeSecrets` preserves auth schemes.
 const PUBKIT_SENSITIVE_OBJECT_KEYS = new Set([
   "accesstoken",
   "accesstokensecret",
   "apikey",
   "apppassword",
   "appsecret",
-  "authorization",
   "bearertoken",
   "clientsecret",
   "consumersecret",
   "cookie",
+  "oauthconsumerkey",
+  "oauthsignature",
+  "oauthtoken",
+  "oauthtokensecret",
   "password",
   "refreshtoken",
   "refreshjwt",
@@ -71,8 +76,8 @@ const EXCLUDED_USER_CONTENT_KEYS = new Set([
 // Redact Bearer/Basic tokens (including percent-encoded X bearer tokens like %2B/%2F/%3D).
 // OAuth 1.0a headers use key="value" parameters handled by OAUTH_PARAM_RE so oauth_consumer_key is also redacted;
 // Meta rupload uses `OAuth <bare-token>` (not followed by `=` param syntax), handled separately below.
-const BEARER_OR_BASIC_PERCENT_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=%-]{6,}/gi;
-const BARE_OAUTH_TOKEN_RE = /\b(OAuth)\s+(?!oauth_)[A-Za-z0-9._~+/=%-]{6,}/gi;
+const BEARER_OR_BASIC_PERCENT_RE = /\b(Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=%-]{6,}/gi;
+const BARE_OAUTH_TOKEN_RE = /\b(OAuth)\s+(?!oauth_)(?!\[REDACTED\])[A-Za-z0-9._~+/=%-]{6,}/gi;
 const OAUTH_PARAM_RE = /(oauth_(?:signature|token|token_secret|consumer_key)=")([^"]+)(")/gi;
 const PUBKIT_QUERY_PARAM_RE = new RegExp(`([?&](?:${SENSITIVE_QUERY_KEYS.join("|")})=)([^&\\s]+)`, "gi");
 
@@ -96,6 +101,7 @@ export function maskUrlCredentials(rawUrl: string, secrets: readonly string[] = 
 
 export function redactString(input: string, secrets: readonly string[] = []): string {
   let out = input;
+  // appkit-ts masks secrets >= 8 chars; PubKit also collects 4..7-char secrets.
   const sortedSecrets = [...new Set(secrets)]
     .filter((s): s is string => typeof s === "string" && s.length >= 4)
     .sort((a, b) => b.length - a.length);
@@ -111,6 +117,46 @@ export function redactString(input: string, secrets: readonly string[] = []): st
 
 function normalizeKeyForCheck(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+}
+
+function safeReadProperty(obj: object, key: string): unknown {
+  try {
+    return (obj as Record<string, unknown>)[key];
+  } catch {
+    return "[unreadable]";
+  }
+}
+
+function safeOwnKeys(obj: object): string[] {
+  try {
+    return Object.keys(obj);
+  } catch {
+    return [];
+  }
+}
+
+function writeSanitizedEntry(
+  out: Record<string, unknown>,
+  key: string,
+  val: unknown,
+  secrets: readonly string[],
+  seen: WeakSet<object>,
+): void {
+  if (val === undefined) return;
+  const norm = normalizeKeyForCheck(key);
+  const compact = norm.replace(/[-_]/g, "");
+  if (EXCLUDED_USER_CONTENT_KEYS.has(norm) || EXCLUDED_USER_CONTENT_KEYS.has(compact)) {
+    return;
+  }
+  if (PUBKIT_SENSITIVE_OBJECT_KEYS.has(compact)) {
+    out[key] = REDACTED;
+    return;
+  }
+  if (norm === "url" && typeof val === "string") {
+    out[key] = maskUrlCredentials(val, secrets);
+    return;
+  }
+  out[key] = stripPubKitDiagnosticFields(val, secrets, seen);
 }
 
 function stripPubKitDiagnosticFields(
@@ -130,42 +176,66 @@ function stripPubKitDiagnosticFields(
   ) {
     return value;
   }
-  if (value instanceof Error) {
-    const serialized = serializeError(value);
-    if (value instanceof SyntaxError) {
-      // Strip raw JSON parse snippets that could contain secrets.
-      return stripPubKitDiagnosticFields(
-        { ...serialized, message: "Invalid JSON syntax.", stack: undefined },
-        secrets,
-        seen,
-      );
-    }
-    return stripPubKitDiagnosticFields(serialized, secrets, seen);
-  }
 
-  if (seen.has(value)) return "[Circular]";
+  if (seen.has(value)) return "[circular]";
   seen.add(value);
+
+  if (value instanceof Error) {
+    // Walk Error nodes directly so nested SyntaxError instances inside cause/errors still drop raw JSON snippets.
+    const out: Record<string, unknown> = Object.create(null);
+    const isSyntax = value instanceof SyntaxError;
+    out["name"] = isSyntax ? "SyntaxError" : stripPubKitDiagnosticFields(safeReadProperty(value, "name"), secrets, seen);
+    out["message"] = isSyntax
+      ? "Invalid JSON syntax."
+      : stripPubKitDiagnosticFields(safeReadProperty(value, "message"), secrets, seen);
+    if (!isSyntax) {
+      const stack = safeReadProperty(value, "stack");
+      if (stack !== undefined) {
+        out["stack"] = stripPubKitDiagnosticFields(stack, secrets, seen);
+      }
+    }
+    for (const key of safeOwnKeys(value)) {
+      if (key === "name" || key === "message" || key === "stack" || key === "cause" || key === "errors") {
+        continue;
+      }
+      writeSanitizedEntry(out, key, safeReadProperty(value, key), secrets, seen);
+    }
+    if ("cause" in value) {
+      const cause = safeReadProperty(value, "cause");
+      if (cause !== undefined) {
+        out["cause"] = stripPubKitDiagnosticFields(cause, secrets, seen);
+      }
+    }
+    if ("errors" in value) {
+      const errors = safeReadProperty(value, "errors");
+      if (Array.isArray(errors)) {
+        out["errors"] = errors.map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
+      } else if (errors === "[unreadable]") {
+        out["errors"] = errors;
+      }
+    }
+    return out;
+  }
 
   if (Array.isArray(value)) {
     return value.map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
   }
 
-  const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    const norm = normalizeKeyForCheck(key);
-    const compact = norm.replace(/[-_]/g, "");
-    if (EXCLUDED_USER_CONTENT_KEYS.has(norm) || EXCLUDED_USER_CONTENT_KEYS.has(compact)) {
-      continue;
+  if (value instanceof Map) {
+    const out: Record<string, unknown> = Object.create(null);
+    for (const [k, val] of value.entries()) {
+      writeSanitizedEntry(out, String(k), val, secrets, seen);
     }
-    if (PUBKIT_SENSITIVE_OBJECT_KEYS.has(compact)) {
-      out[key] = REDACTED;
-      continue;
-    }
-    if (norm === "url" && typeof val === "string") {
-      out[key] = maskUrlCredentials(val, secrets);
-      continue;
-    }
-    out[key] = stripPubKitDiagnosticFields(val, secrets, seen);
+    return out;
+  }
+
+  if (value instanceof Set) {
+    return [...value].map((item) => stripPubKitDiagnosticFields(item, secrets, seen));
+  }
+
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of safeOwnKeys(value)) {
+    writeSanitizedEntry(out, key, safeReadProperty(value, key), secrets, seen);
   }
   return out;
 }

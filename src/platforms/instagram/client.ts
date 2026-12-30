@@ -8,9 +8,8 @@ import { Readable } from "node:stream";
 import { collectCredentialSecrets } from "../../core/credentials.ts";
 import { PubKitError, isPubKitError, throwIfAborted } from "../../core/errors.ts";
 import { HttpTransport } from "../../core/http.ts";
-import { paginateCursor, pollUntilDone } from "../../core/loops.ts";
+import { paginateCursor, pollUntilDone, sleep as defaultSleep } from "../../core/loops.ts";
 import { prepareOutboundVideo } from "../../core/media-prep.ts";
-import { sleep as defaultSleep } from "../../core/sleep.ts";
 import { readSyncState, resolveStorageLayout } from "../../core/storage.ts";
 import {
   archiveMediaList,
@@ -366,6 +365,7 @@ export class InstagramClient {
     } catch (err) {
       if (isPubKitError(err)) {
         throw new PubKitError(err.code, `${err.message} (containerId=${containerId})`, {
+          cause: err,
           httpStatus: err.httpStatus,
           rateLimit: err.rateLimit,
           details: { ...(err.details ?? {}), containerId },
@@ -391,14 +391,15 @@ export class InstagramClient {
         const comment = await this.postFirstComment(pub.id, input.firstComment.trim(), signal);
         firstCommentId = comment.id;
       } catch (err) {
-        const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
+        const code = isPubKitError(err) ? err.code : "runtime.error";
+        const message = err instanceof Error ? err.message : String(err);
         this.logger?.error(
           "instagram.first_comment.failed",
           `Instagram media ${pub.id} published, but firstComment failed`,
-          { id: pub.id, code: pk.code },
-          pk,
+          { id: pub.id, code },
+          err,
         );
-        firstCommentError = { code: pk.code, message: pk.message };
+        firstCommentError = { code, message };
       }
     }
 
@@ -521,7 +522,6 @@ export class InstagramClient {
       platform: "instagram",
       accountId: this.igUserId,
       storageInput,
-      fullSync,
       refreshExisting,
       downloadMedia: options.downloadMedia,
       now: this.now,
@@ -605,9 +605,8 @@ export class InstagramClient {
               signal: options.signal,
             });
           } catch (err) {
-            if (isFatalSyncError(err)) throw err;
-            const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
-            itemErrors.push({ id: item.id, stage: "metrics", code: pk.code, message: pk.message });
+            if (isFatalSyncError(err) || !isPubKitError(err)) throw err;
+            itemErrors.push({ id: item.id, stage: "metrics", code: err.code, message: err.message });
           }
         }
 

@@ -4,7 +4,6 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { text as readStreamText } from "node:stream/consumers";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import type { PlatformCliContext } from "./cli.ts";
 import { collectCredentialSecrets, type AnyPlatformCredentials } from "./core/credentials.ts";
@@ -18,6 +17,22 @@ import type {
   ValidationResult,
 } from "./core/types.ts";
 
+export const COMMON_CLI_OPTIONS = {
+  credentials: { type: "string" as const },
+  "timeout-ms": { type: "string" as const },
+};
+
+export const SESSION_CLI_OPTIONS = {
+  ...COMMON_CLI_OPTIONS,
+  "session-file": { type: "string" as const },
+};
+
+export const PAGINATION_CLI_OPTIONS = {
+  cursor: { type: "string" as const },
+  "max-items": { type: "string" as const },
+  "max-pages": { type: "string" as const },
+};
+
 export const SHARED_STORAGE_OPTIONS = {
   dir: { type: "string" as const },
   "posts-dir": { type: "string" as const },
@@ -29,10 +44,38 @@ export const SHARED_STORAGE_OPTIONS = {
   grouping: { type: "string" as const },
 };
 
+export const SYNC_CLI_OPTIONS = {
+  ...SHARED_STORAGE_OPTIONS,
+  ...PAGINATION_CLI_OPTIONS,
+  "full-sync": { type: "boolean" as const },
+  "refresh-existing": { type: "boolean" as const },
+  "no-download-media": { type: "boolean" as const },
+  "hydrate-metrics": { type: "boolean" as const },
+  "recent-days": { type: "string" as const },
+};
+
+export const DRY_RUN_CLI_OPTIONS = {
+  "dry-run": { type: "boolean" as const },
+  "no-file-check": { type: "boolean" as const },
+};
+
 export const STORAGE_FLAG_NAMES = Object.keys(SHARED_STORAGE_OPTIONS);
+export const SYNC_FLAG_NAMES = [
+  ...STORAGE_FLAG_NAMES,
+  "cursor",
+  "full-sync",
+  "refresh-existing",
+  "no-download-media",
+  "max-items",
+  "max-pages",
+] as const;
 
 export const SHARED_FLAG_HELP: Record<string, string> = {
   "timeout-ms": "--timeout-ms <ms>            Per-request HTTP timeout in milliseconds",
+  "text-file": "--text-file <path|->         Read post text from UTF-8 file (or '-' for stdin)",
+  image: "--image <path>               Attach a local image file (repeatable, up to 4)",
+  alt: "--alt <text>                 Alt text matching each --image flag in order (repeatable)",
+  "raw-media": "--raw-media                  Upload local image/video bytes untouched (skip sanitization & resize)",
   dir: "--dir <path>                 Root storage dir (derives posts/, meta/, media/, sync-state.json)",
   "posts-dir": "--posts-dir <path>           Directory for canonical post JSON files",
   "metadata-dir": "--metadata-dir <path>        Directory for separate metadata JSON files (distinct from --posts-dir)",
@@ -53,21 +96,21 @@ export const SHARED_FLAG_HELP: Record<string, string> = {
   cursor: "--cursor <token>             Pagination cursor to resume from",
 };
 
-export interface CommandHelpSpec {
+export interface CommandSpec {
   usage: string;
   summary: string;
+  flags: readonly string[];
 }
 
 export function formatCommandHelp(
   platform: string,
   command: string,
-  spec: CommandHelpSpec,
-  allowedFlags: Iterable<string>,
+  spec: CommandSpec,
   flagHelp: Record<string, string>,
 ): string {
   const seen = new Set<string>();
   const optionLines: string[] = [];
-  for (const flag of allowedFlags) {
+  for (const flag of spec.flags) {
     if (seen.has(flag)) continue;
     seen.add(flag);
     const line = flagHelp[flag] ?? SHARED_FLAG_HELP[flag] ?? `--${flag}`;
@@ -109,8 +152,7 @@ export function resolvePlatformCommandHelp(
   platform: string,
   ctx: { args: readonly string[]; writeRawStdout?: (text: string) => void; writeStderr: (line: string) => void },
   platformHelp: string,
-  allowedFlags: Record<string, ReadonlySet<string>>,
-  commandHelp: Record<string, CommandHelpSpec>,
+  commands: Record<string, CommandSpec>,
   flagHelp: Record<string, string>,
 ): { exitCode: number } | { command: string; rest: string[]; allowed: ReadonlySet<string> } {
   const [command, ...rest] = ctx.args;
@@ -123,19 +165,19 @@ export function resolvePlatformCommandHelp(
     return { exitCode: CLI_EXIT_CODES.SUCCESS };
   }
 
-  const allowed = Object.hasOwn(allowedFlags, command) ? allowedFlags[command] : undefined;
-  if (!allowed) {
+  const spec = Object.hasOwn(commands, command) ? commands[command] : undefined;
+  if (!spec) {
     throw new PubKitError("args.invalid", `Unknown ${platform} command "${command}". Run "pubkit ${platform} --help".`);
   }
 
   const terminatorIdx = rest.indexOf("--");
   const optionTokens = terminatorIdx === -1 ? rest : rest.slice(0, terminatorIdx);
   if (optionTokens.includes("-h") || optionTokens.includes("--help")) {
-    writeHelpText(ctx, formatCommandHelp(platform, command, commandHelp[command]!, allowed, flagHelp));
+    writeHelpText(ctx, formatCommandHelp(platform, command, spec, flagHelp));
     return { exitCode: CLI_EXIT_CODES.SUCCESS };
   }
 
-  return { command, rest, allowed };
+  return { command, rest, allowed: new Set(spec.flags) };
 }
 
 export function parseCommandArgs<T extends NonNullable<ParseArgsConfig["options"]>>(
@@ -226,6 +268,94 @@ export function enumOpt<const T extends readonly string[]>(
   return val as T[number];
 }
 
+export function requirePositional(
+  positionals: readonly string[],
+  command: string,
+  label: string,
+): string {
+  rejectExtraPositionals(positionals, 1, command);
+  const value = positionals[0];
+  if (!value) {
+    throw new PubKitError("args.invalid", `${command.split(" ").pop()} requires ${label}.`);
+  }
+  return value;
+}
+
+export function parsePaginationFlags(values: Record<string, unknown>, signal: AbortSignal) {
+  return {
+    cursor: typeof values["cursor"] === "string" ? values["cursor"] : undefined,
+    maxItems: intOpt(typeof values["max-items"] === "string" ? values["max-items"] : undefined, "max-items", { min: 1 }),
+    maxPages: intOpt(typeof values["max-pages"] === "string" ? values["max-pages"] : undefined, "max-pages", { min: 1 }),
+    signal,
+  };
+}
+
+export function parseSyncFlags(values: Record<string, unknown>, signal: AbortSignal) {
+  return {
+    fullSync: Boolean(values["full-sync"]) || undefined,
+    refreshExisting: Boolean(values["refresh-existing"]) || undefined,
+    downloadMedia: values["no-download-media"] ? false : undefined,
+    ...parsePaginationFlags(values, signal),
+  };
+}
+
+export function parseIndexedImages<T>(
+  images: readonly string[] | undefined,
+  alts: readonly string[] | undefined,
+  mapItem: (path: string, alt: string | undefined) => T,
+): T[] | undefined {
+  if (alts && alts.length > (images?.length ?? 0)) {
+    throw new PubKitError("args.invalid", `Received ${alts.length} --alt flag(s) for only ${images?.length ?? 0} --image flag(s).`);
+  }
+  if (!images || images.length === 0) return undefined;
+  return images.map((p, idx) => mapItem(p, alts?.[idx]));
+}
+
+export function runPostDryRun(
+  input: Record<string, unknown>,
+  validation: ValidationResult,
+  ctx: PlatformCliContext,
+  textKey: "text" | "caption" = "text",
+): number {
+  ctx.writeStdout({ dryRun: true, validation, input: { ...input, [textKey]: validation.normalizedText } });
+  return validation.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+}
+
+function readStdinWithSignal(signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    const stdin = process.stdin;
+
+    const cleanup = () => {
+      stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.off("error", onError);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onData = (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    const onError = (cause: unknown) => {
+      cleanup();
+      reject(cause);
+    };
+    const onAbort = () => {
+      cleanup();
+      stdin.pause();
+      reject(new PubKitError("cancelled", "Operation cancelled.", { cause: signal?.reason }));
+    };
+
+    stdin.on("data", onData);
+    stdin.on("end", onEnd);
+    stdin.on("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function readTextOption(
   textOpt: string | undefined,
   textFileOpt: string | undefined,
@@ -243,9 +373,7 @@ export async function readTextOption(
     if (textFileOpt === "-") {
       throwIfAborted(signal);
       try {
-        const result = await readStreamText(process.stdin);
-        throwIfAborted(signal);
-        return result;
+        return await readStdinWithSignal(signal);
       } catch (cause) {
         if (cause instanceof PubKitError) throw cause;
         throw fsError("stdin", "reading standard input", cause);
@@ -292,7 +420,11 @@ export async function loadThreadFileItems<T extends object>(
   if (!Array.isArray(items) || items.length === 0) {
     throw new PubKitError("args.invalid", "Thread file must contain a non-empty JSON array of post objects.");
   }
-  return (items as T[]).map((item) => (rawMedia ? ({ ...item, rawMedia: true } as T) : item));
+  return (items as T[]).map((item) =>
+    rawMedia && item && typeof item === "object" && !Array.isArray(item)
+      ? ({ ...item, rawMedia: true } as T)
+      : item,
+  );
 }
 
 export function runThreadDryRun<T>(

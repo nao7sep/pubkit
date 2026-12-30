@@ -105,6 +105,9 @@ export async function resolveDidDocument(
     docUrl = `${plcDirectoryUrl.replace(/\/+$/, "")}/${encodeURIComponent(did)}`;
   } else if (did.startsWith("did:web:")) {
     const domain = did.slice("did:web:".length);
+    if (!domain || /[/?#\s]/.test(domain)) {
+      throw new PubKitError("args.invalid", `Invalid did:web identifier: "${did}"`);
+    }
     docUrl = `https://${domain}/.well-known/did.json`;
   } else {
     throw new PubKitError("args.invalid", `Unsupported DID method: "${did}"`);

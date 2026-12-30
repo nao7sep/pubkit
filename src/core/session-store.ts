@@ -5,7 +5,7 @@
 
 import { open, type FileHandle } from "node:fs/promises";
 import { assertPubKitFileHeader, resolveSymlinkTarget, writeBytesAtomic } from "./canonical.ts";
-import { decodeStoredSecret, encodeObfSecret, tightenOpenFilePermissions } from "./credentials.ts";
+import { decodeStoredSecret, encodeObfSecret, loosePermissionNote, tightenOpenFilePermissions } from "./credentials.ts";
 import { PubKitError, fsError, throwIfAborted } from "./errors.ts";
 import type { PlatformId } from "./types.ts";
 
@@ -153,7 +153,18 @@ export class SessionStore {
     }
     try {
       const raw = await fh.readFile("utf8");
-      const decoded = decodeSessionFromDisk(raw, targetFile, this.platform);
+      let decoded: StoredSessionRecord;
+      try {
+        decoded = decodeSessionFromDisk(raw, targetFile, this.platform);
+      } catch (err) {
+        if (err instanceof PubKitError) {
+          const note = await loosePermissionNote(fh);
+          if (note) {
+            throw new PubKitError(err.code, `${err.message}${note}`, { details: err.details });
+          }
+        }
+        throw err;
+      }
       assertMatchesBinding(decoded, this.binding, targetFile);
       // Tighten loose POSIX permissions on the exact same open FD only after verifying the PubKit session header.
       await tightenOpenFilePermissions(fh, targetFile, this.onWarn);
@@ -168,9 +179,10 @@ export class SessionStore {
   }
 
   async save(session: StoredSessionRecord): Promise<void> {
+    if (this.sessionFile) {
+      await writeBytesAtomic(this.sessionFile, encodeSessionForDisk(session), 0o600);
+    }
     this.cached = session;
-    if (!this.sessionFile) return;
-    await writeBytesAtomic(this.sessionFile, encodeSessionForDisk(session), 0o600);
   }
 
   /**

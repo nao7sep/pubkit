@@ -87,7 +87,6 @@ export function validateDownloadMediaOption(layout: ResolvedStorageLayout, downl
 export async function archiveMediaList<TMedia extends Record<string, unknown>>(params: {
   postId: string;
   createdAt: string | null;
-  scope?: string;
   items: readonly TMedia[];
   existingItems?: readonly Record<string, unknown>[];
   layout: ResolvedStorageLayout;
@@ -120,7 +119,6 @@ export async function archiveMediaList<TMedia extends Record<string, unknown>>(p
       kind: desc.kind,
       ext: desc.ext,
       createdAt: params.createdAt,
-      scope: params.scope,
     });
 
     if (!destPath) {
@@ -179,9 +177,8 @@ export async function archiveMediaList<TMedia extends Record<string, unknown>>(p
         ...(dl.mimeType && !cleanBase["mimeType"] ? { mimeType: dl.mimeType } : {}),
       });
     } catch (err) {
-      if (isFatalSyncError(err)) throw err;
-      const pk = isPubKitError(err) ? err : new PubKitError("api.http", String(err));
-      errors.push({ id: params.postId, stage: "media", code: pk.code, message: pk.message });
+      if (isFatalSyncError(err) || !isPubKitError(err)) throw err;
+      errors.push({ id: params.postId, stage: "media", code: err.code, message: err.message });
       out.push(mergePreservedMediaFields(cleanBase, prev));
     }
   }
@@ -237,9 +234,7 @@ export function mergeExistingMediaList<TMedia extends Record<string, unknown>>(
 export interface RunArchiveSyncParams<TItem> {
   platform: PlatformId;
   accountId: string;
-  scope?: string;
   storageInput: StorageLayout;
-  fullSync?: boolean;
   refreshExisting?: boolean;
   downloadMedia?: boolean;
   now: () => number;
@@ -304,7 +299,6 @@ export async function runArchiveSync<TItem>(
   const existingState = await readSyncState(layout.stateFile, {
     platform: params.platform,
     accountId: params.accountId,
-    scope: params.scope,
   });
 
   const knownIds = new Set<string>(existingState?.knownIds ?? []);
@@ -314,7 +308,6 @@ export async function runArchiveSync<TItem>(
     newestCreatedAt: existingState?.newestCreatedAt ?? null,
   };
 
-  const fullSync = params.fullSync ?? false;
   const refreshExisting = params.refreshExisting ?? false;
 
   const fetched = await params.fetchItems({ existingState, layout, wantMedia });
@@ -351,7 +344,6 @@ export async function runArchiveSync<TItem>(
       format: SYNC_STATE_FORMAT,
       platform: params.platform,
       accountId: params.accountId,
-      ...(params.scope ? { scope: params.scope } : {}),
       newestId: watermark.newestId,
       newestCreatedAt: watermark.newestCreatedAt,
       // Zero-diff no-op guarantee: only bump lastSyncAt when state or files actually changed.
@@ -373,8 +365,8 @@ export async function runArchiveSync<TItem>(
     for (const { item, createdAt } of ordered) {
       throwIfAborted(params.signal);
       const id = params.getId(item);
-      const postPath = resolvePostFilePath(layout, { id, createdAt, scope: params.scope });
-      const metaPath = resolveMetadataFilePath(layout, { id, createdAt, scope: params.scope });
+      const postPath = resolvePostFilePath(layout, { id, createdAt });
+      const metaPath = resolveMetadataFilePath(layout, { id, createdAt });
 
       const existingPost = await readJsonObjectOrNull(postPath);
       const existingMeta = metaPath ? await readJsonObjectOrNull(metaPath) : null;
@@ -480,7 +472,6 @@ export async function persistRefreshedMetrics(params: {
   layout: ResolvedStorageLayout;
   id: string;
   createdAt: string | null;
-  scope?: string;
   metaPatch: Record<string, unknown>;
   inlinePatch: Record<string, unknown>;
   fallbackInlineBase?: Record<string, unknown>;
@@ -488,12 +479,10 @@ export async function persistRefreshedMetrics(params: {
   const postPath = resolvePostFilePath(params.layout, {
     id: params.id,
     createdAt: params.createdAt,
-    scope: params.scope,
   });
   const metaPath = resolveMetadataFilePath(params.layout, {
     id: params.id,
     createdAt: params.createdAt,
-    scope: params.scope,
   });
 
   if (metaPath) {

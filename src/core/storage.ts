@@ -110,18 +110,12 @@ function utcYearMonthSubdir(createdAt: string | null): string[] {
   return [normalized.slice(0, 4), normalized.slice(5, 7)];
 }
 
-function scopePrefix(scope?: string): string[] {
-  if (!scope) return [];
-  return [assertSafeSegment("scope", scope)];
-}
-
 export function resolvePostFilePath(layout: ResolvedStorageLayout, ctx: StoragePathContext): string {
   const id = assertSafeSegment("postId", ctx.id);
-  const sub = scopePrefix(ctx.scope);
   if (layout.grouping === "flat") {
-    return path.join(layout.postsDir, ...sub, `${id}.json`);
+    return path.join(layout.postsDir, `${id}.json`);
   }
-  return path.join(layout.postsDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
+  return path.join(layout.postsDir, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
 }
 
 export function resolveMetadataFilePath(
@@ -132,11 +126,10 @@ export function resolveMetadataFilePath(
     return null;
   }
   const id = assertSafeSegment("postId", ctx.id);
-  const sub = scopePrefix(ctx.scope);
   if (layout.grouping === "flat") {
-    return path.join(layout.metadataDir, ...sub, `${id}.json`);
+    return path.join(layout.metadataDir, `${id}.json`);
   }
-  return path.join(layout.metadataDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
+  return path.join(layout.metadataDir, ...utcYearMonthSubdir(ctx.createdAt), `${id}.json`);
 }
 
 export function resolveMediaFilePath(
@@ -155,14 +148,13 @@ export function resolveMediaFilePath(
       details: { field: "ext" },
     });
   }
-  const sub = scopePrefix(ctx.scope);
   // Platform post/media IDs (numeric X/Threads/IG IDs and Bluesky TID/CID) never collide on hyphen joins.
   const fileName = mediaId === postId ? `${postId}.${cleanExt}` : `${postId}-${mediaId}.${cleanExt}`;
 
   if (layout.grouping === "flat") {
-    return path.join(targetDir, ...sub, fileName);
+    return path.join(targetDir, fileName);
   }
-  return path.join(targetDir, ...sub, ...utcYearMonthSubdir(ctx.createdAt), fileName);
+  return path.join(targetDir, ...utcYearMonthSubdir(ctx.createdAt), fileName);
 }
 
 export interface ReadSyncStateOptions {

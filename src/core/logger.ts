@@ -13,11 +13,16 @@ export interface LoggerOptions {
   stderr?: (line: string) => void;
 }
 
-function prepareDiagnosticError(err: unknown, secrets: readonly string[], depth = 0): DiagnosticErrorPayload {
-  if (depth > 4) {
-    return { name: "Error", message: "[Cause chain truncated]" };
-  }
+function prepareDiagnosticError(
+  err: unknown,
+  secrets: readonly string[],
+  seen = new WeakSet<object>(),
+): DiagnosticErrorPayload {
   if (err instanceof Error) {
+    if (seen.has(err)) {
+      return { name: err.name || "Error", message: "[circular]" };
+    }
+    seen.add(err);
     // Strip raw V8 SyntaxError snippets so malformed credential/draft JSON never leaks into logs.
     const rawMsg = err instanceof SyntaxError ? "Invalid JSON syntax" : err.message;
     const payload: DiagnosticErrorPayload = {
@@ -33,8 +38,10 @@ function prepareDiagnosticError(err: unknown, secrets: readonly string[], depth 
     if ("cause" in err && err.cause !== undefined) {
       payload.cause =
         err.cause instanceof Error
-          ? prepareDiagnosticError(err.cause, secrets, depth + 1)
-          : sanitizeDiagnosticValue(err.cause, secrets);
+          ? prepareDiagnosticError(err.cause, secrets, seen)
+          : typeof err.cause === "object" && err.cause !== null && seen.has(err.cause)
+            ? "[circular]"
+            : sanitizeDiagnosticValue(err.cause, secrets);
     }
     return payload;
   }

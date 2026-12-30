@@ -142,7 +142,16 @@ export function validateBlueskyPost(
       });
     }
     for (let i = 0; i < input.tags.length; i += 1) {
-      const t = input.tags[i]!;
+      const t = input.tags[i];
+      if (typeof t !== "string") {
+        issues.push({
+          severity: "error",
+          code: "bluesky.tags.invalidItem",
+          field: `tags[${i}]`,
+          message: `Tag at index ${i} must be a string.`,
+        });
+        continue;
+      }
       if (countGraphemes(t) > 64 || utf8ByteLength(t) > 640) {
         issues.push({
           severity: "error",
@@ -187,7 +196,16 @@ export function validateBlueskyPost(
       });
     }
     for (let i = 0; i < input.images.length; i += 1) {
-      const img = input.images[i]!;
+      const img = input.images[i];
+      if (!img || typeof img !== "object" || Array.isArray(img) || typeof img.path !== "string") {
+        issues.push({
+          severity: "error",
+          code: "bluesky.images.invalidItem",
+          field: `images[${i}]`,
+          message: `images[${i}] must be an object with a string path.`,
+        });
+        continue;
+      }
       if (typeof img.alt !== "string") {
         issues.push({
           severity: "error",
@@ -282,8 +300,18 @@ export function validateBlueskyPost(
       }
       if (checkFiles) {
         for (let i = 0; i < input.video.captions.length; i += 1) {
+          const cap = input.video.captions[i];
+          if (!cap || typeof cap !== "object" || Array.isArray(cap) || typeof cap.path !== "string") {
+            issues.push({
+              severity: "error",
+              code: "bluesky.video.caption.invalidItem",
+              field: `video.captions[${i}]`,
+              message: `video.captions[${i}] must be an object with a string path.`,
+            });
+            continue;
+          }
           checkFileSize(
-            input.video.captions[i]!.path,
+            cap.path,
             BSKY_MAX_CAPTION_BYTES,
             `video.captions[${i}].path`,
             "bluesky.video.caption",

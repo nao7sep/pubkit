@@ -182,7 +182,17 @@ export function validateXPost(
       });
     }
     for (let i = 0; i < input.poll.options.length; i += 1) {
-      const opt = input.poll.options[i]!.trim();
+      const rawOpt = input.poll.options[i];
+      if (typeof rawOpt !== "string") {
+        issues.push({
+          severity: "error",
+          code: "x.poll.optionInvalid",
+          field: `poll.options[${i}]`,
+          message: `Poll option #${i + 1} must be a string.`,
+        });
+        continue;
+      }
+      const opt = rawOpt.trim();
       if (opt.length < 1 || Array.from(opt).length > 25) {
         issues.push({
           severity: "error",
@@ -239,7 +249,16 @@ function validateMediaList(
   const categories = new Set<XMediaCategory>();
 
   for (let i = 0; i < media.length; i += 1) {
-    const item = media[i]!;
+    const item = media[i];
+    if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.path !== "string") {
+      issues.push({
+        severity: "error",
+        code: "x.media.invalidItem",
+        field: `media[${i}]`,
+        message: `media[${i}] must be an object with a string path.`,
+      });
+      continue;
+    }
     const cat = inferXMediaCategory(item.path, item.mediaCategory);
     if (!cat) {
       issues.push({

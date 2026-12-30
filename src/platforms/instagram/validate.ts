@@ -32,6 +32,34 @@ export const IG_MAX_CAROUSEL_VIDEO_DURATION_SEC = 60;
 export const IG_MIN_VIDEO_DURATION_SEC = 3;
 
 const VALID_KINDS = new Set(["photo", "carousel", "reel", "trial-reel"]);
+const ALLOWED_INSTAGRAM_POST_KEYS = new Set([
+  "kind",
+  "caption",
+  "imageUrl",
+  "videoUrl",
+  "videoPath",
+  "coverUrl",
+  "thumbOffsetMs",
+  "shareToFeed",
+  "altText",
+  "dimensions",
+  "carouselItems",
+  "trialGraduationStrategy",
+  "firstComment",
+  "firstCommentDelayMs",
+  "locationId",
+  "collaborators",
+  "userTags",
+  "rawMedia",
+]);
+const ALLOWED_INSTAGRAM_CAROUSEL_ITEM_KEYS = new Set([
+  "mediaType",
+  "imageUrl",
+  "videoUrl",
+  "videoPath",
+  "altText",
+  "dimensions",
+]);
 const HASHTAG_RE = /#([^\s\u3000#]+)/gu;
 const MENTION_RE = /(?<![A-Za-z0-9._])@([a-zA-Z0-9._]{1,30})/gu;
 
@@ -190,6 +218,32 @@ export function validateInstagramPost(
 ): ValidationResult {
   const issues: ValidationIssue[] = [];
   const checkFiles = options.checkFiles ?? true;
+
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      valid: false,
+      normalizedText: "",
+      issues: [
+        {
+          severity: "error",
+          code: "instagram.input.invalid",
+          field: "input",
+          message: "Instagram post input must be a JSON object.",
+        },
+      ],
+      metrics: { captionChars: 0, maxCaptionChars: IG_MAX_CAPTION_CHARS, hashtags: 0, mentions: 0, kind: "" },
+    };
+  }
+  for (const [key, val] of Object.entries(input as unknown as Record<string, unknown>)) {
+    if (val !== undefined && !ALLOWED_INSTAGRAM_POST_KEYS.has(key)) {
+      issues.push({
+        severity: "error",
+        code: "instagram.input.unsupportedField",
+        field: key,
+        message: `Unsupported Instagram post field "${key}".`,
+      });
+    }
+  }
 
   if (input.rawMedia !== undefined && typeof input.rawMedia !== "boolean") {
     issues.push({
@@ -371,7 +425,26 @@ export function validateInstagramPost(
     }
     let firstRatio: number | null = null;
     for (let i = 0; i < items.length; i += 1) {
-      const item = items[i]!;
+      const item = items[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        issues.push({
+          severity: "error",
+          code: "instagram.carousel.invalidItem",
+          field: `carouselItems[${i}]`,
+          message: `Carousel item ${i} must be a JSON object.`,
+        });
+        continue;
+      }
+      for (const [key, val] of Object.entries(item as unknown as Record<string, unknown>)) {
+        if (val !== undefined && !ALLOWED_INSTAGRAM_CAROUSEL_ITEM_KEYS.has(key)) {
+          issues.push({
+            severity: "error",
+            code: "instagram.input.unsupportedField",
+            field: `carouselItems[${i}].${key}`,
+            message: `Unsupported Instagram carousel item field "${key}".`,
+          });
+        }
+      }
       if (item.mediaType === "IMAGE") {
         if (!item.imageUrl || !isValidHttpsUrl(item.imageUrl)) {
           issues.push({
@@ -406,7 +479,7 @@ export function validateInstagramPost(
             message: `Carousel item ${i} aspect ratio (${ratio.toFixed(3)}) differs from item 0 (${firstRatio.toFixed(3)}); Instagram crops subsequent slides to item 0's ratio.`,
           });
         }
-      } else {
+      } else if (item.mediaType === "VIDEO") {
         if (item.altText !== undefined) {
           issues.push({
             severity: "error",
@@ -426,6 +499,13 @@ export function validateInstagramPost(
           },
           issues,
         );
+      } else {
+        issues.push({
+          severity: "error",
+          code: "instagram.carousel.invalidMediaType",
+          field: `carouselItems[${i}].mediaType`,
+          message: `Carousel item ${i} mediaType must be "IMAGE" or "VIDEO".`,
+        });
       }
     }
   }

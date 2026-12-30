@@ -17,7 +17,8 @@ export interface NormalizeTextOptions {
 export function normalizeText(text: string, options: NormalizeTextOptions = {}): string {
   let out = text.replace(/\r\n?/g, "\n").normalize("NFC");
   if (options.trimTrailingWhitespace) {
-    out = out.replace(/[\t \n\u00A0\u3000]+$/u, "");
+    // Unicode White_Space naturally excludes U+FEFF (BOM) and zero-width format characters.
+    out = out.replace(/\p{White_Space}+$/u, "");
   }
   return out;
 }

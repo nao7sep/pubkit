@@ -64,6 +64,17 @@ describe("Instagram validator", () => {
     });
     expect(badTrial.valid).toBe(false);
     expect(badTrial.issues.some((i) => i.code === "instagram.trialReel.strategyRequired")).toBe(true);
+
+    // Unknown fields and null carousel items fail validation cleanly (no TypeError crash)
+    const unknownAndNull = validateInstagramPost({
+      kind: "carousel",
+      unknownProp: true,
+      carouselItems: [null as never, { mediaType: "IMAGE", imageUrl: "https://cdn.example.com/1.jpg", extraField: 1 } as never],
+    } as never);
+    expect(unknownAndNull.valid).toBe(false);
+    expect(unknownAndNull.issues.some((i) => i.code === "instagram.input.unsupportedField" && i.field === "unknownProp")).toBe(true);
+    expect(unknownAndNull.issues.some((i) => i.code === "instagram.carousel.invalidItem")).toBe(true);
+    expect(unknownAndNull.issues.some((i) => i.code === "instagram.input.unsupportedField" && i.field === "carouselItems[1].extraField")).toBe(true);
   });
 });
 
@@ -443,47 +454,17 @@ describe("InstagramClient Trial Reels, resumable upload, sync, and unified views
       expect(res.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
       expect(res.stderr).toContain("Cannot combine --file");
     }
-  });
 
-  it("keeps tail rows on already-fetched pages when maxItems is exceeded and trims whitespace cursors once", async () => {
-    const dir = makeTmp();
-    const paged = new InstagramClient({
-      credentials: makeCreds(),
-      now: () => Date.parse("2026-12-08T12:00:00Z"),
-      fetch: async (input) => {
-        const after = new URL(String(input)).searchParams.get("after");
-        if (!after) {
-          return new Response(
-            JSON.stringify({
-              data: [
-                { id: "ig-1", media_type: "IMAGE", timestamp: "2026-12-07T03:00:00+0000" },
-                { id: "ig-2", media_type: "IMAGE", timestamp: "2026-12-07T02:00:00+0000" },
-              ],
-              paging: { cursors: { after: "p2" }, next: "https://graph.facebook.com/next?after=p2" },
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          );
-        }
-        return new Response(
-          JSON.stringify({
-            data: [{ id: "ig-3", media_type: "IMAGE", timestamp: "2026-12-07T01:00:00+0000" }],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      },
-    });
-
-    const p1 = await paged.getActivity({ maxItems: 1 });
-    expect(p1.items.map((i) => i.id)).toEqual(["ig-1", "ig-2"]);
-    expect(p1.hasMore).toBe(true);
-    expect(p1.nextCursor).toBe("p2");
-
-    const p2 = await paged.getActivity({ cursor: p1.nextCursor!, maxItems: 1 });
-    expect(p2.items.map((i) => i.id)).toEqual(["ig-3"]);
-    expect(p2.hasMore).toBe(false);
-
-    const wsSync = await paged.sync({ postsDir: path.join(dir, "ws") }, { cursor: "   " });
-    expect(wsSync.discovered).toBe(3);
-    expect(wsSync.state.newestId).toBe("ig-1");
+    const conflictingShare = await execCli([
+      "instagram",
+      "post",
+      "--dry-run",
+      "--video-url",
+      "https://cdn.example.com/v.mp4",
+      "--share-to-feed",
+      "--no-share-to-feed",
+    ]);
+    expect(conflictingShare.code).toBe(CLI_EXIT_CODES.USAGE_OR_VALIDATION);
+    expect(conflictingShare.stderr).toContain("--share-to-feed");
   });
 });

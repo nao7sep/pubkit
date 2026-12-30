@@ -3,27 +3,35 @@
  */
 
 import {
-  SHARED_STORAGE_OPTIONS,
+  COMMON_CLI_OPTIONS,
+  DRY_RUN_CLI_OPTIONS,
   STORAGE_FLAG_NAMES,
+  SYNC_CLI_OPTIONS,
+  SYNC_FLAG_NAMES,
   enumOpt,
   exitCodeForThreadReceipt,
   intOpt,
   loadThreadFileItems,
   parseCommandArgs,
+  parseIndexedImages,
+  parsePaginationFlags,
   parseStorage,
+  parseSyncFlags,
   readTextOption,
   rejectExtraPositionals,
   rejectUnsupportedFlags,
+  requirePositional,
   resolvePlatformClientConfig,
   resolvePlatformCommandHelp,
+  runPostDryRun,
   runThreadDryRun,
-  type CommandHelpSpec,
+  type CommandSpec,
 } from "../../cli-shared.ts";
 import type { PlatformCliContext } from "../../cli.ts";
 import { loadXCredentials } from "../../core/credentials.ts";
 import { CLI_EXIT_CODES, PubKitError } from "../../core/errors.ts";
 import { XClient } from "./client.ts";
-import type { XMediaInput, XPostInput, XReplySettings } from "./types.ts";
+import type { XPostInput, XReplySettings } from "./types.ts";
 import { validateXPost } from "./validate.ts";
 
 const X_HELP = `PubKit X API v2 commands
@@ -53,14 +61,10 @@ Run "pubkit x <command> --help" for command-specific options.
 const X_FLAG_HELP: Record<string, string> = {
   credentials: "--credentials <path>         Path to pubkit/x-credentials@1 JSON (or PUBKIT_X_CREDENTIALS_FILE)",
   text: "--text <string>              Post text content",
-  "text-file": "--text-file <path|->         Read post text from UTF-8 file (or '-' for stdin)",
-  image: "--image <path>               Attach a local image file (repeatable, up to 4)",
-  alt: "--alt <text>                 Alt text matching each --image flag in order (repeatable)",
   "reply-to": "--reply-to <tweet-id>        Post as a reply to <tweet-id>",
   quote: "--quote <tweet-id>           Quote-post <tweet-id>",
   "reply-settings": "--reply-settings <mode>      following | mentionedUsers | verified | subscribers",
   "long-form": "--long-form                  Allow long-form Premium post length (>280 weighted chars)",
-  "raw-media": "--raw-media                  Upload local image/video bytes untouched (skip sanitization & resize)",
   "include-media": "--include-media              Include attached media metadata/URLs",
   "user-id": "--user-id <id>               Target X numeric user ID (defaults to credentials/me)",
   "since-id": "--since-id <id>              Return tweets strictly newer than <id>",
@@ -70,53 +74,49 @@ const X_FLAG_HELP: Record<string, string> = {
   "sort-order": "--sort-order <mode>          recency | relevancy",
 };
 
-const X_COMMAND_HELP: Record<string, CommandHelpSpec> = {
-  me: { usage: "me [options]", summary: "Fetch authenticated user profile" },
-  post: { usage: "post [options]", summary: "Publish a single post (--dry-run validates without sending)" },
-  thread: { usage: "thread <items.json> [options]", summary: "Publish a pre-validated self-reply thread from JSON file" },
-  delete: { usage: "delete <tweet-id> [options]", summary: "Delete a post by numeric ID" },
-  get: { usage: "get <tweet-id...> [options]", summary: "Fetch posts by ID (auto-batched in groups of 100)" },
-  sync: { usage: "sync <--dir <root> | --posts-dir <path>> [options]", summary: "Idempotent Canonical JSON local sync with StorageLayout" },
-  "refresh-metrics": { usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [tweet-id...] [options]", summary: "Refresh volatile metrics on locally synced posts" },
-  search: { usage: "search <query> [options]", summary: "Search recent (7d) or --archive posts" },
-  "list-tweets": { usage: "list-tweets <list-id> [options]", summary: "Fetch posts from an X List" },
-  "resolve-user": { usage: "resolve-user <username...> [options]", summary: "Resolve usernames to numeric IDs (auto-batched in groups of 100)" },
+const COMMON = ["credentials", "timeout-ms"];
+const X_COMMANDS: Record<string, CommandSpec> = {
+  me: { usage: "me [options]", summary: "Fetch authenticated user profile", flags: COMMON },
+  post: {
+    usage: "post [options]",
+    summary: "Publish a single post (--dry-run validates without sending)",
+    flags: [...COMMON, "text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "raw-media", "dry-run", "no-file-check"],
+  },
+  thread: { usage: "thread <items.json> [options]", summary: "Publish a pre-validated self-reply thread from JSON file", flags: [...COMMON, "raw-media", "dry-run", "no-file-check"] },
+  delete: { usage: "delete <tweet-id> [options]", summary: "Delete a post by numeric ID", flags: COMMON },
+  get: { usage: "get <tweet-id...> [options]", summary: "Fetch posts by ID (auto-batched in groups of 100)", flags: [...COMMON, "include-media"] },
+  sync: {
+    usage: "sync <--dir <root> | --posts-dir <path>> [options]",
+    summary: "Idempotent Canonical JSON local sync with StorageLayout",
+    flags: [...COMMON, ...SYNC_FLAG_NAMES, "user-id", "since-id", "since-time", "until-time"],
+  },
+  "refresh-metrics": {
+    usage: "refresh-metrics <--dir <root> | --posts-dir <path>> [tweet-id...] [options]",
+    summary: "Refresh volatile metrics on locally synced posts",
+    flags: [...COMMON, ...STORAGE_FLAG_NAMES, "recent-days"],
+  },
+  search: {
+    usage: "search <query> [options]",
+    summary: "Search recent (7d) or --archive posts",
+    flags: [...COMMON, "archive", "sort-order", "since-id", "since-time", "until-time", "cursor", "max-items", "max-pages", "include-media"],
+  },
+  "list-tweets": {
+    usage: "list-tweets <list-id> [options]",
+    summary: "Fetch posts from an X List",
+    flags: [...COMMON, "cursor", "max-items", "max-pages", "include-media"],
+  },
+  "resolve-user": { usage: "resolve-user <username...> [options]", summary: "Resolve usernames to numeric IDs (auto-batched in groups of 100)", flags: COMMON },
 };
-
-const COMMON_FLAGS = ["credentials", "timeout-ms"];
-
-const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
-  me: new Set(COMMON_FLAGS),
-  post: new Set([...COMMON_FLAGS, "text", "text-file", "image", "alt", "reply-to", "quote", "reply-settings", "long-form", "raw-media", "dry-run", "no-file-check"]),
-  thread: new Set([...COMMON_FLAGS, "raw-media", "dry-run", "no-file-check"]),
-  delete: new Set(COMMON_FLAGS),
-  get: new Set([...COMMON_FLAGS, "include-media"]),
-  sync: new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "user-id", "since-id", "since-time", "until-time", "cursor", "full-sync", "refresh-existing", "no-download-media", "max-items", "max-pages"]),
-  "refresh-metrics": new Set([...COMMON_FLAGS, ...STORAGE_FLAG_NAMES, "recent-days"]),
-  search: new Set([...COMMON_FLAGS, "archive", "sort-order", "since-id", "since-time", "until-time", "cursor", "max-items", "max-pages", "include-media"]),
-  "list-tweets": new Set([...COMMON_FLAGS, "cursor", "max-items", "max-pages", "include-media"]),
-  "resolve-user": new Set(COMMON_FLAGS),
-};
-
-function parseMediaFlags(images: string[] | undefined, alts: string[] | undefined): XMediaInput[] | undefined {
-  if (alts && alts.length > (images?.length ?? 0)) {
-    throw new PubKitError("args.invalid", `Received ${alts.length} --alt flag(s) for only ${images?.length ?? 0} --image flag(s).`);
-  }
-  if (!images || images.length === 0) return undefined;
-  return images.map((p, idx) => ({
-    path: p,
-    ...(alts?.[idx] ? { altText: alts[idx] } : {}),
-  }));
-}
 
 export async function runXCli(ctx: PlatformCliContext): Promise<number> {
-  const resolved = resolvePlatformCommandHelp("x", ctx, X_HELP, ALLOWED_FLAGS, X_COMMAND_HELP, X_FLAG_HELP);
+  const resolved = resolvePlatformCommandHelp("x", ctx, X_HELP, X_COMMANDS, X_FLAG_HELP);
   if ("exitCode" in resolved) return resolved.exitCode;
   const { command, rest, allowed } = resolved;
 
-  const parsed = parseCommandArgs(rest, {
-    credentials: { type: "string" },
-    "timeout-ms": { type: "string" },
+  const { values: v, positionals: pos } = parseCommandArgs(rest, {
+    ...COMMON_CLI_OPTIONS,
+    ...DRY_RUN_CLI_OPTIONS,
+    ...SYNC_CLI_OPTIONS,
     text: { type: "string" },
     "text-file": { type: "string" },
     image: { type: "string", multiple: true },
@@ -126,27 +126,14 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
     "reply-settings": { type: "string" },
     "long-form": { type: "boolean" },
     "raw-media": { type: "boolean" },
-    "dry-run": { type: "boolean" },
-    "no-file-check": { type: "boolean" },
     "user-id": { type: "string" },
     "since-id": { type: "string" },
     "since-time": { type: "string" },
     "until-time": { type: "string" },
-    cursor: { type: "string" },
-    "max-items": { type: "string" },
-    "max-pages": { type: "string" },
     "include-media": { type: "boolean" },
     archive: { type: "boolean" },
     "sort-order": { type: "string" },
-    ...SHARED_STORAGE_OPTIONS,
-    "full-sync": { type: "boolean" },
-    "refresh-existing": { type: "boolean" },
-    "no-download-media": { type: "boolean" },
-    "recent-days": { type: "string" },
   });
-
-  const v = parsed.values;
-  const pos = parsed.positionals;
   rejectUnsupportedFlags(v as Record<string, unknown>, allowed, `x ${command}`);
 
   const replySettings = enumOpt(v["reply-settings"], "reply-settings", [
@@ -159,7 +146,7 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
 
   const buildPostInput = async (): Promise<XPostInput> => ({
     text: await readTextOption(v.text, v["text-file"], ctx.signal),
-    media: parseMediaFlags(v.image, v.alt),
+    media: parseIndexedImages(v.image, v.alt, (path, altText) => ({ path, ...(altText ? { altText } : {}) })),
     replyToId: v["reply-to"],
     quoteTweetId: v.quote,
     replySettings,
@@ -170,11 +157,8 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
   if (command === "post" && v["dry-run"]) {
     rejectExtraPositionals(pos, 0, "x post");
     const input = await buildPostInput();
-    const check = validateXPost(input, { checkFiles: !v["no-file-check"] });
-    ctx.writeStdout({ dryRun: true, validation: check, input: { ...input, text: check.normalizedText } });
-    return check.valid ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.USAGE_OR_VALIDATION;
+    return runPostDryRun(input as unknown as Record<string, unknown>, validateXPost(input, { checkFiles: !v["no-file-check"] }), ctx);
   }
-
   if (command === "thread" && v["dry-run"]) {
     const items = await loadThreadFileItems<XPostInput>(pos, "x thread", v["raw-media"]);
     return runThreadDryRun(items, (item) => validateXPost(item, { checkFiles: !v["no-file-check"] }), ctx);
@@ -200,45 +184,33 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
       ctx.writeStdout(await client.post(await buildPostInput(), ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
     case "thread": {
-      const items = await loadThreadFileItems<XPostInput>(pos, "x thread", v["raw-media"]);
-      const receipt = await client.thread(items, { signal: ctx.signal });
+      const receipt = await client.thread(await loadThreadFileItems<XPostInput>(pos, "x thread", v["raw-media"]), { signal: ctx.signal });
       ctx.writeStdout(receipt);
       return exitCodeForThreadReceipt(receipt);
     }
     case "delete": {
-      rejectExtraPositionals(pos, 1, "x delete");
-      if (!pos[0]) throw new PubKitError("args.invalid", "delete requires <tweet-id>.");
-      const res = await client.delete(pos[0], ctx.signal);
+      const res = await client.delete(requirePositional(pos, "x delete", "<tweet-id>"), ctx.signal);
       ctx.writeStdout(res);
       return res.deleted ? CLI_EXIT_CODES.SUCCESS : CLI_EXIT_CODES.RUNTIME_ERROR;
     }
-    case "get": {
+    case "get":
       if (pos.length === 0) throw new PubKitError("args.invalid", "get requires at least one <tweet-id>.");
       ctx.writeStdout(await client.getTweets(pos, { includeMedia: v["include-media"], signal: ctx.signal }));
       return CLI_EXIT_CODES.SUCCESS;
-    }
     case "sync": {
       rejectExtraPositionals(pos, 0, "x sync");
-      const storage = parseStorage(v as Record<string, unknown>);
-      const result = await client.sync(storage, {
+      const result = await client.sync(parseStorage(v as Record<string, unknown>), {
         userId: v["user-id"],
         sinceId: v["since-id"],
         sinceTime: v["since-time"],
         untilTime: v["until-time"],
-        cursor: v.cursor,
-        fullSync: v["full-sync"],
-        refreshExisting: v["refresh-existing"],
-        downloadMedia: v["no-download-media"] ? false : undefined,
-        maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-        maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-        signal: ctx.signal,
+        ...parseSyncFlags(v as Record<string, unknown>, ctx.signal),
       });
       ctx.writeStdout(result);
       return result.itemErrors.length > 0 ? CLI_EXIT_CODES.PARTIAL_FAILURE : CLI_EXIT_CODES.SUCCESS;
     }
     case "refresh-metrics": {
-      const storage = parseStorage(v as Record<string, unknown>);
-      const result = await client.refreshMetrics(storage, {
+      const result = await client.refreshMetrics(parseStorage(v as Record<string, unknown>), {
         ids: pos.length > 0 ? pos : undefined,
         recentDays: intOpt(v["recent-days"], "recent-days"),
         signal: ctx.signal,
@@ -248,42 +220,26 @@ export async function runXCli(ctx: PlatformCliContext): Promise<number> {
         ? CLI_EXIT_CODES.PARTIAL_FAILURE
         : CLI_EXIT_CODES.SUCCESS;
     }
-    case "search": {
-      ctx.writeStdout(
-        await client.search(pos.join(" ").trim(), {
-          archive: v.archive,
-          sortOrder,
-          sinceId: v["since-id"],
-          sinceTime: v["since-time"],
-          untilTime: v["until-time"],
-          cursor: v.cursor,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          includeMedia: v["include-media"],
-          signal: ctx.signal,
-        }),
-      );
+    case "search":
+      ctx.writeStdout(await client.search(pos.join(" ").trim(), {
+        archive: v.archive,
+        sortOrder,
+        sinceId: v["since-id"],
+        sinceTime: v["since-time"],
+        untilTime: v["until-time"],
+        includeMedia: v["include-media"],
+        ...parsePaginationFlags(v as Record<string, unknown>, ctx.signal),
+      }));
       return CLI_EXIT_CODES.SUCCESS;
-    }
-    case "list-tweets": {
-      rejectExtraPositionals(pos, 1, "x list-tweets");
-      if (!pos[0]) throw new PubKitError("args.invalid", "list-tweets requires <list-id>.");
-      ctx.writeStdout(
-        await client.getListTweets(pos[0], {
-          cursor: v.cursor,
-          maxItems: intOpt(v["max-items"], "max-items", { min: 1 }),
-          maxPages: intOpt(v["max-pages"], "max-pages", { min: 1 }),
-          includeMedia: v["include-media"],
-          signal: ctx.signal,
-        }),
-      );
+    case "list-tweets":
+      ctx.writeStdout(await client.getListTweets(requirePositional(pos, "x list-tweets", "<list-id>"), {
+        includeMedia: v["include-media"],
+        ...parsePaginationFlags(v as Record<string, unknown>, ctx.signal),
+      }));
       return CLI_EXIT_CODES.SUCCESS;
-    }
-    default: {
-      // "resolve-user"
+    default:
       if (pos.length === 0) throw new PubKitError("args.invalid", "resolve-user requires at least one username.");
       ctx.writeStdout(await client.resolveUsers(pos, ctx.signal));
       return CLI_EXIT_CODES.SUCCESS;
-    }
   }
 }

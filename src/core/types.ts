@@ -68,7 +68,6 @@ export interface ThreadReceipt<T> {
 export interface StoragePathContext {
   id: string;
   createdAt: string | null;
-  scope?: string;
 }
 
 export interface MediaPathContext {
@@ -77,7 +76,6 @@ export interface MediaPathContext {
   kind: MediaKind;
   ext: string;
   createdAt: string | null;
-  scope?: string;
 }
 
 export interface StorageLayout {

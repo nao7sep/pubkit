@@ -208,22 +208,25 @@ export class HttpTransport {
   ): PubKitError {
     if (cause instanceof PubKitError) return cause;
     if (callerSignal?.aborted) {
-      return new PubKitError("cancelled", `Request cancelled: ${method} ${safeUrl}`);
+      return new PubKitError("cancelled", `Request cancelled: ${method} ${safeUrl}`, { cause });
     }
     if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
       return new PubKitError("api.timeout", `Request timed out after ${timeoutMs}ms: ${method} ${safeUrl}`, {
+        cause,
         details: { method, url: safeUrl, timeoutMs },
       });
     }
     const msg = redactString(cause instanceof Error ? cause.message : String(cause), this.secrets);
-    const err = new PubKitError("api.network", `Network request failed (${method} ${safeUrl}): ${msg}`, {
+    return new PubKitError("api.network", `Network request failed (${method} ${safeUrl}): ${msg}`, {
+      cause,
       details: { method, url: safeUrl },
     });
-    this.logger?.error("http.network_error", `Network error on ${method} ${safeUrl}`, { method, url: safeUrl }, err);
-    return err;
   }
 
-  async requestRaw(url: string, options: HttpRequestOptions = {}): Promise<Response> {
+  private async requestRawWithRateLimit(
+    url: string,
+    options: HttpRequestOptions = {},
+  ): Promise<{ response: Response; rateLimit?: RateLimitInfo }> {
     throwIfAborted(options.signal);
 
     const method = (options.method ?? "GET").toUpperCase();
@@ -251,17 +254,22 @@ export class HttpTransport {
         ...(rateLimit?.remaining !== undefined ? { rate_remaining: rateLimit.remaining } : {}),
         ...(rateLimit?.usagePercent !== undefined ? { usage_percent: rateLimit.usagePercent } : {}),
       });
-      return response;
+      return { response, rateLimit };
     } catch (cause) {
       throw this.classifyTransportFailure(cause, method, safeUrl, timeoutMs, options.signal);
     }
+  }
+
+  async requestRaw(url: string, options: HttpRequestOptions = {}): Promise<Response> {
+    const { response } = await this.requestRawWithRateLimit(url, options);
+    return response;
   }
 
   async requestJson<T = unknown>(url: string, options: HttpRequestOptions = {}): Promise<HttpJsonResponse<T>> {
     const method = (options.method ?? "GET").toUpperCase();
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const safeUrl = maskUrlCredentials(url, this.secrets);
-    const response = await this.requestRaw(url, options);
+    const { response, rateLimit } = await this.requestRawWithRateLimit(url, options);
 
     let rawText: string;
     try {
@@ -270,7 +278,6 @@ export class HttpTransport {
       throw this.classifyTransportFailure(cause, method, safeUrl, timeoutMs, options.signal);
     }
 
-    const rateLimit = parseRateLimitHeaders(response.headers, this.now());
     let data: unknown = null;
     if (rawText.trim().length > 0) {
       try {
@@ -299,7 +306,7 @@ export class HttpTransport {
   ): Promise<BinaryDownloadResult> {
     const timeoutMs = options.timeoutMs ?? Math.max(this.defaultTimeoutMs, 300_000);
     const safeUrl = maskUrlCredentials(url, this.secrets);
-    const response = await this.requestRaw(url, {
+    const { response, rateLimit } = await this.requestRawWithRateLimit(url, {
       method: "GET",
       headers: options.headers,
       timeoutMs,
@@ -307,7 +314,7 @@ export class HttpTransport {
     });
 
     if (!response.ok) {
-      const rateLimit = parseRateLimitHeaders(response.headers, this.now());
+      await response.body?.cancel().catch(() => {});
       if (response.status === 429) {
         throw new PubKitError("api.rateLimited", `Media download rate-limited (429): ${safeUrl}`, {
           httpStatus: 429,
@@ -323,6 +330,7 @@ export class HttpTransport {
 
     const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() || undefined;
     if (mimeType && (mimeType === "text/html" || mimeType === "application/xhtml+xml")) {
+      await response.body?.cancel().catch(() => {});
       throw new PubKitError(
         "media.processingFailed",
         `Media download returned unexpected "${mimeType}" instead of binary media: ${safeUrl}`,
@@ -374,10 +382,10 @@ export class HttpTransport {
       await unlink(tmpPath).catch(() => {});
       if (cause instanceof PubKitError) throw cause;
       if (options.signal?.aborted) {
-        throw new PubKitError("cancelled", `Media download cancelled: ${safeUrl}`);
+        throw new PubKitError("cancelled", `Media download cancelled: ${safeUrl}`, { cause });
       }
       if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
-        throw new PubKitError("api.timeout", `Media download timed out after ${timeoutMs}ms: ${safeUrl}`);
+        throw new PubKitError("api.timeout", `Media download timed out after ${timeoutMs}ms: ${safeUrl}`, { cause });
       }
       if (stage === "stream" && firstStreamErrorSource !== "write") {
         throw new PubKitError("api.network", `Media download stream interrupted: ${safeUrl}`, {

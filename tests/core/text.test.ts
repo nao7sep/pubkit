@@ -9,10 +9,12 @@ import {
 } from "../../src/core/text.ts";
 
 describe("core text utilities", () => {
-  it("normalizes CRLF, bare CR, NFD, and optional trailing whitespace", () => {
-    const raw = "か\u3099\r\nは\u309a\rテスト  \n ";
-    expect(normalizeText(raw)).toBe("が\nぱ\nテスト  \n ");
+  it("normalizes CRLF, bare CR, NFD, and full Unicode White_Space trailing trim excluding U+FEFF", () => {
+    const raw = "か\u3099\r\nは\u309a\rテスト  \n \u00A0\u2003\u202F\u3000";
+    expect(normalizeText(raw)).toBe("が\nぱ\nテスト  \n \u00A0\u2003\u202F\u3000");
     expect(normalizeText(raw, { trimTrailingWhitespace: true })).toBe("が\nぱ\nテスト");
+    expect(normalizeText("hello\uFEFF", { trimTrailingWhitespace: true })).toBe("hello\uFEFF");
+    expect(normalizeText("hello\u200B ", { trimTrailingWhitespace: true })).toBe("hello\u200B");
   });
 
   it("counts graphemes, UTF-8 bytes, and slices Unicode code points accurately with ZWJ emojis", () => {

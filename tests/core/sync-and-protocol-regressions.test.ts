@@ -13,11 +13,10 @@ import { computeXWeightedLength } from "../../src/platforms/x/validate.ts";
 import { execCli, useTempDirs, withMockGlobalFetch } from "../helpers.ts";
 
 const makeTmp = useTempDirs("pubkit-reg-");
-const makeTempDir = async (_prefix: string): Promise<string> => makeTmp();
 
 describe("Sync, watermark, and protocol regressions", () => {
   it("X watermark respects bounded windows, failed older items, and full-sync recovery across skippedKnown", async () => {
-    const dir = await makeTempDir("pubkit-x-wm-");
+    const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
     const imagesDir = path.join(dir, "images");
     const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
@@ -92,7 +91,7 @@ describe("Sync, watermark, and protocol regressions", () => {
   });
 
   it("Bluesky sync scope isolation and --refresh-existing preserving media metadata without mediaDir", async () => {
-    const dir = await makeTempDir("pubkit-bsky-scope-");
+    const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
     const stateFile = path.join(postsDir, "sync-state.json");
 
@@ -162,7 +161,7 @@ describe("Sync, watermark, and protocol regressions", () => {
   });
 
   it("Threads username-only credentials survive getMe() + refresh, expired session file is bypassed, and unbound accounts cannot mix sessions", async () => {
-    const dir = await makeTempDir("pubkit-th-sess-");
+    const dir = makeTmp();
     const sessionFile = path.join(dir, "session.json");
     const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
 
@@ -238,7 +237,7 @@ describe("Sync, watermark, and protocol regressions", () => {
     );
     expect(err.code).toBe("api.notFound");
 
-    const dir = await makeTempDir("pubkit-ig-insights-");
+    const dir = makeTmp();
     const postsDir = path.join(dir, "posts");
     const imagesDir = path.join(dir, "images");
     const ig = new InstagramClient({
@@ -394,7 +393,7 @@ describe("Sync, watermark, and protocol regressions", () => {
   });
 
   it("CLI returns exit code 5 on partial failure (e.g. Threads refresh-metrics with failedIds)", async () => {
-    const dir = await makeTempDir("pubkit-cli-exit5-");
+    const dir = makeTmp();
     const credsPath = path.join(dir, "threads-creds.json");
     const postsDir = path.join(dir, "posts");
     await writeFile(
@@ -429,7 +428,7 @@ describe("Sync, watermark, and protocol regressions", () => {
   });
 
   it("dropped media stream is api.network, Meta code 10 scope error stays auth.scopeMissing, and bsky.social entryway cannot leak appPassword", async () => {
-    const dir = await makeTempDir("pubkit-pass2-");
+    const dir = makeTmp();
 
     // Mid-stream network error in downloadBinaryAtomic MUST throw api.network (NOT fatal fs.failed).
     const http = new HttpTransport({
